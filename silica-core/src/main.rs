@@ -792,12 +792,13 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         handshake_verified: true,
         heartbeat_age_s: 0,
     }];
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_nodes = std::collections::HashSet::new();
+    let mut seen_endpoints = std::collections::HashSet::new();
     let mut workers = state.registry.active_verified_workers().await;
-    workers.sort_by_key(|node| node.heartbeat_age_s);
+    workers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     for worker in workers {
-        let key = (worker.ip.clone(), worker.rpc_port);
-        if seen.insert(key) {
+        let endpoint = (worker.ip.clone(), worker.rpc_port);
+        if seen_nodes.insert(worker.node_id.clone()) && seen_endpoints.insert(endpoint) {
             nodes.push(worker);
         }
     }

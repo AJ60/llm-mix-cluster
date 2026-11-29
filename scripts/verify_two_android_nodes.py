@@ -86,7 +86,9 @@ def main() -> int:
     parser.add_argument("--install", action="store_true", help="install debug APK on both devices")
     parser.add_argument("--apk", default=str(ROOT / "app/build/outputs/apk/debug/app-debug.apk"))
     parser.add_argument("--master-url", default=f"http://127.0.0.1:{MASTER_PORT}")
+    parser.add_argument("--port-base", type=int, default=PORT_BASE)
     args = parser.parse_args()
+    port_base = args.port_base
 
     serials = devices()
     if len(serials) < 2:
@@ -134,7 +136,7 @@ def main() -> int:
 
     try:
         for index, serial in enumerate(serials):
-            host_port = PORT_BASE + index
+            host_port = port_base + index
             print(f"[{serial}] reverse :{MASTER_PORT}, forward {host_port} -> {host_port}")
             adb(serial, "reverse", f"tcp:{MASTER_PORT}", f"tcp:{MASTER_PORT}")
             adb(serial, "forward", f"tcp:{host_port}", f"tcp:{host_port}")
@@ -158,7 +160,7 @@ def main() -> int:
 
         time.sleep(1.5)
         for index in range(len(serials)):
-            host_port = PORT_BASE + index
+            host_port = port_base + index
             wait_tcp_port(host_port)
             deadline = time.time() + 60.0
             while True:
@@ -182,7 +184,7 @@ def main() -> int:
     finally:
         for serial in serials:
             adb(serial, "shell", "am", "force-stop", PACKAGE, check=False)
-            adb(serial, "forward", "--remove", f"tcp:{PORT_BASE + serials.index(serial)}", check=False)
+            adb(serial, "forward", "--remove", f"tcp:{port_base + serials.index(serial)}", check=False)
             adb(serial, "reverse", "--remove", f"tcp:{MASTER_PORT}", check=False)
         if master_proc is not None:
             master_proc.terminate()

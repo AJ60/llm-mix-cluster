@@ -17,6 +17,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
 import android.os.Process as AndroidProcess
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
@@ -888,12 +889,23 @@ class RpcService : Service(), ComponentCallbacks2 {
     @Volatile private var lastSampledTempC: Float = Float.NaN
     @Volatile private var lastSampledTempEpochMs: Long = 0L
 
+    private fun stableDeviceSuffix(): String {
+        val androidId = runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty()
+        return if (androidId.length >= 8) {
+            androidId.lowercase().take(8)
+        } else {
+            java.util.UUID.randomUUID().toString().replace("-", "").lowercase().take(8)
+        }
+    }
+
     private fun buildDeviceWorkerId(): String {
-        val raw = "${Build.MANUFACTURER}-${Build.MODEL}-${Build.DEVICE}"
+        val raw = "${Build.MANUFACTURER}-${Build.MODEL}-${Build.DEVICE}-${stableDeviceSuffix()}"
             .lowercase()
             .replace(Regex("[^a-z0-9]+"), "-")
             .trim('-')
-            .take(28)
+            .take(48)
         return "android-${raw.ifBlank { "worker" }}"
     }
 
@@ -922,8 +934,11 @@ class RpcService : Service(), ComponentCallbacks2 {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        forceEmbeddedRpc = intent?.hasExtra(EXTRA_FORCE_EMBEDDED_RPC) == true &&
-            intent.getBooleanExtra(EXTRA_FORCE_EMBEDDED_RPC, false)
+        if (intent?.hasExtra(EXTRA_FORCE_EMBEDDED_RPC) == true) {
+            forceEmbeddedRpc = intent.getBooleanExtra(EXTRA_FORCE_EMBEDDED_RPC, false)
+        } else if (intent?.action == ACTION_START_WORKER || intent?.action == ACTION_AUTO_DETECT_MASTER) {
+            forceEmbeddedRpc = false
+        }
         if (intent?.hasExtra(EXTRA_RPC_PORT) == true) {
             rpcPortOverride = intent.getIntExtra(EXTRA_RPC_PORT, 0)
         }
@@ -1788,7 +1803,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                     val elapsed20s = (nowMs - cooldownStartedEpochMs) >= 20_000L
                     val batterySafe = (bat.levelPercent >= 15 || bat.isPlugged) && bat.tempCelsius < 43.0f
                     val headroomSafe = bat.thermalHeadroom.isNaN() || bat.thermalHeadroom < 0.85f || effectiveHeatC < DynamicLoadBalancer.THERMAL_CEILING_C
-                    val ramRecovered = mem.availableMb >= 1200L && !decision.shouldShedLayers
+                    val ramRecovered = mem.availableMb >= 1000L && !decision.shouldShedLayers
                     var resumeAfterRecover = false
 
                     if (cooledSufficiently && elapsed20s && batterySafe && headroomSafe && ramRecovered) {
@@ -1911,7 +1926,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         ) {
             appendLog("CRITICAL onTrimMemory(level=$level) -> Sending emergency SHED_LAYERS frame & stopping librpc_server_exec.so before lmkd kill!")
             sendEmergencyShedLayersFrame()
-            stopWorkerAndFreeRam("onTrimMemory(level=$level) SHED_LAYERS triggered")
+            pauseNativeCompute()
             _telemetry.update {
                 it.copy(
                     workerState = WorkerRunState.SHEDDING_MEMORY,
@@ -2129,10 +2144,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         heartbeatJob = serviceScope.launch {
             while (isActive) {
                 delay(8000L)
-                val st = _telemetry.value.workerState
-                if (st == WorkerRunState.RUNNING_USB || st == WorkerRunState.RUNNING_WIFI) {
                     notifyMasterViaUdpOrHttp(masterHostPort, isUsb)
-                }
             }
         }
     }
@@ -2208,7 +2220,7 @@ class RpcService : Service(), ComponentCallbacks2 {
 
                 val jsonPayload = org.json.JSONObject().apply {
                     put("id", buildDeviceWorkerId())
-                    put("label", "${curTel.deviceModel.trim()} (Android)")
+                    put("label", "${curTel.deviceModel.trim()} · ${stableDeviceSuffix()}")
                     put("platform", "Android")
                     put("osType", "android")
                     put("addr", "$lanAdvertiseIp:$activePort")
@@ -2262,19 +2274,19 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("cacheStatus", cacheStats.statusLabel)
                 }
 
-                val loopbackRegisterUrl = "http://127.0.0.1:$httpPort/api/cluster/nodes/register"
-                val targetUrls = if (isUsb || host == "127.0.0.1") {
-                    listOf(loopbackRegisterUrl)
+                val registerUrl = if (isUsb || host == "127.0.0.1") {
+                    "http://127.0.0.1:$httpPort/api/cluster/nodes/register"
                 } else {
-                    listOf("http://$host:$httpPort/api/cluster/nodes/register", loopbackRegisterUrl).distinct()
+                    "http://$host:$httpPort/api/cluster/nodes/register"
                 }
+                val targetUrls = listOf(registerUrl)
 
                 for (u in targetUrls) {
                     val loopbackTarget = u.startsWith("http://127.0.0.1")
                     val payloadIp = if (loopbackTarget) "127.0.0.1" else lanAdvertiseIp
                     jsonPayload.put("ip", payloadIp)
                     jsonPayload.put("addr", "$payloadIp:$activePort")
-                    jsonPayload.put("linkType", if (loopbackTarget || isUsb) "USB-C Tunnel" else "Wi-Fi LAN")
+                    jsonPayload.put("linkType", if (loopbackTarget) "USB-C Tunnel" else "Wi-Fi LAN")
                     val ok = runCatching {
                         val url = java.net.URL(u)
                         val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
@@ -2412,10 +2424,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                         } finally {
                             conn.disconnect()
                         }
-                    }.getOrDefault(false)
+                    }
+                        .onFailure { appendLog("Master sync error -> ${it::class.simpleName}: ${it.message}") }
+                        .getOrDefault(false)
                     if (ok) break
                 }
-            }
+            }.onFailure { appendLog("notify payload error -> ${it::class.simpleName}: ${it.message}") }
         }
     }
 
@@ -2904,21 +2918,23 @@ object HardwareProbe {
      * Scans readable non-root Linux/Android thermal zones (/sys/class/thermal/thermal_zoneN)
      * prioritizing internal SoC/CPU/skin/GPU sensors to capture real internal heat before battery lags.
      */
-    internal fun readCpuUsagePct(): Double {
+    internal fun readCpuUsagePct(): Double = runCatching {
         fun sample(): Pair<Long, Long>? {
-            val line = File("/proc/stat").readLines().firstOrNull { it.startsWith("cpu ") } ?: return null
+            val line = runCatching {
+                File("/proc/stat").readLines().firstOrNull { it.startsWith("cpu ") }
+            }.getOrNull() ?: return null
             val fields = line.removePrefix("cpu ").split(Regex("\\s+")).mapNotNull { it.toLongOrNull() }
             if (fields.size < 5) return null
             return fields.sum() to (fields[3] + fields[4])
         }
-        val first = sample() ?: return 0.0
+        val first = sample() ?: return@runCatching 0.0
         Thread.sleep(100L)
-        val second = sample() ?: return 0.0
+        val second = sample() ?: return@runCatching 0.0
         val total = second.first - first.first
         val idle = second.second - first.second
-        if (total <= 0L) return 0.0
-        return ((1.0 - idle.toDouble() / total.toDouble()) * 100.0).coerceIn(0.0, 100.0)
-    }
+        if (total <= 0L) return@runCatching 0.0
+        ((1.0 - idle.toDouble() / total.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+    }.getOrDefault(0.0)
 
     internal fun parseThermalZoneCelsius(raw: Long): Float? {
         val celsius = when {

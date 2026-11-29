@@ -8,7 +8,7 @@ use crate::planner::{LinkTransport, LiveNodeInput, NodeOs};
 use crate::protocol::probe_worker_link_quality;
 use crate::protocol::{GgufHandshakeFrame, LinkQuality, WorkerHandshakeStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::process::Command;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 pub const DISCOVERY_UDP_PORT: u16 = 50050;
 pub const WORKER_TTL_SECS: u64 = 30;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerRegisterRequest {
     #[serde(alias = "workerId")]
     pub id: String,
@@ -74,14 +74,14 @@ pub struct VerifiedWorkerRecord {
 
 #[derive(Clone)]
 pub struct WorkerRegistry {
-    inner: Arc<RwLock<HashMap<String, VerifiedWorkerRecord>>>,
+    inner: Arc<RwLock<BTreeMap<String, VerifiedWorkerRecord>>>,
     cluster_secret: String,
 }
 
 impl WorkerRegistry {
     pub fn new(cluster_secret: String) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(BTreeMap::new())),
             cluster_secret,
         }
     }
@@ -182,9 +182,21 @@ impl WorkerRegistry {
             heartbeat_age_s: 0,
         };
 
+        let worker_id = req.id.trim();
+        if worker_id.is_empty() {
+            return Err("Worker id must not be empty".to_string());
+        }
         let mut map = self.inner.write().await;
+        if let Some(existing) = map.get(worker_id) {
+            if existing.node.ip != node.ip || existing.node.rpc_port != node.rpc_port {
+                return Err(format!(
+                    "Worker id {} is already registered from {}:{}",
+                    worker_id, existing.node.ip, existing.node.rpc_port
+                ));
+            }
+        }
         map.insert(
-            req.id,
+            worker_id.to_string(),
             VerifiedWorkerRecord {
                 node: node.clone(),
                 last_seen: Instant::now(),
@@ -289,11 +301,67 @@ pub fn setup_adb_usb_tunnels() -> Vec<String> {
             let _ = Command::new("adb")
                 .args(["-s", &serial, "reverse", "tcp:3000", "tcp:3000"])
                 .output();
-            let _ = Command::new("adb")
-                .args(["-s", &serial, "forward", "tcp:50052", "tcp:50052"])
-                .output();
+            for port in ["50055", "50056"] {
+                let _ = Command::new("adb")
+                    .args(["-s", &serial, "forward", &format!("tcp:{}", port), &format!("tcp:{}", port)])
+                    .output();
+            }
+            if let Ok(extra) = std::env::var("CLUSTER_ADB_RPC_PORT") {
+                if !extra.is_empty() {
+                    let _ = Command::new("adb")
+                        .args(["-s", &serial, "forward", &format!("tcp:{}", extra), &format!("tcp:{}", extra)])
+                        .output();
+                }
+            }
             serials.push(serial);
         }
     }
     serials
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn browser_request(id: &str, port: u16) -> WorkerRegisterRequest {
+        WorkerRegisterRequest {
+            id: id.to_string(),
+            label: format!("Worker {}", id),
+            os_type: "webgpu".to_string(),
+            ip: "127.0.0.1".to_string(),
+            rpc_port: Some(port),
+            link_type: "WebGPU Browser".to_string(),
+            total_ram_mb: 4096.0,
+            available_ram_mb: 4096.0,
+            worker_kind: Some("browser".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_worker_id_from_a_different_endpoint() {
+        let registry = WorkerRegistry::new("secret".to_string());
+        assert!(registry.register_and_verify(browser_request("worker-a", 50055)).await.is_ok());
+        let error = registry
+            .register_and_verify(browser_request("worker-a", 50056))
+            .await
+            .unwrap_err();
+        assert!(error.contains("already registered"));
+    }
+
+    #[tokio::test]
+    async fn active_workers_are_sorted_by_node_id() {
+        let registry = WorkerRegistry::new("secret".to_string());
+        for id in ["worker-z", "worker-a", "worker-m"] {
+            assert!(registry.register_and_verify(browser_request(id, 50055)).await.is_ok());
+        }
+        let ids: Vec<String> = registry
+            .active_verified_workers()
+            .await
+            .into_iter()
+            .map(|node| node.node_id)
+            .collect();
+        assert_eq!(ids, vec!["worker-a", "worker-m", "worker-z"]);
+    }
+}
+

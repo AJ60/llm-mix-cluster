@@ -51,14 +51,27 @@ fn spawn_rpc(opts: &WorkerCliOptions, big_cores: u32, safe_cap_mb: u64) -> Optio
 
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let hw = probe_real_host_hardware();
+    let id_file = std::env::temp_dir().join("silica-rust-worker-id.txt");
+    let suffix = match std::fs::read_to_string(&id_file) {
+        Ok(existing) if existing.trim().len() >= 8 => existing.trim().to_string(),
+        _ => {
+            let mut bytes = [0u8; 8];
+            let generated = getrandom::getrandom(&mut bytes)
+                .map(|_| bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+                .unwrap_or_else(|_| format!("{:08x}", std::process::id()));
+            let _ = std::fs::write(&id_file, &generated);
+            generated
+        }
+    };
     let node_id = format!(
-        "{}-{}-worker",
+        "{}-{}-worker-{}",
         hw.os_name,
         hw.hostname
             .to_ascii_lowercase()
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect::<String>()
+            .collect::<String>(),
+        suffix
     );
 
     let (master_ip, master_port) = if let Some(ref override_addr) = opts.master_override {

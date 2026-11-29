@@ -162,7 +162,7 @@ def wait_workers(expected, timeout=60):
 
 
 def discover_models(extra_dirs):
-    directories = [ROOT / "models", pathlib.Path.home() / "Downloads" / "Models", pathlib.Path.home() / "Models"]
+    directories = [ROOT / "models", pathlib.Path.home() / "Downloads", pathlib.Path.home() / "Models"]
     directories.extend(pathlib.Path(path) for path in extra_dirs)
     models = []
     seen = set()
@@ -178,7 +178,7 @@ def discover_models(extra_dirs):
                 continue
             seen.add(key)
             models.append(path)
-    return sorted(models, key=lambda path: path.stat().st_size, reverse=True)
+    return sorted(models, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
 def wait_upstream(timeout=120):
@@ -388,7 +388,7 @@ def markdown_report(report):
     for model in report["models"]:
         for result in report["results"]:
             if result["model"]["path"] == model["path"]:
-                first_settings = result["configs"][0]["settings"] if result["configs"] else {}
+                first_settings = next((cfg.get("settings", {}) for cfg in result["configs"] if "settings" in cfg), {})
                 lines.append(
                     f"| {model['name'] or pathlib.Path(model['path']).name} | {model['size_mb']:.0f} | "
                     f"{model['arch_mode']}/{model['architecture']} | {model['params_b']:.2f} | {model['layers']} | "
@@ -408,7 +408,7 @@ def markdown_report(report):
             if item.get("error"):
                 lines.append(f"| {item['config']} | - | - | - | - | - | ERROR | - | - | - | - |")
                 continue
-            settings = item["settings"]
+            settings = item.get("settings", {})
             stream = item.get("stream") or {}
             lines.append(
                 f"| {item['config']} | {item['plan']['effective_context']} | {settings['kvCacheQuant']} | "
@@ -451,6 +451,7 @@ def main():
     parser.add_argument("--model-dir", action="append", default=[])
     parser.add_argument("--output-dir", default=str(ROOT / "reports"))
     parser.add_argument("--skip-workers", action="store_true")
+    parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
 
     output_dir = pathlib.Path(args.output_dir)
@@ -468,7 +469,11 @@ def main():
         else:
             workers = []
 
+        hardware_snapshot = http_json("/api/cluster/hardware", timeout=10)[1]
+        initial_workers = hardware_snapshot.get("verifiedWorkers", [])
         models = discover_models(args.model_dir)
+        if args.limit > 0:
+            models = models[:args.limit]
         if not models:
             print("No loadable local GGUF models found", file=sys.stderr)
             return 1
@@ -485,7 +490,7 @@ def main():
                     configs.append({"config": config["name"], "error": str(exc)})
             results.append({"model": info, "configs": configs})
 
-        hardware = http_json("/api/cluster/hardware", timeout=10)[1]
+        hardware = hardware_snapshot
         host = hardware.get("host") or {}
         uname = os.uname() if hasattr(os, "uname") else None
         report = {
@@ -501,7 +506,7 @@ def main():
                 "vram_total_mb": host.get("vram_total_mb", 0),
                 "llama_server": shutil.which("llama-server") or os.environ.get("SILICA_LLAMA_SERVER_BINARY") or "unknown",
             },
-            "workers": workers,
+            "workers": initial_workers,
             "models": [result["model"] for result in results],
             "results": results,
         }

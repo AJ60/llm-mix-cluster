@@ -381,6 +381,7 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
         "--cont-batching",
         "--cache-reuse",
         "-lm",
+        "-dev",
         "--model-draft",
         "--draft-max",
         "--lookup-cache-static",
@@ -966,6 +967,10 @@ pub fn compute_cluster_plan(
         .min(card.block_count);
     cli_args.push("-ngl".to_string());
     cli_args.push(ngl.to_string());
+    if ngl == 0 {
+        cli_args.push("-dev".to_string());
+        cli_args.push("none".to_string());
+    }
 
     if let Some(t) = cfg.threads {
         cli_args.push("-t".to_string());
