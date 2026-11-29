@@ -49,6 +49,21 @@ fn spawn_rpc(opts: &WorkerCliOptions, big_cores: u32, safe_cap_mb: u64) -> Optio
         .ok()
 }
 
+fn measure_mem_bw_gbps() -> f64 {
+    static CACHE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let source = vec![5u8; SIZE];
+        let mut destination = vec![0u8; SIZE];
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            destination.copy_from_slice(&source);
+        }
+        let seconds = started.elapsed().as_secs_f64().max(1e-6);
+        (SIZE as f64 * 2.0 * 4.0 / 1_000_000_000.0) / seconds
+    })
+}
+
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let hw = probe_real_host_hardware();
     let id_file = std::env::temp_dir().join("silica-rust-worker-id.txt");
@@ -57,7 +72,12 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         _ => {
             let mut bytes = [0u8; 8];
             let generated = getrandom::getrandom(&mut bytes)
-                .map(|_| bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+                .map(|_| {
+                    bytes
+                        .iter()
+                        .map(|b| format!("{:02x}", b))
+                        .collect::<String>()
+                })
                 .unwrap_or_else(|_| format!("{:08x}", std::process::id()));
             let _ = std::fs::write(&id_file, &generated);
             generated
@@ -200,7 +220,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     vram_total_mb: Some(snap.vram_total_mb),
                     vram_free_mb: Some(snap.vram_free_mb),
                     big_cores: Some(snap.big_cores),
-                    mem_bw_gbps: Some(if snap.vram_total_mb > 0.0 { 180.0 } else { 36.0 }),
+                    mem_bw_gbps: Some(measure_mem_bw_gbps()),
                     temp_c: Some(thermal_peak),
                     thermal_headroom: Some((thermal_peak / 95.0).clamp(0.1, 1.0)),
                     cpu_usage_pct: Some(snap.cpu_usage_pct),
@@ -212,6 +232,8 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     pkt_loss_pct: None,
                     worker_kind: None,
                     rtt_ms: None,
+                    safe_cap_mb: Some(safe_cap_mb as f64),
+                    calibration_score: None,
                 };
 
                 let mut req = client

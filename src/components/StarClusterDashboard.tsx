@@ -425,10 +425,10 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                       </div>
                       <div>
                         <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {w.label.replace(/\s*\((Master|Worker|Android)\)/gi, '')}
+                          {w.label}
                         </p>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {w.linkType} · Layers L{w.layerStart}–L{w.layerEnd} (Safe Mode)
+                          {w.nodeId.slice(-8)} · {w.linkType} · Layers L{w.layerStart}–L{w.layerEnd} (Safe Mode)
                         </p>
                       </div>
                     </div>

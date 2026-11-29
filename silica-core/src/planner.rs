@@ -414,6 +414,39 @@ fn link_cost(a: &LiveNodeInput, b: &LiveNodeInput, activation_mb: f64) -> f64 {
     transfer_ms + rtt * 2.0 + loss * 20.0
 }
 
+fn node_score(
+    node: &LiveNodeInput,
+    remaining_cap_mb: f64,
+    ema_mult: f64,
+    master_link_cost_ms: f64,
+) -> f64 {
+    let memory = remaining_cap_mb.max(1.0).powf(0.65);
+    let memory_bandwidth = node.mem_bw_gbps.max(10.0).sqrt();
+    let compute =
+        node.compute_tflops.max(0.1).powf(0.30) * (node.big_cores.max(1) as f64).powf(0.15);
+    let load_penalty = (1.0
+        - node.cpu_usage_pct.clamp(0.0, 100.0) / 100.0 * 0.25
+        - node.gpu_usage_pct.clamp(0.0, 100.0) / 100.0 * 0.25)
+        .max(0.5);
+    let thermal_factor = if node.temp_c >= 50.0 {
+        0.20
+    } else if node.temp_c >= 45.0 {
+        0.60
+    } else if node.temp_c >= 40.0 {
+        0.85
+    } else {
+        1.0
+    };
+    let link_factor = 1.0 / (1.0 + master_link_cost_ms / 10.0);
+    memory
+        * memory_bandwidth
+        * compute
+        * ema_mult.max(0.25)
+        * load_penalty
+        * thermal_factor
+        * link_factor
+}
+
 fn ordered_worker_chain(
     master: &LiveNodeInput,
     workers: &[usize],
@@ -439,7 +472,11 @@ fn ordered_worker_chain(
             let delta = link_cost(previous, node, activation_mb)
                 + link_cost(node, next, activation_mb)
                 - link_cost(previous, next, activation_mb);
-            if delta < best_cost {
+            if delta < best_cost
+                || (delta == best_cost
+                    && best_position < chain.len()
+                    && node.node_id < evaluated[chain[best_position]].0.node_id)
+            {
                 best_cost = delta;
                 best_position = position;
             }
@@ -624,18 +661,27 @@ pub fn compute_cluster_plan(
         node_remaining_mb[master_idx] = (node_remaining_mb[master_idx] - master_overhead).max(0.0);
     }
 
-    // Compute per-active-node desirability weight (bandwidth * EMA efficiency / RTT penalty).
+    let master_idx = active_indices.first().copied().unwrap_or(0);
+    let activation_mb = activation_transfer_mb(card);
+
+    // Capability-aware desirability: memory, measured capacity, compute, live load, thermal state,
+    // learned efficiency and measured link quality all influence the split.
     let raw_weights: Vec<(usize, f64)> = active_indices
         .iter()
         .map(|&idx| {
             let node = evaluated[idx].0;
-            let cap = node_remaining_mb[idx].max(1.0);
             let ema_mult = learned
                 .and_then(|l| l.node_efficiency.get(&node.node_id).copied())
                 .unwrap_or(1.0);
-            let rtt_penalty = 1.0 / (1.0 + (node.rtt_p95_ms / 25.0));
-            let score = cap * (node.mem_bw_gbps.max(10.0).sqrt()) * ema_mult * rtt_penalty;
-            (idx, score)
+            let link_cost_ms = if idx == master_idx {
+                0.0
+            } else {
+                link_cost(evaluated[master_idx].0, node, activation_mb)
+            };
+            (
+                idx,
+                node_score(node, node_remaining_mb[idx], ema_mult, link_cost_ms),
+            )
         })
         .collect();
 
@@ -653,8 +699,6 @@ pub fn compute_cluster_plan(
     };
 
     // Master gets first slice [0, master_layers - 1], workers get contiguous subsequent slices
-    let master_idx = active_indices.first().copied().unwrap_or(0);
-    let activation_mb = activation_transfer_mb(card);
     let worker_indices = ordered_worker_chain(
         evaluated[master_idx].0,
         &active_indices
@@ -665,6 +709,10 @@ pub fn compute_cluster_plan(
         &evaluated,
         activation_mb,
     );
+
+    let ordered_indices: Vec<usize> = std::iter::once(master_idx)
+        .chain(worker_indices.iter().copied())
+        .collect();
 
     let mut total_worker_layers = 0u32;
     let mut worker_layer_counts: Vec<(usize, u32)> = Vec::new();
@@ -790,7 +838,7 @@ pub fn compute_cluster_plan(
         }
     }
 
-    let active_alloc_sum: f64 = active_indices
+    let active_alloc_sum: f64 = ordered_indices
         .iter()
         .map(|&i| allocations[i].alloc_mb)
         .sum();
@@ -802,7 +850,7 @@ pub fn compute_cluster_plan(
             && manual.iter().sum::<f64>() > 0.0
         {
             let msum: f64 = manual.iter().sum();
-            for (k, &idx) in active_indices.iter().enumerate() {
+            for (k, &idx) in ordered_indices.iter().enumerate() {
                 let pct = (manual[k] / msum) * 100.0;
                 allocations[idx].tensor_split_pct = pct;
                 tensor_split.push(pct);
@@ -813,7 +861,7 @@ pub fn compute_cluster_plan(
     if tensor_split.is_empty() && !active_indices.is_empty() {
         let count = active_indices.len();
         let raw: Vec<f64> = if active_alloc_sum > 0.0 {
-            active_indices
+            ordered_indices
                 .iter()
                 .map(|&idx| allocations[idx].alloc_mb)
                 .collect()
@@ -831,20 +879,11 @@ pub fn compute_cluster_plan(
             used_basis += value;
         }
         basis.push(10000u64.saturating_sub(used_basis));
-        for (k, &idx) in active_indices.iter().enumerate() {
+        for (k, &idx) in ordered_indices.iter().enumerate() {
             let pct = basis[k] as f64 / 100.0;
             allocations[idx].tensor_split_pct = pct;
             tensor_split.push(pct);
         }
-    }
-
-    // Estimate per-node real tok/s contribution from memory bandwidth & active parameters.
-    let active_gb = (card.active_params_b * 0.58).max(0.8);
-    for &idx in &active_indices {
-        let node = evaluated[idx].0;
-        let base_tok = (node.mem_bw_gbps.max(12.0) / active_gb) * 0.65;
-        let share = (allocations[idx].tensor_split_pct / 100.0).max(0.05);
-        allocations[idx].estimated_tok_per_sec = (base_tok * share).clamp(1.0, 240.0);
     }
 
     for &idx in &active_indices {
@@ -898,10 +937,31 @@ pub fn compute_cluster_plan(
                 / 10.0;
         }
     }
-    let estimated_handoff_ms: f64 = active_indices
+    let estimated_handoff_ms: f64 = ordered_indices
         .iter()
         .map(|&i| allocations[i].estimated_handoff_ms)
         .sum();
+
+    let active_gb = (card.active_params_b * 0.58).max(0.8);
+    let bottleneck_bw = ordered_indices
+        .iter()
+        .filter(|&&i| allocations[i].layer_count > 0)
+        .map(|&i| evaluated[i].0.mem_bw_gbps.max(12.0))
+        .fold(f64::INFINITY, f64::min);
+    let bottleneck_bw = if bottleneck_bw.is_finite() {
+        bottleneck_bw
+    } else {
+        12.0
+    };
+    let handoff_penalty = 1.0 / (1.0 + estimated_handoff_ms / 40.0);
+    let pipeline_tok = (bottleneck_bw / active_gb) * 0.65 * handoff_penalty;
+    for &idx in &ordered_indices {
+        let node = evaluated[idx].0;
+        let base_tok = (node.mem_bw_gbps.max(12.0) / active_gb) * 0.65;
+        let share = (allocations[idx].tensor_split_pct / 100.0).max(0.05);
+        allocations[idx].estimated_tok_per_sec =
+            (base_tok * share).min(pipeline_tok).clamp(1.0, 240.0);
+    }
 
     let tensor_split_csv = tensor_split
         .iter()
@@ -909,7 +969,7 @@ pub fn compute_cluster_plan(
         .collect::<Vec<_>>()
         .join(",");
 
-    let rpc_endpoints: Vec<String> = active_indices
+    let rpc_endpoints: Vec<String> = ordered_indices
         .iter()
         .filter_map(|&i| allocations[i].rpc_addr.clone())
         .collect();
@@ -1331,5 +1391,81 @@ mod tests {
             .find(|pair| pair[0] == "-c")
             .expect("-c flag");
         assert_eq!(ctx_flag[1], plan.effective_context.to_string());
+    }
+
+    #[test]
+    fn heterogeneous_workers_get_capability_weighted_split() {
+        let card = sample_card(36, 800.0, ModelArchMode::Dense, None);
+        let mut fast = android_worker("fast", 8192.0, LinkTransport::UsbC, 2.0, 34.0);
+        fast.compute_tflops = 32.0;
+        fast.mem_bw_gbps = 240.0;
+        fast.bandwidth_mbps = 900.0;
+        let mut slow = android_worker("slow", 4096.0, LinkTransport::WifiLan, 45.0, 42.0);
+        slow.compute_tflops = 2.0;
+        slow.mem_bw_gbps = 25.0;
+        slow.bandwidth_mbps = 80.0;
+
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(16384.0, 4096.0), fast, slow],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let fast_alloc = plan.nodes.iter().find(|n| n.node_id == "fast").unwrap();
+        let slow_alloc = plan.nodes.iter().find(|n| n.node_id == "slow").unwrap();
+        assert!(!fast_alloc.pruned);
+        assert!(!slow_alloc.pruned);
+        assert!(fast_alloc.layer_count > slow_alloc.layer_count);
+        assert!(fast_alloc.placement_score > slow_alloc.placement_score);
+    }
+
+    #[test]
+    fn rpc_endpoint_order_matches_allocated_layer_order() {
+        let card = sample_card(36, 800.0, ModelArchMode::Dense, None);
+        let mut first = android_worker("first", 8192.0, LinkTransport::UsbC, 2.0, 34.0);
+        first.compute_tflops = 24.0;
+        first.mem_bw_gbps = 200.0;
+        first.bandwidth_mbps = 800.0;
+        let mut second = android_worker("second", 8192.0, LinkTransport::UsbC, 3.0, 35.0);
+        second.compute_tflops = 8.0;
+        second.mem_bw_gbps = 60.0;
+        second.bandwidth_mbps = 300.0;
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(16384.0, 4096.0), first, second],
+            &ModelLoadConfig::default(),
+            None,
+        );
+
+        let mut ordered: Vec<(&str, u32)> = plan
+            .nodes
+            .iter()
+            .filter(|n| !n.is_master && !n.pruned && n.layer_count > 0)
+            .map(|n| (n.node_id.as_str(), n.layer_start.unwrap_or(0)))
+            .collect();
+        ordered.sort_by_key(|(_, start)| *start);
+
+        let rpc_value = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "--rpc")
+            .map(|pair| pair[1].as_str())
+            .expect("--rpc flag");
+        let rpc_ids: Vec<&str> = rpc_value
+            .split(',')
+            .filter_map(|endpoint| endpoint.rsplit(':').next())
+            .collect();
+        assert_eq!(ordered.len(), rpc_ids.len());
+        for ((expected_id, _), rpc_port) in ordered.iter().zip(rpc_ids.iter()) {
+            let node = plan
+                .nodes
+                .iter()
+                .find(|n| n.node_id == *expected_id)
+                .unwrap();
+            assert_eq!(
+                node.rpc_addr.as_deref().unwrap_or("").rsplit(':').next(),
+                Some(*rpc_port)
+            );
+        }
     }
 }

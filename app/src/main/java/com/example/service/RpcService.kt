@@ -363,7 +363,8 @@ data class DeviceTelemetryState(
     val masterRecommendedContextTokens: Int = 0,
     val masterThreadCap: Int = 0,
     val loadBalancerReason: String = "Nominal",
-    val eventLogs: List<String> = emptyList()
+    val eventLogs: List<String> = emptyList(),
+    val workerId: String = ""
 )
 
 class RpcService : Service(), ComponentCallbacks2 {
@@ -886,6 +887,7 @@ class RpcService : Service(), ComponentCallbacks2 {
     private var peakPausedTempCelsius: Float = 0f
     private var cooldownStartedEpochMs: Long = 0L
     @Volatile private var lastRpcReloadEpochMs: Long = 0L
+    @Volatile private var measuredMemBwGbps: Double = 0.0
     @Volatile private var lastSampledTempC: Float = Float.NaN
     @Volatile private var lastSampledTempEpochMs: Long = 0L
 
@@ -913,6 +915,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         super.onCreate()
         activeService = this
         createNotificationChannel()
+        _telemetry.update { it.copy(workerId = buildDeviceWorkerId()) }
         val (activeBin, nativeDir) = resolveNativeRpcBinary()
         val startupLibDir = activeBin?.parentFile?.absolutePath ?: nativeDir
         val startupProbe = initializeStartupBackend(
@@ -2248,20 +2251,27 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("threadNicePriority", curTel.threadNicePriority)
                     put("shedLayers", curTel.shouldShedLayers || curTel.thermalScalingTier == ThermalScalingTier.THROTTLE_HOT || curTel.thermalScalingTier == ThermalScalingTier.SHED_LAYERS_CRITICAL)
                     put("layersShedCount", curTel.layersShedCount)
-                    put("computeTflops", if (curTel.hasDotProd) 2.2 else 1.4)
-                    put("memBwGbps", 25.6)
-                    val storageStats = StatFs(applicationContext.filesDir.path)
-                    put("storageTotalMb", storageStats.totalBytes / (1024L * 1024L))
-                    put("storageFreeMb", storageStats.availableBytes / (1024L * 1024L))
-                    put("cpuUsagePct", HardwareProbe.readCpuUsagePct())
-                    put("gpuUsagePct", 0.0)
-                    put("linkType", if (isUsb || lanAdvertiseIp == "127.0.0.1") "USB-C Tunnel" else "Wi-Fi LAN")
                     val vkReady = curTel.vulkanProbePassed &&
                         curTel.hasVulkan16BitStorage &&
                         !curTel.legacyHardwareMode &&
                         !curTel.vulkanFallbackActive &&
                         curTel.thermalScalingTier != ThermalScalingTier.THROTTLE_HOT &&
                         curTel.thermalScalingTier != ThermalScalingTier.SHED_LAYERS_CRITICAL
+                    if (measuredMemBwGbps <= 0.0) {
+                        measuredMemBwGbps = HardwareProbe.measureMemoryBandwidthGbps()
+                    }
+                    val computeScale = curTel.calibration.performanceScore
+                        .coerceIn(10, 100)
+                        .toDouble() / 100.0
+                    put("computeTflops", computeScale * if (vkReady) 8.0 else 3.0)
+                    put("memBwGbps", measuredMemBwGbps)
+                    put("calibrationScore", curTel.calibration.performanceScore)
+                    val storageStats = StatFs(applicationContext.filesDir.path)
+                    put("storageTotalMb", storageStats.totalBytes / (1024L * 1024L))
+                    put("storageFreeMb", storageStats.availableBytes / (1024L * 1024L))
+                    put("cpuUsagePct", HardwareProbe.readCpuUsagePct())
+                    put("gpuUsagePct", 0.0)
+                    put("linkType", if (isUsb || lanAdvertiseIp == "127.0.0.1") "USB-C Tunnel" else "Wi-Fi LAN")
                     put("nativeRpcReady", isNativeRpcRunning)
                     put("vulkanSupported", vkReady)
                     put("vulkan16BitStorage", vkReady)
@@ -2918,6 +2928,20 @@ object HardwareProbe {
      * Scans readable non-root Linux/Android thermal zones (/sys/class/thermal/thermal_zoneN)
      * prioritizing internal SoC/CPU/skin/GPU sensors to capture real internal heat before battery lags.
      */
+    internal fun measureMemoryBandwidthGbps(): Double {
+        val size = 32 * 1024 * 1024
+        val source = ByteArray(size) { (it and 0xFF).toByte() }
+        val destination = ByteArray(size)
+        val repetitions = 4
+        val started = System.nanoTime()
+        repeat(repetitions) {
+            System.arraycopy(source, 0, destination, 0, size)
+        }
+        val seconds = (System.nanoTime() - started) / 1_000_000_000.0
+        if (seconds <= 0.0) return 0.0
+        return (size.toDouble() * 2.0 * repetitions / 1_000_000_000.0) / seconds
+    }
+
     internal fun readCpuUsagePct(): Double = runCatching {
         fun sample(): Pair<Long, Long>? {
             val line = runCatching {

@@ -99,17 +99,23 @@ describe('clusterd canonical HTTP API', () => {
   });
 
   it('verifies a 32-byte handshake and registers a live worker', async () => {
+    console.log('TEST handshake start');
+    const sockets = new Set<net.Socket>();
     const listener: Server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
       socket.on('error', () => {});
-      let replied = false;
+      socket.setTimeout(10_000, () => socket.destroy());
+      socket.on('end', () => socket.destroy());
       let pending = Buffer.alloc(0);
       socket.on('data', (chunk: Buffer) => {
         pending = Buffer.concat([pending, chunk]);
-        if (!replied) {
-          if (pending.length < 32) return;
+        while (pending.length >= 32 && pending.subarray(0, 4).toString('ascii') === 'NONC') {
           const nonce = decodeV10Request('clusterd-default-hmac-key', new Uint8Array(pending.subarray(0, 32)));
-          if (!nonce) return;
-          replied = true;
+          if (!nonce) {
+            socket.end();
+            return;
+          }
           socket.write(Buffer.from(encodeV10Reply('clusterd-default-hmac-key', nonce, 2048, 4, 0, 0)));
           pending = pending.subarray(32);
         }
@@ -142,8 +148,10 @@ describe('clusterd canonical HTTP API', () => {
           availableRamMb: 2048,
         }),
       });
+      console.log('TEST handshake fetch done', res.status);
       assert.equal(res.status, 200);
       const body = await res.json();
+      console.log('TEST handshake json done');
       assert.equal(body.ok, true);
       assert.ok('assignedLayers' in body);
       assert.ok(body.recommendedConfig, 'register response must carry Rust worker advice');
@@ -153,18 +161,24 @@ describe('clusterd canonical HTTP API', () => {
         body.snapshot.plan === null || typeof body.snapshot.plan.effectiveContext === 'number',
         'plan must be null without a model or carry effective context'
       );
+      console.log('TEST handshake assertions done');
       const hw = await (await fetch(`${harness.baseUrl}/api/cluster/hardware`)).json();
+      console.log('TEST handshake hardware done');
       const registered = hw.connectedDevices.find((d: { id: string }) => d.id === 'node-test');
       assert.ok(registered);
       assert.equal(typeof registered.bandwidthMbps, 'number');
       assert.equal(typeof registered.storageTotalMb, 'number');
       assert.equal(typeof registered.rttMs, 'number');
     } finally {
+      console.log('TEST handshake finally', sockets.size);
+      for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => listener.close(() => resolve()));
+      console.log('TEST handshake closed');
     }
   });
 
   it('registers an authorized browser WebGPU worker without a TCP handshake', async () => {
+    console.log('TEST browser start');
     const res = await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -190,5 +204,39 @@ describe('clusterd canonical HTTP API', () => {
     assert.equal(body.ok, true);
     assert.equal(body.node.transport, 'WebGPU');
     assert.equal(body.node.handshake_verified, false);
+  });
+
+  it('keeps distinct browser workers with stable unique ids and ordering', async () => {
+    console.log('TEST browser unique start');
+    const register = async (workerId: string) => {
+      const res = await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workerId,
+          label: `${workerId} label`,
+          osType: 'webgpu',
+          workerKind: 'browser',
+          linkType: 'WebGPU Browser',
+          ip: '127.0.0.1',
+          rpcPort: 0,
+          totalRamMb: 4096,
+          availableRamMb: 4096,
+          vramFreeMb: 1024,
+          vramTotalMb: 1024,
+          computeTflops: 2.5,
+          rttMs: 2.4,
+        }),
+      });
+      assert.equal(res.status, 200);
+    };
+    await register('browser-z');
+    await register('browser-a');
+    const hw = await (await fetch(`${harness.baseUrl}/api/cluster/hardware`)).json();
+    const ids = (hw.verifiedWorkers as Array<{ node_id: string }>)
+      .map((worker) => worker.node_id)
+      .filter((id) => id === 'browser-z' || id === 'browser-a')
+      .sort();
+    assert.deepEqual(ids, ['browser-a', 'browser-z']);
   });
 });

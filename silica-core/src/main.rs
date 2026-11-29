@@ -162,9 +162,15 @@ async fn cached_adb_serials(state: &AppState) -> Vec<String> {
             return serials.clone();
         }
     }
-    let serials = tokio::task::spawn_blocking(setup_adb_usb_tunnels)
-        .await
-        .unwrap_or_default();
+    let serials = match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(setup_adb_usb_tunnels),
+    )
+    .await
+    {
+        Ok(Ok(serials)) => serials,
+        _ => Vec::new(),
+    };
     *state.adb_cache.write().await = Some((now, serials.clone()));
     serials
 }
@@ -177,6 +183,21 @@ fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> Model
         }
     }
     serde_json::from_value(value).unwrap_or_else(|_| base.clone())
+}
+
+fn measured_mem_bw_gbps() -> f64 {
+    static CACHE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        const SIZE: usize = 64 * 1024 * 1024;
+        let source = vec![7u8; SIZE];
+        let mut destination = vec![0u8; SIZE];
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            destination.copy_from_slice(&source);
+        }
+        let seconds = started.elapsed().as_secs_f64().max(1e-6);
+        (SIZE as f64 * 2.0 * 4.0 / 1_000_000_000.0) / seconds
+    })
 }
 
 async fn inspect_context(state: &AppState) -> (u32, String) {
@@ -429,7 +450,7 @@ async fn reload_model_handler(
         available_ram_mb: hw.available_ram_mb,
         vram_total_mb: hw.vram_total_mb,
         vram_free_mb: hw.vram_free_mb,
-        mem_bw_gbps: if hw.vram_total_mb > 0.0 { 240.0 } else { 52.0 },
+        mem_bw_gbps: measured_mem_bw_gbps(),
         big_cores: hw.big_cores,
         rtt_p95_ms: 0.2,
         bandwidth_mbps: 10000.0,
@@ -777,7 +798,7 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         available_ram_mb: hw.available_ram_mb,
         vram_total_mb: hw.vram_total_mb,
         vram_free_mb: hw.vram_free_mb,
-        mem_bw_gbps: if hw.vram_total_mb > 0.0 { 240.0 } else { 52.0 },
+        mem_bw_gbps: measured_mem_bw_gbps(),
         big_cores: hw.big_cores,
         rtt_p95_ms: 0.2,
         bandwidth_mbps: 10000.0,

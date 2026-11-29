@@ -64,6 +64,10 @@ pub struct WorkerRegisterRequest {
     pub worker_kind: Option<String>,
     #[serde(alias = "rttMs", default)]
     pub rtt_ms: Option<f64>,
+    #[serde(alias = "safeCapMb", default)]
+    pub safe_cap_mb: Option<f64>,
+    #[serde(alias = "calibrationScore", default)]
+    pub calibration_score: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,8 +156,20 @@ impl WorkerRegistry {
             ip: req.ip,
             rpc_port: port,
             transport,
-            total_ram_mb: req.total_ram_mb.max(frame.safe_cap_mb as f64 * 2.0),
-            available_ram_mb: req.available_ram_mb.max(frame.safe_cap_mb as f64),
+            total_ram_mb: if req.total_ram_mb > 0.0 {
+                req.total_ram_mb
+            } else {
+                frame.safe_cap_mb as f64 * 2.0
+            },
+            available_ram_mb: {
+                let reported_safe = req.safe_cap_mb.unwrap_or(frame.safe_cap_mb as f64).max(1.0);
+                let total = if req.total_ram_mb > 0.0 {
+                    req.total_ram_mb
+                } else {
+                    reported_safe * 2.0
+                };
+                req.available_ram_mb.max(reported_safe).min(total)
+            },
             vram_total_mb: req.vram_total_mb.unwrap_or(0.0),
             vram_free_mb: req.vram_free_mb.unwrap_or(0.0),
             mem_bw_gbps: req.mem_bw_gbps.unwrap_or(28.0),
@@ -175,9 +191,10 @@ impl WorkerRegistry {
             gpu_usage_pct: req.gpu_usage_pct.unwrap_or(0.0),
             storage_total_mb: req.storage_total_mb.unwrap_or(0.0),
             storage_free_mb: req.storage_free_mb.unwrap_or(0.0),
-            compute_tflops: req
-                .compute_tflops
-                .unwrap_or_else(|| (req.mem_bw_gbps.unwrap_or(28.0) / 45.0 * 10.0).round() / 10.0),
+            compute_tflops: req.compute_tflops.unwrap_or_else(|| {
+                let calibration = req.calibration_score.unwrap_or(50) as f64 / 100.0;
+                (calibration * 6.0).round() / 10.0
+            }),
             handshake_verified: !browser_worker,
             heartbeat_age_s: 0,
         };
@@ -303,13 +320,25 @@ pub fn setup_adb_usb_tunnels() -> Vec<String> {
                 .output();
             for port in ["50055", "50056"] {
                 let _ = Command::new("adb")
-                    .args(["-s", &serial, "forward", &format!("tcp:{}", port), &format!("tcp:{}", port)])
+                    .args([
+                        "-s",
+                        &serial,
+                        "forward",
+                        &format!("tcp:{}", port),
+                        &format!("tcp:{}", port),
+                    ])
                     .output();
             }
             if let Ok(extra) = std::env::var("CLUSTER_ADB_RPC_PORT") {
                 if !extra.is_empty() {
                     let _ = Command::new("adb")
-                        .args(["-s", &serial, "forward", &format!("tcp:{}", extra), &format!("tcp:{}", extra)])
+                        .args([
+                            "-s",
+                            &serial,
+                            "forward",
+                            &format!("tcp:{}", extra),
+                            &format!("tcp:{}", extra),
+                        ])
                         .output();
                 }
             }
@@ -341,7 +370,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_duplicate_worker_id_from_a_different_endpoint() {
         let registry = WorkerRegistry::new("secret".to_string());
-        assert!(registry.register_and_verify(browser_request("worker-a", 50055)).await.is_ok());
+        assert!(registry
+            .register_and_verify(browser_request("worker-a", 50055))
+            .await
+            .is_ok());
         let error = registry
             .register_and_verify(browser_request("worker-a", 50056))
             .await
@@ -353,7 +385,10 @@ mod tests {
     async fn active_workers_are_sorted_by_node_id() {
         let registry = WorkerRegistry::new("secret".to_string());
         for id in ["worker-z", "worker-a", "worker-m"] {
-            assert!(registry.register_and_verify(browser_request(id, 50055)).await.is_ok());
+            assert!(registry
+                .register_and_verify(browser_request(id, 50055))
+                .await
+                .is_ok());
         }
         let ids: Vec<String> = registry
             .active_verified_workers()
@@ -364,4 +399,3 @@ mod tests {
         assert_eq!(ids, vec!["worker-a", "worker-m", "worker-z"]);
     }
 }
-

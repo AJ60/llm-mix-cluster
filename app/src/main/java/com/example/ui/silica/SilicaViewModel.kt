@@ -880,17 +880,9 @@ class SilicaViewModel(
         // When Master cluster snapshot is available, reconcile topology to avoid duplicate self-nodes
         if (snapshot != null && snapshot.nodes.isNotEmpty()) {
             val masterNode = snapshot.nodes.firstOrNull { it.isMaster }
-            val modelToken = telemetry.deviceModel.trim().substringAfterLast(" ")
+            val localWorkerId = telemetry.workerId
             val phoneNode = snapshot.nodes.firstOrNull { remote ->
-                !remote.isMaster && (
-                    remote.osType.contains("android", ignoreCase = true) ||
-                    remote.id.contains("android", ignoreCase = true) ||
-                    (modelToken.length >= 3 && remote.label.contains(modelToken, ignoreCase = true)) ||
-                    remote.label.contains("Redmi", ignoreCase = true) ||
-                    remote.label.contains("Note", ignoreCase = true) ||
-                    remote.label.contains("Phone", ignoreCase = true) ||
-                    remote.id.contains("dev-", ignoreCase = true)
-                )
+                !remote.isMaster && localWorkerId.isNotBlank() && remote.id == localWorkerId
             } ?: snapshot.nodes.firstOrNull { !it.isMaster }
             val otherWorkers = snapshot.nodes.filter { it != masterNode && it != phoneNode }
 
