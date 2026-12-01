@@ -6,7 +6,8 @@ use super::HostHardwareSnapshot;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::JobObjects::{
@@ -165,6 +166,42 @@ fn query_windows_storage_mb() -> (f64, f64) {
     }
 }
 
+fn query_windows_cpu_temp_c() -> f64 {
+    static CACHE: OnceLock<Mutex<(Instant, f64)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), 0.0)));
+    if let Ok(guard) = cache.lock() {
+        if guard.0.elapsed() < Duration::from_secs(10) {
+            return guard.1;
+        }
+    }
+    let output = Command::new("powershell")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance -Namespace root/cimv2 -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Select-Object -First 1).HighPrecisionTemperature",
+        ])
+        .output();
+    let temp_c = match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .map(|tenths_k| (tenths_k / 10.0) - 273.15)
+                .filter(|c| *c > 0.0 && *c < 130.0)
+                .unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Instant::now(), temp_c);
+    }
+    temp_c
+}
+
 pub fn probe_windows_hardware() -> HostHardwareSnapshot {
     let (total_ram_mb, available_ram_mb) = query_windows_ram_mb();
     let cpu_cores = std::thread::available_parallelism()
@@ -173,6 +210,7 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows-node".to_string());
     let (storage_total_mb, storage_free_mb) = query_windows_storage_mb();
     let cpu_usage_pct = query_windows_cpu_usage_pct();
+    let cpu_temp_c = query_windows_cpu_temp_c();
     let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) =
         match probe_nvidia_gpu() {
             Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
@@ -190,7 +228,7 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
         gpu_name,
         cpu_cores,
         big_cores: (cpu_cores / 2).max(2),
-        cpu_temp_c: 0.0,
+        cpu_temp_c,
         gpu_temp_c,
         cpu_usage_pct,
         gpu_usage_pct,

@@ -45,7 +45,7 @@ npm run dev      # builds client then runs Rust clusterd: http://localhost:3000
 npm run lint     # tsc --noEmit
 
 # 4. Run automated test suite (Node.js test runner)
-npm test         # 43 tests covering planners, tuners, catalogs & the live clusterd API
+npm test         # 59 tests across 8 suites covering planners, tuners, settings, catalogs & live clusterd API/E2E
 
 # 5. Build production bundle (client assets + standalone server bundle)
 npm run build    # Client only; Rust embeds dist/ at compile time
@@ -77,17 +77,12 @@ and `librpc_server_exec.so` for `arm64-v8a`); devices without a verified Vulkan 
 `VK_KHR_16bit_storage` driver fall back to ARM NEON, with DOTPROD/i8mm kept enabled when the
 CPU advertises them.
 
-## Local hardware verification (2026-11-26)
+## Local hardware verification (2026-12-01)
 
-Verified with an RTX 3050 host and a Samsung SM-G990E (Android 16, Mali-G78 Vulkan 1.1, ASIMDDP but no i8mm):
-`npm run build:client && cargo build --manifest-path silica-core/Cargo.toml`, start `clusterd`,
-`adb reverse tcp:3000 tcp:3000`, `adb forward tcp:50055 tcp:50055`, then
-`adb shell am start -n com.aistudio.clusterlab.kxmpzq/com.example.service.RpcControlActivity`.
-For two devices at once, run `python3 scripts/verify_two_android_nodes.py --install` — it assigns
-host ports 50055/50056 via `--ei extra_rpc_port`, sets per-device `adb reverse/forward`, and asserts
-both workers register. The device registers over the verified handshake and appears in `/api/cluster/state`; the Vulkan
-1.1 device correctly falls back to ARM NEON. The control activity passes
-`EXTRA_FORCE_EMBEDDED_RPC` for handshake-only debugging — real inference still needs a native RPC worker.
+Verified with an RTX 3050 Windows host, a Samsung SM-G990E (`RZCT810AMVV`, Mali-G78, Vulkan 1.1), and a Xiaomi Redmi Note 7 Pro (`ab52c291`, Adreno 612, Vulkan 1.1):
+`npm run build:client && cargo build --release --manifest-path silica-core/Cargo.toml`, then run `python scripts/verify_two_android_nodes.py --install --native-rpc` — it assigns host ports `50055/51055` and `50056/51056`, sets per-device `adb reverse/forward`, launches `RpcControlActivity` with `--ez extra_native_rpc true`, and verifies both workers register on `/api/cluster/hardware`. Both Vulkan 1.1 devices cleanly fall back to ARMv8.0-A NEON CPU execution (`rpc_backend_zero_fallback_cpu=1`).
+
+Desktop packaging (`src-tauri/`) wraps `clusterd` as a loopback sidecar and navigates to `http://127.0.0.1:3000` once `/health` is ready.
 
 For LAN mode, start `clusterd --bind 0.0.0.0` with `CLUSTER_API_TOKEN` set and open the UI with
 `?apiToken=<token>`; CLI/workers read the same value from `CLUSTER_API_TOKEN`.

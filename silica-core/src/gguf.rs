@@ -59,6 +59,7 @@ pub struct GgufModelCard {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 enum GgufValue {
     U8(u8),
     I8(i8),
@@ -156,10 +157,10 @@ fn read_value<R: Read + Seek>(
                 2 | 3 => {
                     r.seek(SeekFrom::Current((len * 2) as i64))?;
                 }
-                4 | 5 | 6 => {
+                4..=6 => {
                     r.seek(SeekFrom::Current((len * 4) as i64))?;
                 }
-                10 | 11 | 12 => {
+                10..=12 => {
                     r.seek(SeekFrom::Current((len * 8) as i64))?;
                 }
                 _ => {
@@ -261,7 +262,7 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<(PathBuf, f64)> {
     }
 
     let stem_prefix: String = model_name
-        .split(|c: char| c == '-' || c == '_' || c == '.')
+        .split(['-', '_', '.'])
         .next()
         .unwrap_or("")
         .to_string();

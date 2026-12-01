@@ -55,6 +55,7 @@ pub fn validate_draft_vocab(
 
 /// Pure-Rust N-gram Prompt Lookup decoder: searches prompt history for the longest suffix match
 /// and proposes up to `max_draft` continuation tokens with zero extra VRAM cost.
+#[allow(dead_code)]
 pub fn prompt_lookup_ngram(tokens: &[u32], ngram_size: usize, max_draft: usize) -> Vec<u32> {
     if ngram_size == 0 || max_draft == 0 || tokens.len() <= ngram_size {
         return Vec::new();

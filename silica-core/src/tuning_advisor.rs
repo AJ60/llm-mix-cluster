@@ -421,18 +421,40 @@ pub fn analyze(
                 ),
             );
         } else if allocated_layers == 0 && !over_hot {
-            penalty += 15;
-            push_item(
-                &mut items,
-                &format!("worker-idle-{}", node_id),
-                "warning",
-                format!("{} has 0L active in RAM Residency", label),
-                format!(
-                    "Worker is connected but idle; auto-config can assign layers and {} threads.",
-                    recommended_threads
-                ),
-                "Activates phone compute",
-            );
+            let native_ready = plan_node
+                .get("rpcNativeReady")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pruned = plan_node
+                .get("pruned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if pruned || !native_ready {
+                // Connection alone is not enough to run layers: without a native
+                // ggml RPC backend the worker is intentionally pruned. Do not imply
+                // it can take layers and do not penalize the cluster for it.
+                push_item(
+                    &mut items,
+                    &format!("worker-no-native-{}", node_id),
+                    "info",
+                    format!("{} connected (master-only)", label),
+                    "Worker is reachable but its native ggml RPC backend is not ready, so it cannot receive layers yet. Inference runs on the master until the worker is rebuilt with native RPC.",
+                    "Explains why inference stays on the master",
+                );
+            } else {
+                penalty += 15;
+                push_item(
+                    &mut items,
+                    &format!("worker-idle-{}", node_id),
+                    "warning",
+                    format!("{} has 0L active in RAM Residency", label),
+                    format!(
+                        "Worker is connected but idle; auto-config can assign layers and {} threads.",
+                        recommended_threads
+                    ),
+                    "Activates phone compute",
+                );
+            }
         }
 
         worker_configs.insert(

@@ -1,9 +1,9 @@
+#![allow(dead_code)]
 //! Bit-exact 32-byte GGUF / RPC v9 / v1.0.0 handshake & keyed authentication protocol.
 //! Matches Android Kotlin `RpcService.computeClusterAuthToken` and `build32ByteGgufHandshake`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const HANDSHAKE_CHALLENGE: &[u8] = b"GGUF_PROBE_V9";
@@ -459,6 +459,7 @@ pub fn probe_worker_link_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn auth_token_is_deterministic_and_verifies() {
@@ -511,7 +512,7 @@ mod tests {
                     &nonce_arr,
                     4096,
                     8,
-                    decoded.flags as u16,
+                    { decoded.flags },
                     decoded.status
                 )[..],
                 reply_arr[..]
@@ -520,7 +521,7 @@ mod tests {
     }
 
     fn hex_to_bytes(value: &str) -> Option<Vec<u8>> {
-        if value.len() % 2 != 0 {
+        if !value.len().is_multiple_of(2) {
             return None;
         }
         (0..value.len())

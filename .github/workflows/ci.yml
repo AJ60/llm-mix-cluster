@@ -3,6 +3,7 @@ name: Silica Cluster CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
@@ -105,3 +106,87 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror app/src/main/cpp/rpc_server_test.cpp -ldl -pthread -o /tmp/rpc_server_test
           /tmp/rpc_server_test
+
+  nightly:
+    name: Nightly Artifacts (main pushes)
+    needs: [frontend-verify, rust-verify]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Build web bundle
+        run: npm ci && npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build clusterd release
+        run: cargo build --release --manifest-path silica-core/Cargo.toml
+
+      - name: Upload nightly artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: silica-nightly-${{ github.sha }}
+          path: |
+            dist/
+            silica-core/target/release/clusterd
+
+  release:
+    name: Release Artifacts (tag v*)
+    needs: [frontend-verify, rust-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Build web bundle
+        run: npm ci && npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build clusterd release
+        run: cargo build --release --manifest-path silica-core/Cargo.toml
+
+      - name: Install Tauri system deps & build desktop shell
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Setup JDK 17 + Android SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build Android debug APK
+        run: |
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: silica-release-${{ github.ref_name }}
+          path: |
+            dist/
+            silica-core/target/release/clusterd
+            src-tauri/target/release/silica-desktop
+            app/build/outputs/apk/debug/app-debug.apk

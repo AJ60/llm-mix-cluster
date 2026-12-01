@@ -1259,6 +1259,7 @@ object RpcInitializer {
         val cliFlags = buildList {
             add("-H"); add(hostIp)
             add("-p"); add(port.toString())
+            add("--ggml-rpc-port"); add((port + 1000).toString())
             add("-t"); add(threads.toString())
             add("-c")
             if (forceNeonCpu) {

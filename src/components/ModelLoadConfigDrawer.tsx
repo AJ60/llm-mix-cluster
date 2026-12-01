@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
   BackendTuningConfig,
   ClusterTuningAdvice,
   ContextLengthOption,
+  EngineRuntimeStatus,
   GgufModelPreset,
   KvCacheQuantOption,
   SpeculativeMode,
@@ -24,11 +25,14 @@ interface ModelLoadConfigDrawerProps {
   model: GgufModelPreset;
   config: BackendTuningConfig;
   plan: StarClusterPlan;
+  engineStatus?: EngineRuntimeStatus;
   tuningAdvice?: ClusterTuningAdvice | null;
+  configDirty?: boolean;
   onUpdateConfig: (patch: Partial<BackendTuningConfig>) => void;
   onApplyAndReload: (spawnLocalBinary: boolean) => Promise<{ ok: boolean; message: string }>;
   onResetDefaults: () => void;
   onClose: () => void;
+  onOpenModels?: () => void;
 }
 
 const CONTEXT_OPTIONS: ContextLengthOption[] = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
@@ -39,14 +43,39 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
   model,
   config,
   plan,
+  engineStatus,
   tuningAdvice,
+  configDirty = false,
   onUpdateConfig,
   onApplyAndReload,
   onResetDefaults,
   onClose,
+  onOpenModels,
 }) => {
   const [reloading, setReloading] = useState(false);
   const [reloadResult, setReloadResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    const focusTimer = window.setTimeout(() => {
+      drawerRef.current?.querySelector<HTMLElement>('button, input, select, textarea')?.focus();
+    }, 0);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener('keydown', onKeyDown);
+      window.clearTimeout(focusTimer);
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -54,6 +83,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
     (n) => n.role === 'Worker' && n.rpcNativeReady === false
   );
   const missingLocalFile = !model.isLocal || !model.localPath;
+  const effectiveContext = plan.effectiveContext ?? 0;
 
   const handleReload = async () => {
     setReloading(true);
@@ -73,7 +103,10 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
       aria-modal="true"
       aria-label="Advanced Model Load Config and Reload"
     >
-      <div className="w-full max-w-xl h-full bg-white dark:bg-[#0E1525] border-l border-slate-200 dark:border-slate-800 flex flex-col">
+      <div
+        ref={drawerRef}
+        className="w-full max-w-xl h-full bg-white dark:bg-[#0E1525] border-l border-slate-200 dark:border-slate-800 flex flex-col"
+      >
         {/* Drawer Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
           <div>
@@ -81,8 +114,13 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
               <SlidersHorizontal className="w-3.5 h-3.5" />
               Model Load Config & Hot-Reload
             </p>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 mt-0.5 flex items-center gap-2">
               {model.name}
+              {configDirty && (
+                <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                  Unsaved draft
+                </span>
+              )}
             </h2>
           </div>
           <button
@@ -136,7 +174,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                     onClick={() => onUpdateConfig(advice.autoTunePatch)}
                     className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] transition-colors"
                   >
-                    Apply Optimal Flags
+                    Stage Optimal Flags
                   </button>
                 </div>
                 <ul className="space-y-1 text-[11px] text-amber-900 dark:text-amber-200/90">
@@ -156,9 +194,21 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
             {missingLocalFile && (
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-300 flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  This is a catalog preset with no local file path. Use <strong>Browse GGUF</strong>{' '}
-                  to select a local <code className="font-mono-num">.gguf</code> file before loading.
+                <span className="flex-1">
+                  This model has no server-local file path. Choose a scanned GGUF or enter its full
+                  server-side path in Models Hub.
+                  {onOpenModels && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenModels();
+                      }}
+                      className="mt-2 block px-2.5 py-1 rounded-md border border-amber-500/40 text-[11px] font-medium hover:bg-amber-500/10"
+                    >
+                      Open Models Hub
+                    </button>
+                  )}
                 </span>
               </div>
             )}
@@ -167,11 +217,9 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-300 flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  {handshakeOnlyWorkers.map((w) => w.label).join(', ')} is connected in handshake-only
-                  mode (missing native <code className="font-mono-num">librpc_server_exec.so</code>).
-                  To offload layers to it, bundle native <code className="font-mono-num">rpc-server</code>{' '}
-                  in the APK or run <code className="font-mono-num">rpc-server -H 0.0.0.0 -p 50052 -c</code>{' '}
-                  in Termux.
+                  {handshakeOnlyWorkers.map((w) => w.label).join(', ')} is connected but not native-RPC
+                  ready (v10 handshake: {handshakeOnlyWorkers.some((w) => w.handshakeVerified) ? 'verified' : 'unverified'}).
+                  No layers will be assigned until ggml RPC opcode dispatch is available on its configured port.
                 </span>
               </div>
             )}
@@ -196,6 +244,12 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                   </option>
                 ))}
               </select>
+              {effectiveContext > 0 && effectiveContext !== config.contextLength && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-400 block pt-0.5">
+                  Effective after reload: {effectiveContext.toLocaleString()} tokens
+                  (memory-fit clamp)
+                </span>
+              )}
             </label>
 
             <label className="space-y-1.5 block">
@@ -419,6 +473,15 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 checked: config.moeCpuOffload,
                 onChange: (v: boolean) => onUpdateConfig({ moeCpuOffload: v }),
               },
+              ...(model.architecture === 'MoE'
+                ? [
+                    {
+                      label: 'Low-VRAM GPU Assist (partial -ngl, experts stay on CPU)',
+                      checked: config.gpuAssist === true,
+                      onChange: (v: boolean) => onUpdateConfig({ gpuAssist: v }),
+                    },
+                  ]
+                : []),
               {
                 label: `Disable mmap (-lm none · auto ${plan.useNoMmap ? 'ON >=1.15x' : 'OFF <1.15x'})`,
                 checked: config.forceNoMmap ?? plan.useNoMmap,
@@ -443,11 +506,16 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
           {/* Generated Verified Stock CLI Preview */}
           <div className="space-y-1.5">
             <span className="font-medium text-slate-700 dark:text-slate-300">
-              Verified Stock llama.cpp v1.0.0 Launch Flags
+              Applied plan flags (last reload)
             </span>
             <pre className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#090D16] font-mono-num text-[11px] text-slate-700 dark:text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">
-              llama-server {plan.cliArgs.join(' ')}
+              llama-server {(engineStatus?.cliArgs?.length ? engineStatus.cliArgs : plan.cliArgs).join(' ')}
             </pre>
+            {configDirty && (
+              <span className="text-[11px] text-amber-700 dark:text-amber-400 block">
+                Draft changes are not reflected above until you apply and reload.
+              </span>
+            )}
           </div>
         </div>
 
@@ -483,7 +551,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
           </button>
           <button
             type="button"
-            disabled={reloading}
+            disabled={reloading || missingLocalFile}
             onClick={handleReload}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
           >
@@ -500,6 +568,21 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
             )}
           </button>
         </div>
-    </div>
+
+        {reloading && (engineStatus?.reloadProgressPct ?? 0) > 0 && (
+          <div className="px-5 pb-4">
+            <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 transition-all"
+                style={{ width: `${Math.min(100, engineStatus?.reloadProgressPct ?? 0)}%` }}
+              />
+            </div>
+            <p className="mt-1 text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+              {Math.round(engineStatus?.reloadProgressPct ?? 0)}% · {engineStatus?.lastEvent}
+            </p>
+          </div>
+        )}
+
+      </div>
   );
 };

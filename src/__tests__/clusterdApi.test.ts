@@ -19,6 +19,9 @@ describe('clusterd canonical HTTP API', () => {
     const health = await (await fetch(`${harness.baseUrl}/health`)).json();
     assert.equal(health.status, 'ok');
     assert.equal(health.runtime, 'rust-clusterd');
+    const version = await (await fetch(`${harness.baseUrl}/api/version`)).json();
+    assert.equal(version.runtime, 'rust-clusterd');
+    assert.ok(version.version);
     const beacon = await (await fetch(`${harness.baseUrl}/api/cluster/beacon`)).json();
     assert.equal(beacon.protocolVersion, 9);
     assert.equal(beacon.secret, undefined);
@@ -89,6 +92,65 @@ describe('clusterd canonical HTTP API', () => {
       })
     ).json();
     assert.equal(rejected.ok, false);
+  });
+
+  it('persists per-model chat sessions', async () => {
+    const base = `${harness.baseUrl}/api/chat/sessions`;
+    const modelId = 'session-test-model';
+    const created = await (
+      await fetch(base, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelId,
+          title: 'First chat',
+          messages: [{ id: 'u-1', role: 'user', content: 'hello cluster' }],
+        }),
+      })
+    ).json();
+    assert.equal(created.ok, true);
+    assert.equal(created.session.messageCount, 1);
+    assert.equal(created.session.messages[0].content, 'hello cluster');
+
+    const listed = await (
+      await fetch(`${base}?modelId=${encodeURIComponent(modelId)}`)
+    ).json();
+    assert.equal(listed.sessions.length, 1);
+    assert.equal(listed.sessions[0].title, 'First chat');
+
+    const otherModel = await (
+      await fetch(`${base}?modelId=other-model`)
+    ).json();
+    assert.equal(otherModel.sessions.length, 0);
+
+    const updated = await (
+      await fetch(`${base}/${created.session.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [
+            { id: 'u-1', role: 'user', content: 'hello cluster' },
+            { id: 'a-1', role: 'assistant', content: 'PONG' },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(updated.ok, true);
+    assert.equal(updated.session.messageCount, 2);
+
+    const fetched = await (
+      await fetch(`${base}/${created.session.id}`)
+    ).json();
+    assert.equal(fetched.session.messages.length, 2);
+
+    const deleted = await (
+      await fetch(`${base}/${created.session.id}`, { method: 'DELETE' })
+    ).json();
+    assert.equal(deleted.removed, true);
+    const afterDelete = await (
+      await fetch(`${base}?modelId=${encodeURIComponent(modelId)}`)
+    ).json();
+    assert.equal(afterDelete.sessions.length, 0);
   });
 
   it('returns a JSON 404 for unknown API endpoints on any method', async () => {
@@ -177,7 +239,80 @@ describe('clusterd canonical HTTP API', () => {
     }
   });
 
-  it('registers an authorized browser WebGPU worker without a TCP handshake', async () => {
+  it('keeps two workers that share a loopback endpoint', async () => {
+    const sockets = new Set<net.Socket>();
+    const listener: Server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', () => {});
+      socket.setTimeout(10_000, () => socket.destroy());
+      socket.on('end', () => socket.destroy());
+      let pending = Buffer.alloc(0);
+      socket.on('data', (chunk: Buffer) => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 32 && pending.subarray(0, 4).toString('ascii') === 'NONC') {
+          const nonce = decodeV10Request(
+            'clusterd-default-hmac-key',
+            new Uint8Array(pending.subarray(0, 32))
+          );
+          if (!nonce) {
+            socket.end();
+            return;
+          }
+          socket.write(
+            Buffer.from(
+              encodeV10Reply('clusterd-default-hmac-key', nonce, 2048, 4, 0, 0)
+            )
+          );
+          pending = pending.subarray(32);
+        }
+        while (pending.length >= 8 && pending.subarray(0, 4).toString('ascii') === 'BWPR') {
+          const length = pending.readUInt32LE(4);
+          if (pending.length < 8 + length) return;
+          const header = Buffer.alloc(8);
+          header.write('BWOK', 0, 'ascii');
+          header.writeUInt32LE(length, 4);
+          socket.write(Buffer.concat([header, pending.subarray(8, 8 + length)]));
+          pending = pending.subarray(8 + length);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    try {
+      const register = async (id: string) => {
+        const res = await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id,
+            label: id,
+            osType: 'android',
+            ip: '127.0.0.1',
+            rpcPort: address.port,
+            linkType: 'USB-C Tunnel',
+            totalRamMb: 4096,
+            availableRamMb: 2048,
+          }),
+        });
+        assert.equal(res.status, 200);
+      };
+      await register('node-a');
+      await register('node-b');
+      const state = await (await fetch(`${harness.baseUrl}/api/cluster/state`)).json();
+      const ids = (state.connectedWorkers as Array<{ nodeId: string }>)
+        .map((worker) => worker.nodeId)
+        .filter((id) => id === 'node-a' || id === 'node-b')
+        .sort();
+      assert.deepEqual(ids, ['node-a', 'node-b']);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+  });
+
+  it('rejects browser WebGPU worker registration by default', async () => {
     console.log('TEST browser start');
     const res = await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
       method: 'POST',
@@ -199,14 +334,13 @@ describe('clusterd canonical HTTP API', () => {
         linkBandwidthMbps: 900,
       }),
     });
-    assert.equal(res.status, 200);
+    assert.equal(res.status, 403);
     const body = await res.json();
-    assert.equal(body.ok, true);
-    assert.equal(body.node.transport, 'WebGPU');
-    assert.equal(body.node.handshake_verified, false);
+    assert.equal(body.ok, false);
+    assert.match(body.error, /disabled/);
   });
 
-  it('keeps distinct browser workers with stable unique ids and ordering', async () => {
+  it('never lists browser workers after rejected registrations', async () => {
     console.log('TEST browser unique start');
     const register = async (workerId: string) => {
       const res = await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
@@ -228,15 +362,14 @@ describe('clusterd canonical HTTP API', () => {
           rttMs: 2.4,
         }),
       });
-      assert.equal(res.status, 200);
+      assert.equal(res.status, 403);
     };
     await register('browser-z');
     await register('browser-a');
     const hw = await (await fetch(`${harness.baseUrl}/api/cluster/hardware`)).json();
     const ids = (hw.verifiedWorkers as Array<{ node_id: string }>)
       .map((worker) => worker.node_id)
-      .filter((id) => id === 'browser-z' || id === 'browser-a')
-      .sort();
-    assert.deepEqual(ids, ['browser-a', 'browser-z']);
+      .filter((id) => id === 'browser-z' || id === 'browser-a');
+    assert.deepEqual(ids, []);
   });
 });

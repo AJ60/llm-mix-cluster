@@ -7,14 +7,17 @@ import {
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
-import { GgufModelPreset, PlannedStarNode, StarClusterPlan } from '../types/starCluster';
+import { ConnectedWorkerInfo, GgufModelPreset, PlannedStarNode, StarClusterPlan } from '../types/starCluster';
 
 interface ClusterVisualizerTabProps {
   plan: StarClusterPlan;
   activeModel: GgufModelPreset;
+  connectedWorkers?: ConnectedWorkerInfo[];
   onRefresh?: () => void;
   onAutoBalance?: () => void;
   onStopAndFree?: () => void;
+  onConnectUsb?: () => void;
+  onOpenModels?: () => void;
 }
 
 const NODE_COLORS = [
@@ -32,11 +35,18 @@ function formatMem(mb: number): string {
 export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
   plan,
   activeModel,
+  connectedWorkers = [],
   onRefresh,
   onAutoBalance,
   onStopAndFree,
+  onConnectUsb,
+  onOpenModels,
 }) => {
   const [expandedTensorIndex, setExpandedTensorIndex] = useState<boolean>(false);
+  const plannedSpeed =
+    Number.isFinite(plan.estimatedClusterTokPerSec) && plan.estimatedClusterTokPerSec > 0
+      ? plan.estimatedClusterTokPerSec
+      : null;
 
   const master = plan.nodes.find((n) => n.role === 'Master') ?? plan.nodes[0];
   const rawWorkers = plan.nodes.filter(
@@ -62,7 +72,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
       quant: string;
       sizeMb: number;
       nodeLabel: string;
-      residency: 'RAM' | 'VRAM' | 'Flash Cache';
+      residency: 'RAM' | 'VRAM' | 'Estimated Flash';
     }> = [];
 
     // Master embeddings
@@ -86,7 +96,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         quant: activeModel.quant || 'Q4_K_M',
         sizeMb: Math.round((node.allocatedMb / Math.max(1, node.allocatedLayers)) * 0.25),
         nodeLabel: node.label,
-        residency: isCached ? 'Flash Cache' : node.safeVramMb > 0 ? 'VRAM' : 'RAM',
+        residency: isCached ? 'Estimated Flash' : node.safeVramMb > 0 ? 'VRAM' : 'RAM',
       });
       items.push({
         name: `blk.${sampleLayer}.ffn_gate.weight`,
@@ -94,7 +104,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         quant: activeModel.quant || 'Q4_K_M',
         sizeMb: Math.round((node.allocatedMb / Math.max(1, node.allocatedLayers)) * 0.45),
         nodeLabel: node.label,
-        residency: isCached ? 'Flash Cache' : node.safeVramMb > 0 ? 'VRAM' : 'RAM',
+        residency: isCached ? 'Estimated Flash' : node.safeVramMb > 0 ? 'VRAM' : 'RAM',
       });
     }
 
@@ -118,33 +128,131 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
   const masterY = svgH / 2;
   const workerX = 738;
 
+  // With no model loaded the server reports `plan: null`, so `plan.nodes` is
+  // empty. Rendering the topology below would dereference an undefined master
+  // and unmount the whole React tree (blank page until reload). All hooks are
+  // above this guard, so the hook order stays stable.
+  if (!master) {
+    return (
+      <div className="space-y-4 max-w-6xl mx-auto">
+        <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+              <Network className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">Cluster Visualizer &amp; Topology</h2>
+              <p className="text-xs text-[var(--text-muted)]">No cluster plan available yet</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {onConnectUsb && (
+              <button
+                type="button"
+                onClick={onConnectUsb}
+                className="px-2.5 py-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-300 text-xs font-medium transition-colors"
+              >
+                USB Sync
+              </button>
+            )}
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] hover:opacity-90 text-[var(--text-secondary)] text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Probe</span>
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-6 text-center space-y-3">
+          <p className="text-sm text-[var(--text-primary)] font-medium">Load a model to see layer placement</p>
+          <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto">
+            The visualizer appears once the master has an active GGUF model and a computed cluster plan.
+          </p>
+          {onOpenModels && (
+            <div className="pt-1 flex justify-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenModels}
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
+              >
+                Browse &amp; Load Model
+              </button>
+            </div>
+          )}
+          {connectedWorkers.length > 0 && (
+            <div className="pt-4 text-left">
+              <p className="text-[11px] font-mono uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                Connected workers ({connectedWorkers.length}) — awaiting model
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {connectedWorkers.map((worker) => (
+                  <div
+                    key={worker.nodeId}
+                    className={`px-3 py-2 rounded-lg border text-xs ${
+                      worker.nativeRpcReady === false
+                        ? 'border-amber-500/30 bg-amber-500/10'
+                        : 'border-emerald-500/30 bg-emerald-500/10'
+                    }`}
+                  >
+                    <div className={`font-semibold ${worker.nativeRpcReady === false ? 'text-amber-600 dark:text-amber-300' : 'text-emerald-600 dark:text-emerald-300'}`}>{worker.label}</div>
+                    <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                      {worker.ip}:{worker.rpcPort} · {worker.linkType} · age {worker.heartbeatAgeS}s
+                    </div>
+                    {worker.nativeRpcReady === false && (
+                      <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-1">
+                        Handshake only — native ggml RPC unavailable, 0 layers assigned
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4 max-w-6xl mx-auto">
       {/* Top Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-800 bg-[#0F172A] shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] shadow-xs">
         <div className="flex items-center gap-3">
-          <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+          <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
             <Network className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
-              <span>Cluster Visualizer & Topology</span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
-                {activeNodes.length} Active Nodes
+            <h2 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+              <span>Cluster Visualizer &amp; Topology</span>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--surface-2)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+                {activeNodes.length} Active · {standbyWorkers.length} Standby
               </span>
             </h2>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-[var(--text-muted)]">
               Proportional layer sharding across Master VRAM and Android Flash/RAM nodes
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {onConnectUsb && (
+            <button
+              type="button"
+              onClick={onConnectUsb}
+              className="px-2.5 py-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-300 text-xs font-medium transition-colors"
+            >
+              USB Sync
+            </button>
+          )}
           {onRefresh && (
             <button
               type="button"
               onClick={onRefresh}
-              className="px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] hover:opacity-90 text-[var(--text-secondary)] text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Probe</span>
@@ -154,7 +262,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
             <button
               type="button"
               onClick={onAutoBalance}
-              className="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              className="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Auto-Balance</span>
@@ -164,16 +272,62 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
             <button
               type="button"
               onClick={onStopAndFree}
-              className="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-medium transition-colors"
+              className="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 text-xs font-medium transition-colors"
             >
-              Stop & Free RAM
+              Stop &amp; Free RAM
             </button>
           )}
         </div>
       </div>
 
+      {/* Actionable Suggestions Strip */}
+      {(standbyWorkers.length > 0 || workers.length === 0 || plan.fitVerdict === 'Streaming') && (
+        <div className="px-4 py-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+            <Sparkles className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            <span>
+              <strong className="text-[var(--text-primary)]">Suggestions:</strong>{' '}
+              {workers.length === 0
+                ? 'No worker shards active yet — run USB Sync to attach connected phones.'
+                : standbyWorkers.length > 0
+                  ? `${standbyWorkers.length} phone(s) in standby — Auto-Balance or switch to a smaller GGUF to utilize all devices.`
+                  : 'Memory fit is tight — try Auto-Balance or a smaller quant.'}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onConnectUsb && workers.length === 0 && (
+              <button
+                type="button"
+                onClick={onConnectUsb}
+                className="px-2.5 py-1 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-600 dark:text-sky-300 font-medium transition-colors"
+              >
+                Sync USB Devices
+              </button>
+            )}
+            {onAutoBalance && (
+              <button
+                type="button"
+                onClick={onAutoBalance}
+                className="px-2.5 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-medium transition-colors"
+              >
+                Auto-Balance Shards
+              </button>
+            )}
+            {onOpenModels && (
+              <button
+                type="button"
+                onClick={onOpenModels}
+                className="px-2.5 py-1 rounded-full bg-[var(--surface-2)] hover:opacity-90 border border-[var(--border-subtle)] text-[var(--text-secondary)] font-medium transition-colors"
+              >
+                Browse Smaller Models
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {standbyWorkers.length > 0 && (
-        <div className="px-4 py-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-3">
+        <div className="px-4 py-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-3">
           <span>
             <strong>Standby / Fallback:</strong> {standbyWorkers.map((w) => `${w.label} (${w.statusNote || '0L assigned'})`).join(', ')}
           </span>
@@ -181,7 +335,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
             <button
               type="button"
               onClick={onAutoBalance}
-              className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium shrink-0"
+              className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 font-medium shrink-0"
             >
               Re-Attach RPC
             </button>
@@ -189,15 +343,15 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         </div>
       )}
 
-      {/* Topology Canvas Section */}
-      <div className="rounded-xl border border-slate-800 bg-[#0B0F17] p-4 overflow-x-auto shadow-inner">
+      {/* Topology Canvas Section (High-contrast dark canvas in both modes) */}
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[#0B1220] dark:bg-[#090D14] p-4 overflow-x-auto shadow-inner">
         <div className="flex items-center justify-between mb-2">
           <span className="text-xs font-mono uppercase tracking-wider text-slate-400 font-semibold flex items-center gap-1.5">
             <Activity className="w-3.5 h-3.5 text-emerald-400" />
             Live Star Topology
           </span>
           <span className="text-[11px] font-mono text-slate-400">
-            Speed: <strong className="text-emerald-400">~{plan.estimatedClusterTokPerSec} tok/s</strong> · Fit: <strong className="text-sky-400">{plan.fitVerdict}</strong>
+            Speed: <strong className="text-emerald-400">{plannedSpeed === null ? 'estimating' : `~${plannedSpeed.toFixed(1)} tok/s`}</strong> · Fit: <strong className="text-sky-400">{plan.fitVerdict}</strong>
           </span>
         </div>
 
@@ -252,7 +406,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     fontFamily="monospace"
                     fontWeight="bold"
                   >
-                    {w.rttMs || 0.5}ms · USB
+                    {Number(w.rttMs || 0).toFixed(1)}ms · USB
                   </text>
                 </g>
 
@@ -315,19 +469,19 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
       </div>
 
       {/* Layer Sharding Timeline */}
-      <div className="rounded-xl border border-slate-800 bg-[#0B0F17] p-4 space-y-2">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 space-y-2">
         <div className="flex items-center justify-between text-xs font-mono">
-          <span className="text-slate-300 font-semibold flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5 text-sky-400" />
+          <span className="text-[var(--text-primary)] font-semibold flex items-center gap-1.5">
+            <Layers className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" />
             Contiguous Layer Sharding Allocation
           </span>
-          <span className="text-slate-400">
-            Total Model Layers: <strong className="text-slate-200">{totalLayers}</strong> (L0 – L{totalLayers - 1})
+          <span className="text-[var(--text-muted)]">
+            Total Model Layers: <strong className="text-[var(--text-primary)]">{totalLayers}</strong> (L0 – L{totalLayers - 1})
           </span>
         </div>
 
         {/* Timeline Bar */}
-        <div className="h-9 w-full rounded-lg bg-slate-900 border border-slate-800 overflow-hidden flex p-0.5 gap-0.5">
+        <div className="h-9 w-full rounded-lg bg-[var(--surface-2)] border border-[var(--border-subtle)] overflow-hidden flex p-0.5 gap-0.5">
           {activeNodes.map((node, i) => {
             const pct = Math.max(4, (node.allocatedLayers / totalLayers) * 100);
             const color = NODE_COLORS[i % NODE_COLORS.length];
@@ -350,14 +504,14 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         </div>
 
         {/* Timeline Legend */}
-        <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px] font-mono text-slate-400">
+        <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px] font-mono text-[var(--text-muted)]">
           {activeNodes.map((node, i) => {
             const color = NODE_COLORS[i % NODE_COLORS.length];
             return (
               <div key={node.nodeId} className="flex items-center gap-1.5">
                 <div className="w-2.5 h-2.5 rounded-xs" style={{ backgroundColor: color.stroke }} />
-                <span className="text-slate-300 font-medium">{node.label}</span>
-                <span className="text-slate-500">
+                <span className="text-[var(--text-secondary)] font-medium">{node.label}</span>
+                <span className="text-[var(--text-muted)]">
                   ({node.allocatedLayers}L · {((node.allocatedLayers / totalLayers) * 100).toFixed(0)}%)
                 </span>
               </div>
@@ -372,21 +526,22 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
           const cap = node.safeRamMb + node.safeVramMb || 1;
           const used = node.allocatedMb || 0;
           const pct = Math.min(100, Math.round((used / cap) * 100));
+          const overCap = used > cap + 1;
           const color = NODE_COLORS[i % NODE_COLORS.length];
 
           return (
             <div
               key={node.nodeId}
-              className="p-3.5 rounded-xl border border-slate-800 bg-[#0F172A] space-y-2.5"
+              className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] space-y-2.5"
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <div className="w-2 h-2 rounded-full" style={{ backgroundColor: color.stroke }} />
-                  <span className="text-xs font-semibold text-slate-200 truncate max-w-[150px]">
+                  <span className="text-xs font-semibold text-[var(--text-primary)] truncate max-w-[150px]">
                     {node.label}
                   </span>
                 </div>
-                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--surface-2)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
                   {node.role}
                 </span>
               </div>
@@ -394,10 +549,10 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               {/* Progress Bar */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] font-mono">
-                  <span className="text-slate-400">Safety Cap Usage</span>
-                  <span className="text-slate-200 font-semibold">{pct}%</span>
+                  <span className="text-[var(--text-muted)]">Safety Cap Usage</span>
+                  <span className="text-[var(--text-primary)] font-semibold">{pct}%</span>
                 </div>
-                <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+                <div className="h-2 w-full rounded-full bg-[var(--surface-2)] overflow-hidden">
                   <div
                     className="h-full rounded-full transition-all duration-500"
                     style={{
@@ -406,21 +561,26 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 pt-0.5">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-muted)] pt-0.5">
                   <span>Allocated: {formatMem(used)}</span>
                   <span>Cap: {formatMem(cap)}</span>
                 </div>
+                {overCap && (
+                  <div className="text-[10px] font-mono text-rose-500 dark:text-rose-400 pt-0.5">
+                    Exceeds safe cap — weights will stream from disk
+                  </div>
+                )}
               </div>
 
               {/* Node Telemetry Details */}
-              <div className="pt-2 border-t border-slate-800/80 grid grid-cols-2 gap-2 text-[10px] font-mono text-slate-400">
+              <div className="pt-2 border-t border-[var(--border-subtle)] grid grid-cols-2 gap-2 text-[10px] font-mono text-[var(--text-muted)]">
                 <div>
-                  <span className="text-slate-500 block">Link</span>
-                  <span className="text-slate-300 font-medium">{node.linkType}</span>
+                  <span className="text-[var(--text-muted)] block">Link</span>
+                  <span className="text-[var(--text-secondary)] font-medium">{node.linkType}</span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Sharded</span>
-                  <span className="text-slate-300 font-medium">{node.allocatedLayers} Layers</span>
+                  <span className="text-[var(--text-muted)] block">Sharded</span>
+                  <span className="text-[var(--text-secondary)] font-medium">{node.allocatedLayers} Layers</span>
                 </div>
               </div>
             </div>
@@ -429,50 +589,53 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
       </div>
 
       {/* Per-Tensor Inspector Card */}
-      <div className="rounded-xl border border-slate-800 bg-[#0B0F17] overflow-hidden">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] overflow-hidden">
         <button
           type="button"
           onClick={() => setExpandedTensorIndex((v) => !v)}
-          className="w-full p-3.5 flex items-center justify-between bg-[#0F172A] hover:bg-[#152033] transition-colors text-left"
+          className="w-full p-3.5 flex items-center justify-between bg-[var(--surface-1)] hover:bg-[var(--surface-2)] transition-colors text-left"
         >
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-200 font-mono">
-            <Database className="w-4 h-4 text-emerald-400" />
-            <span>Per-Tensor Weight Residency Inspector ({inspectedTensors.length} Blocks)</span>
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] font-mono">
+            <Database className="w-4 h-4 text-emerald-500 dark:text-emerald-400" />
+            <span>Estimated Tensor Distribution ({inspectedTensors.length} Sample Blocks)</span>
+            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+              ESTIMATE
+            </span>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">
+          <span className="text-[11px] font-mono text-[var(--text-muted)]">
             {expandedTensorIndex ? 'Collapse ▲' : 'Inspect Tensors ▼'}
           </span>
         </button>
 
         {expandedTensorIndex && (
-          <div className="p-3 overflow-x-auto">
-            <table className="w-full text-left text-[11px] font-mono text-slate-300">
-              <thead className="border-b border-slate-800 text-slate-400 uppercase text-[10px]">
+          <div className="p-3 overflow-x-auto border-t border-[var(--border-subtle)]">
+            <table className="w-full text-left text-[11px] font-mono text-[var(--text-secondary)]">
+              <thead className="border-b border-[var(--border-subtle)] text-[var(--text-muted)] uppercase text-[10px]">
                 <tr>
                   <th className="pb-2">Tensor Name</th>
                   <th className="pb-2">Shape</th>
                   <th className="pb-2">Quant</th>
                   <th className="pb-2">Size</th>
                   <th className="pb-2">Assigned Node</th>
-                  <th className="pb-2">Residency</th>
+                  <th className="pb-2">Est. Residency</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {inspectedTensors.map((t, idx) => (
-                  <tr key={idx} className="hover:bg-slate-900/50 transition-colors">
-                    <td className="py-2 text-slate-200 font-medium">{t.name}</td>
-                    <td className="py-2 text-slate-400">{t.shape}</td>
-                    <td className="py-2 text-amber-400">{t.quant}</td>
-                    <td className="py-2 text-sky-400">{t.sizeMb} MB</td>
-                    <td className="py-2 text-slate-300">{t.nodeLabel}</td>
+                  <tr key={idx} className="hover:bg-[var(--surface-2)]/60 transition-colors">
+                    <td className="py-2 text-[var(--text-primary)] font-medium">{t.name}</td>
+                    <td className="py-2 text-[var(--text-muted)]">{t.shape}</td>
+                    <td className="py-2 text-amber-600 dark:text-amber-400">{t.quant}</td>
+                    <td className="py-2 text-sky-600 dark:text-sky-400">{t.sizeMb} MB</td>
+                    <td className="py-2 text-[var(--text-secondary)]">{t.nodeLabel}</td>
                     <td className="py-2">
                       <span
                         className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold ${
-                          t.residency === 'Flash Cache'
-                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                          t.residency === 'Estimated Flash'
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
                             : t.residency === 'VRAM'
-                              ? 'bg-purple-500/15 text-purple-400 border border-purple-500/30'
-                              : 'bg-blue-500/15 text-blue-400 border border-blue-500/30'
+                              ? 'bg-purple-500/15 text-purple-600 dark:text-purple-400 border border-purple-500/30'
+                              : 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30'
                         }`}
                       >
                         {t.residency}

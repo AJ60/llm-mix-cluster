@@ -1,13 +1,21 @@
-import { apiFetch, initApiTokenFromUrl } from './service/apiAuth';
-import React, { useCallback, useEffect, useState } from 'react';
+import { API_AUTH_CHANGED_EVENT, apiFetch, initApiTokenFromUrl } from './service/apiAuth';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Boxes,
+  ChevronLeft,
+  ChevronRight,
   MessageSquare,
   Moon,
   Network,
+  PanelLeft,
+  Play,
   PlugZap,
+  Settings as SettingsIcon,
+  SlidersHorizontal,
+  Square,
   Sun,
+  Usb,
 } from 'lucide-react';
 import {
   BackendTuningConfig,
@@ -16,27 +24,47 @@ import {
   GgufModelPreset,
   ClusterTuningAdvice,
   LiveHardwareProbe,
+  ConnectedWorkerInfo,
   RuntimeClusterSnapshot,
   StarClusterPlan,
 } from './types/starCluster';
 import { createDefaultBackendTuningConfig } from './domain/backendTuner';
+import {
+  SilicaSettings,
+  ThemeMode,
+  dismissMigrationBanner,
+  loadSettings,
+  resolveDarkTheme,
+  saveSettings,
+  shouldShowMigrationBanner,
+} from './domain/settings';
+import { SettingsPage } from './components/SettingsPage';
 import {
   ChatTurn,
   SseStreamStatus,
   clearChatStateCache,
   createDefaultSseStreamStatus,
   loadChatStateCache,
-  saveChatStateCache,
 } from './domain/chatStateCache';
+import {
+  ChatSessionDetail,
+  ChatSessionSummary,
+  createChatSession,
+  deleteChatSession,
+  getChatSession,
+  listChatSessions,
+  saveChatSession,
+} from './service/chatSessions';
 import { StarClusterDashboard } from './components/StarClusterDashboard';
 import { ModelsHubPage } from './components/ModelsHubPage';
 import { ChatStatePersister, STABLE_CHAT_PERSISTER_KEY } from './components/ChatStatePersister';
 import { ClusterVisualizerTab } from './components/ClusterVisualizerTab';
 import { ApiHarnessConnectPage } from './components/ApiHarnessConnectPage';
 import { ModelLoadConfigDrawer } from './components/ModelLoadConfigDrawer';
-import { JoinWorkerPage } from './components/JoinWorkerPage';
+import { useToast } from './components/Toaster';
+import { ConnectModal } from './components/ConnectModal';
 
-type NavTab = 'chat' | 'visualizer' | 'cluster' | 'models' | 'connect';
+type NavTab = 'chat' | 'visualizer' | 'cluster' | 'models' | 'connect' | 'settings';
 const EMPTY_PLAN: StarClusterPlan = {
   tierCode: 'C',
   tierLabel: 'Waiting for coordinator',
@@ -62,37 +90,36 @@ const EMPTY_PLAN: StarClusterPlan = {
 };
 
 
-const THEME_STORAGE_KEY = 'silica.theme.v1';
-
-function readInitialDarkTheme(): boolean {
-  if (typeof window === 'undefined') return true;
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light') return false;
-    if (saved === 'dark') return true;
-  } catch {
-    // ignore
-  }
-  return true;
-}
-
 initApiTokenFromUrl();
 
 export function App() {
-  const [pathname, setPathname] = useState<string>(() =>
-    typeof window !== 'undefined' ? window.location.pathname : '/'
-  );
+  const toast = useToast();
   const [activeTab, setActiveTab] = useState<NavTab>('chat');
-  const [isDarkTheme, setIsDarkTheme] = useState<boolean>(readInitialDarkTheme);
-  const [loadConfigOpen, setLoadConfigOpen] = useState<boolean>(false);
+  const [clusterSubTab, setClusterSubTab] = useState<'topology' | 'nodes'>('topology');
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(false);
+  const [connectingUsb, setConnectingUsb] = useState<boolean>(false);
+  const [settings, setSettings] = useState<SilicaSettings>(() => loadSettings().settings);
+  const [showMigratedBanner, setShowMigratedBanner] = useState<boolean>(() => shouldShowMigrationBanner());
+  const themeMode: ThemeMode = settings.themeMode;
+  const isDarkTheme = resolveDarkTheme(themeMode);
 
-  useEffect(() => {
-    const onPopState = () => {
-      setPathname(window.location.pathname);
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+  const updateSettings = useCallback((next: SilicaSettings) => {
+    setSettings(next);
+    saveSettings(next);
+    void apiFetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: next.engine, updateChannel: next.updateChannel }),
+    }).catch(() => undefined);
   }, []);
+
+  const cycleThemeMode = useCallback(() => {
+    updateSettings({
+      ...settings,
+      themeMode: themeMode === 'system' ? (isDarkTheme ? 'light' : 'dark') : themeMode === 'light' ? 'dark' : 'system',
+    });
+  }, [settings, themeMode, isDarkTheme, updateSettings]);
+  const [loadConfigOpen, setLoadConfigOpen] = useState<boolean>(false);
 
   const [activeModel, setActiveModel] = useState<GgufModelPreset>(GGUF_MODEL_PRESETS[0]);
   const [availableModels, setAvailableModels] = useState<GgufModelPreset[]>(GGUF_MODEL_PRESETS);
@@ -109,27 +136,219 @@ export function App() {
     hasMmproj: Boolean(GGUF_MODEL_PRESETS[0].mmprojPath),
     mmprojPath: GGUF_MODEL_PRESETS[0].mmprojPath ?? null,
     lastEvent: 'Engine offline — load a GGUF model or connect a local server',
+    stderrTail: '',
     reloadProgressPct: 0,
   });
   const [upstreamUrl, setUpstreamUrl] = useState<string>('');
   const [serverPlan, setServerPlan] = useState<StarClusterPlan | null>(null);
   const [tuningAdvice, setTuningAdvice] = useState<ClusterTuningAdvice | null>(null);
+  const [connectedWorkers, setConnectedWorkers] = useState<ConnectedWorkerInfo[]>([]);
+  const [coordinatorReachable, setCoordinatorReachable] = useState(true);
+  const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
+  const [serverVersion, setServerVersion] = useState<{ version: string; buildSha: string } | null>(
+    null
+  );
+  const [configDirty, setConfigDirty] = useState<boolean>(false);
+  const configDirtyRef = useRef<boolean>(false);
+  const hasHydratedConfigRef = useRef<boolean>(false);
+
+  const markConfigDirty = useCallback((dirty: boolean) => {
+    configDirtyRef.current = dirty;
+    setConfigDirty(dirty);
+  }, []);
 
   // State-caching layer persisting active chat turns & SSE stream status to localStorage
-  const [chatMessages, setChatMessages] = useState<ChatTurn[]>(() => loadChatStateCache().messages);
-  const [chatStreamStatus, setChatStreamStatus] = useState<SseStreamStatus>(
-    () => loadChatStateCache().streamStatus
+  const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatTurn[]>([]);
+  const [chatStreamStatus, setChatStreamStatus] = useState<SseStreamStatus>(() =>
+    createDefaultSseStreamStatus('')
   );
+  const skipNextChatSaveRef = useRef(true);
+  const chatSaveStateRef = useRef<{ sessionId: string | null; messages: ChatTurn[] }>({
+    sessionId: null,
+    messages: [],
+  });
+  chatSaveStateRef.current = { sessionId: activeSessionId, messages: chatMessages };
+
+  const flushChatSave = useCallback(() => {
+    const { sessionId, messages } = chatSaveStateRef.current;
+    if (sessionId) {
+      void saveChatSession(sessionId, { messages }).catch(() => undefined);
+    }
+  }, []);
 
   useEffect(() => {
-    saveChatStateCache({ messages: chatMessages, streamStatus: chatStreamStatus });
-  }, [chatMessages, chatStreamStatus]);
+    let cancelled = false;
+    const modelKey = activeModel.id || activeModel.name;
 
-  const handleClearChatCache = useCallback(() => {
+    const hydrate = async () => {
+      flushChatSave();
+      try {
+        let sessions = await listChatSessions(modelKey);
+        let target: ChatSessionDetail | null = null;
+        if (sessions.length === 0) {
+          const legacy = loadChatStateCache();
+          if (legacy.messages.length > 0) {
+            target = await createChatSession(modelKey, undefined, legacy.messages);
+            clearChatStateCache();
+            sessions = [target];
+          }
+        }
+        if (cancelled) return;
+        if (!target) {
+          if (sessions.length === 0) {
+            target = await createChatSession(modelKey);
+            if (cancelled) return;
+            sessions = [target];
+          } else {
+            target = await getChatSession(sessions[0].id);
+          }
+        }
+        if (cancelled) return;
+        skipNextChatSaveRef.current = true;
+        setChatSessions(sessions);
+        setActiveSessionId(target.id);
+        setChatMessages(target.messages);
+        setChatStreamStatus(createDefaultSseStreamStatus(activeModel.name));
+      } catch {
+        if (cancelled) return;
+        skipNextChatSaveRef.current = true;
+        setChatSessions([]);
+        setActiveSessionId(null);
+        setChatMessages([]);
+        setChatStreamStatus(createDefaultSseStreamStatus(activeModel.name));
+      }
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeModel.id, activeModel.name, flushChatSave]);
+
+  useEffect(() => {
+    if (skipNextChatSaveRef.current) {
+      skipNextChatSaveRef.current = false;
+      return;
+    }
+    if (!activeSessionId) return;
+    const timer = window.setTimeout(() => {
+      void saveChatSession(activeSessionId, { messages: chatMessages })
+        .then(() => {
+          setChatSessions((prev) =>
+            prev.map((session) =>
+              session.id === activeSessionId
+                ? { ...session, messageCount: chatMessages.length, updatedAt: Date.now() }
+                : session
+            )
+          );
+        })
+        .catch(() => undefined);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [activeSessionId, chatMessages]);
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushChatSave();
+    };
+    window.addEventListener('pagehide', flushChatSave);
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      window.removeEventListener('pagehide', flushChatSave);
+      document.removeEventListener('visibilitychange', onHide);
+    };
+  }, [flushChatSave]);
+
+  const handleSelectChatSession = useCallback(
+    async (id: string) => {
+      if (id === activeSessionId) return;
+      flushChatSave();
+      try {
+        const session = await getChatSession(id);
+        skipNextChatSaveRef.current = true;
+        setActiveSessionId(session.id);
+        setChatMessages(session.messages);
+        setChatStreamStatus(createDefaultSseStreamStatus(activeModel.name));
+      } catch {
+        // Keep the current session if the server cannot load the requested one.
+      }
+    },
+    [activeModel.name, activeSessionId, flushChatSave]
+  );
+
+  const handleNewChatSession = useCallback(async () => {
+    flushChatSave();
+    const modelKey = activeModel.id || activeModel.name;
+    try {
+      const session = await createChatSession(modelKey);
+      skipNextChatSaveRef.current = true;
+      setChatSessions((prev) => [session, ...prev]);
+      setActiveSessionId(session.id);
+      setChatMessages([]);
+      setChatStreamStatus(createDefaultSseStreamStatus(activeModel.name));
+    } catch {
+      // Session creation failures are surfaced by the next coordinator poll.
+    }
+  }, [activeModel.id, activeModel.name, flushChatSave]);
+
+  const handleRenameChatSession = useCallback(
+    async (id: string, title: string) => {
+      if (!title.trim()) return;
+      try {
+        const updated = await saveChatSession(id, { title: title.trim() });
+        setChatSessions((prev) => prev.map((s) => (s.id === id ? updated : s)));
+      } catch {
+        // Ignore rename failures.
+      }
+    },
+    []
+  );
+
+  const handleDeleteChatSession = useCallback(
+    async (id: string) => {
+      flushChatSave();
+      try {
+        await deleteChatSession(id);
+        const remaining = chatSessions.filter((session) => session.id !== id);
+        setChatSessions(remaining);
+        if (id === activeSessionId) {
+          if (remaining.length > 0) {
+            await handleSelectChatSession(remaining[0].id);
+          } else {
+            const modelKey = activeModel.id || activeModel.name;
+            const session = await createChatSession(modelKey);
+            skipNextChatSaveRef.current = true;
+            setChatSessions([session]);
+            setActiveSessionId(session.id);
+            setChatMessages([]);
+            setChatStreamStatus(createDefaultSseStreamStatus(activeModel.name));
+          }
+        }
+      } catch {
+        // Ignore delete failures.
+      }
+    },
+    [activeModel.id, activeModel.name, activeSessionId, chatSessions, flushChatSave, handleSelectChatSession]
+  );
+
+  const handleClearChatCache = useCallback(async () => {
     setChatMessages([]);
     setChatStreamStatus(createDefaultSseStreamStatus(activeModel.name));
-    clearChatStateCache();
-  }, [activeModel.name]);
+    if (activeSessionId) {
+      try {
+        await saveChatSession(activeSessionId, { messages: [] });
+        setChatSessions((prev) =>
+          prev.map((session) =>
+            session.id === activeSessionId ? { ...session, messageCount: 0, updatedAt: Date.now() } : session
+          )
+        );
+      } catch {
+        // Ignore clear failures.
+      }
+    }
+  }, [activeModel.name, activeSessionId]);
 
   const handleOpenLoadConfig = useCallback(() => {
     setLoadConfigOpen(true);
@@ -137,22 +356,50 @@ export function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    root.classList.toggle('dark', isDarkTheme);
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, isDarkTheme ? 'dark' : 'light');
-    } catch {
-      // ignore
-    }
-  }, [isDarkTheme]);
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const apply = () => root.classList.toggle('dark', resolveDarkTheme(themeMode));
+    apply();
+    media?.addEventListener?.('change', apply);
+    return () => media?.removeEventListener?.('change', apply);
+  }, [themeMode]);
 
-  const applyServerSnapshot = useCallback((snap: RuntimeClusterSnapshot) => {
-    if (snap.activeModel) setActiveModel(snap.activeModel);
-    if (snap.tuningConfig) setTuningConfig(snap.tuningConfig);
-    if (snap.engineStatus) setEngineStatus(snap.engineStatus);
-    if (typeof snap.upstreamBaseUrl === 'string') setUpstreamUrl(snap.upstreamBaseUrl);
-    if (snap.plan) setServerPlan(snap.plan as StarClusterPlan);
-    if (snap.tuningAdvice) setTuningAdvice(snap.tuningAdvice);
+  useEffect(() => {
+    apiFetch('/api/version')
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('version unavailable'))))
+      .then((data: { version: string; buildSha: string }) => setServerVersion(data))
+      .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get('tab');
+    if (requested && ['chat', 'visualizer', 'cluster', 'models', 'connect', 'settings'].includes(requested)) {
+      setActiveTab(requested as NavTab);
+    }
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    params.set('tab', activeTab);
+    window.history.replaceState({}, '', `${window.location.pathname}?${params.toString()}`);
+  }, [activeTab]);
+
+  const applyServerSnapshot = useCallback(
+    (snap: RuntimeClusterSnapshot, source: 'initial' | 'poll' | 'action' = 'poll') => {
+      if (snap.activeModel) setActiveModel(snap.activeModel);
+      // Server state is authoritative for explicit actions and the first hydrate, but
+      // background polling must never discard an unsaved local tuning draft.
+      if (snap.tuningConfig && (source !== 'poll' || !configDirtyRef.current)) {
+        setTuningConfig(snap.tuningConfig);
+        if (source !== 'poll') markConfigDirty(false);
+      }
+      if (snap.engineStatus) setEngineStatus(snap.engineStatus);
+      if (typeof snap.upstreamBaseUrl === 'string') setUpstreamUrl(snap.upstreamBaseUrl);
+      if (snap.plan) setServerPlan(snap.plan as StarClusterPlan);
+      if (snap.tuningAdvice) setTuningAdvice(snap.tuningAdvice);
+      setConnectedWorkers(snap.connectedWorkers ?? []);
+    },
+    [markConfigDirty]
+  );
 
   const refreshHardware = useCallback(async () => {
     try {
@@ -166,16 +413,30 @@ export function App() {
     }
   }, []);
 
+  const stateEtag = useRef<string>('');
   const refreshState = useCallback(async () => {
     try {
+      const stateHeaders: Record<string, string> = {};
+      if (stateEtag.current) stateHeaders['If-None-Match'] = stateEtag.current;
       const [stateRes, hwRes, modelsRes] = await Promise.all([
-        apiFetch('/api/cluster/state'),
+        apiFetch('/api/cluster/state', { headers: stateHeaders }),
         apiFetch('/api/cluster/hardware'),
         apiFetch('/api/models').catch(() => null),
       ]);
-      if (stateRes.ok) {
+      const nextEtag = stateRes.headers.get('etag');
+      if (nextEtag) stateEtag.current = nextEtag;
+      if (stateRes.status === 304) {
+        // Not Modified: coordinator is reachable and the snapshot is unchanged.
+        setCoordinatorReachable(true);
+        setLastSuccessAt(Date.now());
+      } else if (stateRes.ok) {
         const snap = (await stateRes.json()) as RuntimeClusterSnapshot;
-        applyServerSnapshot(snap);
+        applyServerSnapshot(snap, hasHydratedConfigRef.current ? 'poll' : 'initial');
+        hasHydratedConfigRef.current = true;
+        setCoordinatorReachable(true);
+        setLastSuccessAt(Date.now());
+      } else {
+        setCoordinatorReachable(false);
       }
       if (hwRes.ok) {
         const hw = (await hwRes.json()) as LiveHardwareProbe;
@@ -191,7 +452,7 @@ export function App() {
         }
       }
     } catch {
-      // ignore initial offline probe error
+      setCoordinatorReachable(false);
     }
   }, [applyServerSnapshot]);
 
@@ -202,7 +463,7 @@ export function App() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       refreshState();
-    }, 6000);
+    }, 15000);
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         refreshState();
@@ -217,45 +478,93 @@ export function App() {
     };
   }, [refreshState]);
 
+  useEffect(() => {
+    const onAuthChanged = () => {
+      void refreshState();
+    };
+    window.addEventListener(API_AUTH_CHANGED_EVENT, onAuthChanged);
+    return () => window.removeEventListener(API_AUTH_CHANGED_EVENT, onAuthChanged);
+  }, [refreshState]);
+
   const plan = serverPlan ?? EMPTY_PLAN;
 
   const handleApplyAndReload = useCallback(
-    async (spawnLocalBinary: boolean): Promise<{ ok: boolean; message: string }> => {
+    async (
+      spawnLocalBinary: boolean,
+      override?: { model?: GgufModelPreset; config?: BackendTuningConfig }
+    ): Promise<{ ok: boolean; message: string }> => {
+      const modelToApply = override?.model ?? activeModel;
+      const configToApply = override?.config ?? tuningConfig;
       try {
         const res = await apiFetch('/api/engine/reload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: activeModel,
-            tuningConfig,
+            model: modelToApply,
+            tuningConfig: configToApply,
             spawnLocalBinary,
-            binaryPath: tuningConfig.binaryPath?.trim() || undefined,
+            binaryPath: configToApply.binaryPath?.trim() || undefined,
           }),
         });
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           error?: string;
           message?: string;
+          jobId?: string;
           snapshot?: RuntimeClusterSnapshot;
         };
-        if (data.snapshot) {
-          applyServerSnapshot(data.snapshot);
-        }
         if (!res.ok || data.ok === false) {
-          return { ok: false, message: data.error || 'Model reload failed.' };
+          const message = data.error || 'Model reload failed.';
+          toast('error', message);
+          return { ok: false, message };
         }
-        return {
-          ok: true,
-          message: data.message || 'Model configuration applied and validated.',
-        };
+
+        if (data.jobId) {
+          let job: { status: string; pct: number; message: string } | null = null;
+          for (let attempt = 0; attempt < 600; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
+            const jobRes = await apiFetch(`/api/engine/jobs/${encodeURIComponent(data.jobId)}`);
+            if (!jobRes.ok) continue;
+            const jobData = (await jobRes.json()) as {
+              job?: { status: string; pct: number; message: string };
+            };
+            job = jobData.job ?? null;
+            if (job) {
+              setEngineStatus((prev) => ({
+                ...prev,
+                reloadProgressPct: job?.pct ?? 0,
+                lastEvent: job?.message ?? prev.lastEvent,
+              }));
+              if (job.status !== 'running') break;
+            }
+          }
+          if (!job || job.status !== 'ok') {
+            const message = job?.message || 'Model reload did not complete.';
+            toast('error', message);
+            return { ok: false, message };
+          }
+          const stateRes = await apiFetch('/api/cluster/state');
+          if (stateRes.ok) {
+            applyServerSnapshot((await stateRes.json()) as RuntimeClusterSnapshot, 'action');
+          }
+          markConfigDirty(false);
+          setEngineStatus((prev) => ({ ...prev, reloadProgressPct: 100 }));
+          toast('success', job.message);
+          return { ok: true, message: job.message };
+        }
+
+        if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
+        markConfigDirty(false);
+        const message = data.message || 'Model configuration applied and validated.';
+        toast('success', message);
+        return { ok: true, message };
       } catch (err) {
-        return {
-          ok: false,
-          message: err instanceof Error ? err.message : 'Unable to reach coordinator.',
-        };
+        const message = err instanceof Error ? err.message : 'Unable to reach coordinator.';
+        toast('error', message);
+        return { ok: false, message };
       }
     },
-    [activeModel, tuningConfig, applyServerSnapshot]
+    [activeModel, tuningConfig, applyServerSnapshot, markConfigDirty, toast]
   );
 
   const handleStopEngine = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
@@ -267,48 +576,77 @@ export function App() {
         snapshot?: RuntimeClusterSnapshot;
       };
       if (data.snapshot) {
-        applyServerSnapshot(data.snapshot);
+        applyServerSnapshot(data.snapshot, 'action');
       }
-      return { ok: true, message: data.message || 'Engine stopped cleanly.' };
+      const message = data.message || 'Engine stopped cleanly.';
+      toast('success', message);
+      return { ok: true, message };
     } catch (err) {
-      return {
-        ok: false,
-        message: err instanceof Error ? err.message : 'Unable to reach coordinator to stop engine.',
-      };
+      const message =
+        err instanceof Error ? err.message : 'Unable to reach coordinator to stop engine.';
+      toast('error', message);
+      return { ok: false, message };
     }
-  }, [applyServerSnapshot]);
+  }, [applyServerSnapshot, toast]);
 
   const handleSelectModel = useCallback(
-    async (model: GgufModelPreset) => {
-      setActiveModel(model);
+    async (model: GgufModelPreset): Promise<{ ok: boolean; message: string }> => {
+      if (model.inspectOnly) {
+        const message = 'Inspected file is metadata-only. Enter its full server-side path to load it.';
+        toast('error', message);
+        return { ok: false, message };
+      }
       const nextCfg: BackendTuningConfig = {
         ...createDefaultBackendTuningConfig(model),
         mmprojPath: model.mmprojPath ?? '',
       };
-      setTuningConfig(nextCfg);
       try {
         const res = await apiFetch('/api/models/activate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, reloadIfRunning: engineStatus?.running }),
+          body: JSON.stringify({ model, reloadIfRunning: false }),
         });
-        if (res.ok) {
-          const data = (await res.json()) as { snapshot?: RuntimeClusterSnapshot };
-          if (data.snapshot) applyServerSnapshot(data.snapshot);
+        const data = (await res.json().catch(() => ({}))) as {
+          snapshot?: RuntimeClusterSnapshot;
+          error?: string;
+          message?: string;
+        };
+        if (!res.ok) {
+          markConfigDirty(true);
+          const message = data.error || `Activation failed (HTTP ${res.status}).`;
+          toast('error', message);
+          return { ok: false, message };
         }
-        if (engineStatus?.running) {
-          await handleApplyAndReload(true);
+        // Always (re)start the engine after selecting a model. Previously this
+        // only reloaded when an engine was already running, so a cold "load
+        // model" left the coordinator with no upstream and chat returned 503.
+        const reloaded = await handleApplyAndReload(true, { model, config: nextCfg });
+        if (!reloaded.ok) {
+          markConfigDirty(true);
+          return reloaded;
         }
-      } catch {
-        // keep optimistic local state
+        if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
+        setActiveModel(model);
+        setTuningConfig(nextCfg);
+        markConfigDirty(false);
+        return { ok: true, message: data.message || `Activated ${model.name}.` };
+      } catch (err) {
+        markConfigDirty(true);
+        const message = err instanceof Error ? err.message : 'Unable to reach coordinator.';
+        toast('error', message);
+        return { ok: false, message };
       }
     },
-    [applyServerSnapshot, engineStatus?.running, handleApplyAndReload]
+    [applyServerSnapshot, engineStatus?.running, handleApplyAndReload, markConfigDirty, toast]
   );
 
-  const handleUpdateConfig = useCallback((patch: Partial<BackendTuningConfig>) => {
-    setTuningConfig((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const handleUpdateConfig = useCallback(
+    (patch: Partial<BackendTuningConfig>) => {
+      setTuningConfig((prev) => ({ ...prev, ...patch }));
+      markConfigDirty(true);
+    },
+    [markConfigDirty]
+  );
 
   const handleAutoTune = useCallback(
     async (patch: Partial<BackendTuningConfig>): Promise<{ ok: boolean; message: string }> => {
@@ -318,20 +656,31 @@ export function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...patch, reloadIfRunning: engineStatus?.running }),
         });
-        if (res.ok) {
-          const data = (await res.json()) as { snapshot?: RuntimeClusterSnapshot; reloaded?: boolean };
-          if (data.snapshot) applyServerSnapshot(data.snapshot);
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          snapshot?: RuntimeClusterSnapshot;
+          reloaded?: boolean;
+        };
+        if (!res.ok || data.ok === false) {
           return {
-            ok: true,
-            message: data.reloaded
-              ? 'Auto-Tune applied and engine reloaded with optimized flags.'
-              : 'Auto-Tune applied to Master & worker budgets.',
+            ok: false,
+            message: data.error || 'Auto-Tune could not be applied by the coordinator.',
           };
         }
-      } catch {
-        // fall through to optimistic local state
+        if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
+        return {
+          ok: true,
+          message: data.reloaded
+            ? 'Auto-Tune applied and engine reloaded with optimized flags.'
+            : 'Auto-Tune applied to Master & worker budgets.',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Unable to reach coordinator for Auto-Tune.',
+        };
       }
-      return { ok: true, message: 'Auto-Tune parameters updated locally.' };
     },
     [engineStatus?.running, applyServerSnapshot]
   );
@@ -341,7 +690,8 @@ export function App() {
       ...createDefaultBackendTuningConfig(activeModel),
       mmprojPath: activeModel.mmprojPath ?? '',
     });
-  }, [activeModel]);
+    markConfigDirty(true);
+  }, [activeModel, markConfigDirty]);
 
   const handleUpstreamConnected = useCallback(
     async (url: string) => {
@@ -351,182 +701,414 @@ export function App() {
     [refreshState]
   );
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
-    { id: 'chat', label: 'Chat', icon: <MessageSquare className="w-4 h-4" /> },
-    { id: 'visualizer', label: 'Cluster Visualizer', icon: <Network className="w-4 h-4" /> },
-    { id: 'cluster', label: 'Nodes & Lab', icon: <Activity className="w-4 h-4" /> },
-    { id: 'models', label: 'Models', icon: <Boxes className="w-4 h-4" /> },
-    { id: 'connect', label: 'Connect', icon: <PlugZap className="w-4 h-4" /> },
+  const navItems: Array<{ id: 'chat' | 'cluster' | 'models' | 'connect' | 'settings'; label: string; icon: React.ReactNode }> = [
+    { id: 'chat', label: 'Chat', icon: <MessageSquare className="w-4 h-4 shrink-0" /> },
+    { id: 'cluster', label: 'Cluster', icon: <Network className="w-4 h-4 shrink-0" /> },
+    { id: 'models', label: 'Models', icon: <Boxes className="w-4 h-4 shrink-0" /> },
+    { id: 'connect', label: 'Connect', icon: <PlugZap className="w-4 h-4 shrink-0" /> },
+    { id: 'settings', label: 'Settings', icon: <SettingsIcon className="w-4 h-4 shrink-0" /> },
   ];
 
-  const liveWorkerCount = plan.nodes.filter(
+  const handleConnectUsb = useCallback(async () => {
+    setConnectingUsb(true);
+    try {
+      const res = await apiFetch('/api/cluster/connect', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { connectedDevices?: number; error?: string };
+      if (res.ok) {
+        toast('success', `USB scan complete (${data.connectedDevices ?? 0} device(s))`);
+        await refreshHardware();
+        await refreshState();
+      } else {
+        toast('error', data.error || 'USB connect failed');
+      }
+    } catch {
+      toast('error', 'Unable to reach coordinator for USB connect');
+    } finally {
+      setConnectingUsb(false);
+    }
+  }, [refreshHardware, refreshState, toast]);
+
+  const shardedWorkerCount = plan.nodes.filter(
     (node) => node.role === 'Worker' && node.isConnected && (node.allocatedLayers ?? 0) > 0
   ).length;
+  const totalConnectedWorkers = connectedWorkers.length;
+  const isClusterView = activeTab === 'cluster' || activeTab === 'visualizer';
 
-  if (pathname === '/join' || pathname.startsWith('/join/')) {
-    return (
-      <JoinWorkerPage
-        onBackToDashboard={() => {
-          window.history.pushState({}, '', '/');
-          setPathname('/');
-          refreshHardware();
-        }}
-      />
-    );
-  }
+  const selectPrimaryNav = (id: 'chat' | 'cluster' | 'models' | 'connect' | 'settings') => {
+    setActiveTab(id);
+  };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 transition-colors flex flex-col">
-      {/* Strict 3-Zone Header Bar (responsive 2-row on <lg, single-row 3-zone on lg+) */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800/90 bg-white/90 dark:bg-[#0B0F17]/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 lg:py-0 lg:h-14 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-4">
-          {/* Zone 1: Brand */}
-          <div className="order-1 flex items-center gap-2.5 shrink-0 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-emerald-600 dark:bg-emerald-500 flex items-center justify-center text-white font-semibold text-sm shadow-sm">
+    <div className="h-dvh bg-[var(--surface-0)] text-[var(--text-primary)] transition-colors flex flex-col md:flex-row overflow-hidden">
+      {/* Focused Left Navigation Rail (Desktop md+) */}
+      <aside
+        aria-label="Primary navigation"
+        className={`hidden md:flex flex-col shrink-0 border-r border-[var(--border-subtle)] bg-[var(--surface-1)] transition-all duration-200 ${
+          railCollapsed ? 'w-16' : 'w-56'
+        }`}
+      >
+        <div className="h-14 px-3.5 flex items-center justify-between border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center text-white font-bold text-xs shadow-sm shrink-0">
               SC
             </div>
-            <div className="leading-tight">
-              <div className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                Silica Cluster
+            {!railCollapsed && (
+              <div className="min-w-0 leading-tight">
+                <div className="text-sm font-semibold tracking-tight truncate">Silica Cluster</div>
+                <div className="text-[10px] text-[var(--text-muted)] font-mono-num truncate">
+                  {serverVersion?.version ?? 'v1.0'} · {serverVersion?.buildSha ?? 'local'}
+                </div>
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num whitespace-nowrap">
-                {engineStatus.running ? 'Engine Online' : 'Engine Offline'} · {liveWorkerCount}{' '}
-                {liveWorkerCount === 1 ? 'worker' : 'workers'}
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setRailCollapsed((c) => !c)}
+            aria-label={railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] transition-colors"
+          >
+            {railCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          </button>
+        </div>
+
+        <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
+          {navItems.map((item) => {
+            const active = item.id === 'cluster' ? isClusterView : activeTab === item.id;
+            const isChatStreamingInBg =
+              item.id === 'chat' &&
+              !active &&
+              (chatStreamStatus.phase === 'streaming' || chatStreamStatus.phase === 'connecting');
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectPrimaryNav(item.id)}
+                aria-current={active ? 'page' : undefined}
+                title={railCollapsed ? item.label : undefined}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                  active
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-emerald-500/25 shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] border border-transparent'
+                } ${railCollapsed ? 'justify-center px-0' : ''}`}
+              >
+                {item.icon}
+                {!railCollapsed && <span className="truncate">{item.label}</span>}
+                {item.id === 'cluster' && !railCollapsed && totalConnectedWorkers > 0 && (
+                  <span className="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-mono-num bg-[var(--surface-2)] text-[var(--text-secondary)]">
+                    {totalConnectedWorkers}
+                  </span>
+                )}
+                {isChatStreamingInBg && (
+                  <span
+                    aria-label="Active stream running"
+                    className={`${railCollapsed ? 'absolute top-2 right-2' : 'ml-auto'} w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse`}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-1.5">
+          {!railCollapsed && (
+            <div className="px-2.5 py-2 rounded-lg bg-[var(--surface-2)] text-[11px] space-y-1">
+              <div className="flex items-center justify-between text-[var(--text-muted)]">
+                <span>Coordinator</span>
+                <span className={`font-mono-num font-medium ${coordinatorReachable ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500'}`}>
+                  {coordinatorReachable ? 'Live' : 'Offline'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[var(--text-muted)]">
+                <span>Workers</span>
+                <span className="font-mono-num text-[var(--text-primary)]">
+                  {totalConnectedWorkers} ({shardedWorkerCount} active)
+                </span>
               </div>
             </div>
-          </div>
+          )}
+        </div>
+      </aside>
 
-          {/* Zone 2: Primary Navigation */}
-          <nav
-            aria-label="Primary navigation"
-            className="order-3 lg:order-2 w-full lg:w-auto flex items-center gap-1 bg-slate-100 dark:bg-[#111827] p-1 rounded-lg border border-slate-200 dark:border-slate-800 overflow-x-auto"
-          >
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              const isChatStreamingInBg =
-                item.id === 'chat' &&
-                !active &&
-                (chatStreamStatus.phase === 'streaming' || chatStreamStatus.phase === 'connecting');
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  aria-current={active ? 'page' : undefined}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                    active
-                      ? 'bg-white dark:bg-[#1E293B] text-slate-950 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                  {isChatStreamingInBg && (
-                    <span
-                      aria-label="Active stream running"
-                      className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Zone 3: Compact Utilities */}
-          <div className="order-2 lg:order-3 flex items-center gap-1.5 shrink-0">
+      {/* Main Column: Top Status Strip + Workspace Canvas */}
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        <header className="shrink-0 h-14 border-b border-[var(--border-subtle)] bg-[var(--surface-1)]/90 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-3">
+          {/* Left: Mobile Brand + Active Model Pill */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="md:hidden w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center text-white font-bold text-[11px] shrink-0">
+              SC
+            </div>
             <button
               type="button"
-              onClick={() => setIsDarkTheme((v) => !v)}
-              aria-label={isDarkTheme ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={isDarkTheme ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shrink-0"
+              onClick={handleOpenLoadConfig}
+              title="Configure & reload active model"
+              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/70 hover:border-emerald-500/40 text-xs transition-colors min-w-0"
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  engineStatus.running ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-500'
+                }`}
+              />
+              <span className="font-medium truncate max-w-[160px] sm:max-w-[260px]">
+                {activeModel.name}
+              </span>
+              <span className="hidden sm:inline font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-1)] text-[var(--text-muted)]">
+                {activeModel.quant}
+              </span>
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            </button>
+          </div>
+
+          {/* Right: Precision Worker Pill + Quick Actions + Theme */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => selectPrimaryNav('cluster')}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)] text-xs font-mono-num transition-colors"
+              title="View cluster topology & worker memory"
+            >
+              <Activity className={`w-3.5 h-3.5 ${totalConnectedWorkers > 0 ? 'text-emerald-500' : 'text-[var(--text-muted)]'}`} />
+              <span>
+                {totalConnectedWorkers} {totalConnectedWorkers === 1 ? 'worker' : 'workers'}
+                {totalConnectedWorkers > 0 ? ` · ${shardedWorkerCount} sharded` : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleConnectUsb}
+              disabled={connectingUsb}
+              title="Re-scan & attach USB-C Android workers"
+              className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)] text-xs text-[var(--text-secondary)] transition-colors disabled:opacity-50"
+            >
+              <Usb className={`w-3.5 h-3.5 ${connectingUsb ? 'animate-pulse text-emerald-500' : ''}`} />
+              <span>{connectingUsb ? 'Scanning...' : 'USB Sync'}</span>
+            </button>
+
+            {engineStatus.running ? (
+              <button
+                type="button"
+                onClick={handleStopEngine}
+                title="Stop inference engine and free RAM"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-medium transition-colors"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span className="hidden sm:inline">Stop</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleApplyAndReload(true)}
+                title="Start engine with active model"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors shadow-xs"
+              >
+                <Play className="w-3 h-3 fill-current" />
+                <span className="hidden sm:inline">Start</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={cycleThemeMode}
+              aria-label={`Theme: ${themeMode}`}
+              title={`Theme: ${themeMode} (click to change)`}
+              className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)] transition-colors shrink-0"
             >
               {isDarkTheme ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-600" />}
             </button>
           </div>
-        </div>
-      </header>
+        </header>
 
-      {/* Main Workspace Canvas */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
-        {/* Keep ChatTab mounted across tab switches inside a memoized container with a stable key */}
-        <ChatStatePersister
-          key={STABLE_CHAT_PERSISTER_KEY}
-          visible={activeTab === 'chat'}
-          activeModel={activeModel}
-          plan={plan}
-          engineStatus={engineStatus}
-          upstreamUrl={upstreamUrl}
-          onUpstreamConnected={handleUpstreamConnected}
-          onEngineLiveDetected={refreshState}
-          onOpenLoadConfig={handleOpenLoadConfig}
-          onStopEngine={handleStopEngine}
-          messages={chatMessages}
-          onMessagesChange={setChatMessages}
-          streamStatus={chatStreamStatus}
-          onStreamStatusChange={setChatStreamStatus}
-          onClearChatCache={handleClearChatCache}
-        />
+        {/* Mobile Compact Nav Bar (<md) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden shrink-0 flex items-center gap-1 px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-1)] overflow-x-auto"
+        >
+          {navItems.map((item) => {
+            const active = item.id === 'cluster' ? isClusterView : activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectPrimaryNav(item.id)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  active
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
 
-        {activeTab === 'visualizer' && (
-          <ClusterVisualizerTab
-            plan={plan}
-            activeModel={activeModel}
-            onRefresh={refreshHardware}
-            onAutoBalance={() => handleApplyAndReload(true)}
-            onStopAndFree={handleStopEngine}
-          />
+        {!coordinatorReachable && (
+          <div
+            role="alert"
+            className="px-4 py-2 border-b border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs"
+          >
+            Coordinator unreachable — showing data as of{' '}
+            {lastSuccessAt ? new Date(lastSuccessAt).toLocaleTimeString() : 'never'}.
+          </div>
         )}
 
-        {activeTab === 'cluster' && (
-          <StarClusterDashboard
+        {/* Main Workspace Canvas */}
+        <main className="flex-1 min-h-0 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 overflow-y-auto">
+          {/* Keep ChatTab mounted across tab switches inside a memoized container with a stable key */}
+          <ChatStatePersister
+            key={STABLE_CHAT_PERSISTER_KEY}
+            visible={activeTab === 'chat'}
             activeModel={activeModel}
-            availableModels={availableModels}
-            onSelectModel={handleSelectModel}
-            tuningAdvice={tuningAdvice}
             plan={plan}
-            liveHardware={liveHardware}
             engineStatus={engineStatus}
-            onRescanDevices={refreshHardware}
+            upstreamUrl={upstreamUrl}
+            defaultAgentToolsEnabled={settings.engine.agentToolsEnabled}
+            onUpstreamConnected={handleUpstreamConnected}
+            onEngineLiveDetected={refreshState}
+            onOpenLoadConfig={handleOpenLoadConfig}
             onOpenModels={() => setActiveTab('models')}
-            onOpenLoadConfig={() => setLoadConfigOpen(true)}
-            onOpenChat={() => setActiveTab('chat')}
-            onAutoTune={handleAutoTune}
-            onApplyAndReload={handleApplyAndReload}
             onStopEngine={handleStopEngine}
+            messages={chatMessages}
+            onMessagesChange={setChatMessages}
+            streamStatus={chatStreamStatus}
+            onStreamStatusChange={setChatStreamStatus}
+            onClearChatCache={handleClearChatCache}
+            sessions={chatSessions}
+            activeSessionId={activeSessionId}
+            onSelectSession={handleSelectChatSession}
+            onNewSession={handleNewChatSession}
+            onRenameSession={handleRenameChatSession}
+            onDeleteSession={handleDeleteChatSession}
           />
-        )}
 
-        {activeTab === 'models' && (
-          <ModelsHubPage
-            activeModel={activeModel}
-            plan={plan}
-            onActivateModel={handleSelectModel}
-            onOpenLoadConfig={() => setLoadConfigOpen(true)}
-          />
-        )}
+          {isClusterView && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)]">
+                  <button
+                    type="button"
+                    onClick={() => setClusterSubTab('topology')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      clusterSubTab === 'topology'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Network className="w-3.5 h-3.5" />
+                    <span>Topology &amp; Sharding</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setClusterSubTab('nodes')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      clusterSubTab === 'nodes'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <PanelLeft className="w-3.5 h-3.5" />
+                    <span>Nodes &amp; Tuning</span>
+                  </button>
+                </div>
+                <span className="text-xs font-mono-num text-[var(--text-muted)]">
+                  {totalConnectedWorkers} connected · {shardedWorkerCount} active in plan
+                </span>
+              </div>
 
-        {activeTab === 'connect' && (
-          <ApiHarnessConnectPage
-            activeModel={activeModel}
-            liveHardware={liveHardware}
-            engineStatus={engineStatus}
-          />
-        )}
-      </main>
+              {clusterSubTab === 'topology' ? (
+                <ClusterVisualizerTab
+                  plan={plan}
+                  activeModel={activeModel}
+                  connectedWorkers={connectedWorkers}
+                  onRefresh={refreshHardware}
+                  onAutoBalance={() => handleApplyAndReload(true)}
+                  onStopAndFree={handleStopEngine}
+                  onConnectUsb={handleConnectUsb}
+                  onOpenModels={() => setActiveTab('models')}
+                />
+              ) : (
+                <StarClusterDashboard
+                  activeModel={activeModel}
+                  availableModels={availableModels}
+                  onSelectModel={handleSelectModel}
+                  tuningAdvice={tuningAdvice}
+                  plan={plan}
+                  liveHardware={liveHardware}
+                  connectedWorkers={connectedWorkers}
+                  engineStatus={engineStatus}
+                  configDirty={configDirty}
+                  onRescanDevices={refreshHardware}
+                  onOpenModels={() => setActiveTab('models')}
+                  onOpenLoadConfig={() => setLoadConfigOpen(true)}
+                  onOpenChat={() => setActiveTab('chat')}
+                  onAutoTune={handleAutoTune}
+                  onApplyAndReload={handleApplyAndReload}
+                  onStopEngine={handleStopEngine}
+                />
+              )}
+            </div>
+          )}
 
-      {/* LM Studio / Unsloth Studio-Style Model Load Config & Hot-Reload Drawer */}
+          {activeTab === 'models' && (
+            <ModelsHubPage
+              activeModel={activeModel}
+              plan={plan}
+              onActivateModel={handleSelectModel}
+              onOpenLoadConfig={() => setLoadConfigOpen(true)}
+            />
+          )}
+
+          {activeTab === 'connect' && (
+            <ApiHarnessConnectPage
+              activeModel={activeModel}
+              liveHardware={liveHardware}
+              engineStatus={engineStatus}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <>
+              {showMigratedBanner && (
+                <div className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
+                  <span>
+                    Existing preferences were migrated into the unified settings store.
+                  </span>
+                  <button
+                    type="button"
+                    className="shrink-0 font-medium underline underline-offset-2"
+                    onClick={() => {
+                      dismissMigrationBanner();
+                      setShowMigratedBanner(false);
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              <SettingsPage settings={settings} onChange={updateSettings} serverVersion={serverVersion} />
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Model Load Config & Hot-Reload Drawer */}
       <ModelLoadConfigDrawer
         open={loadConfigOpen}
         model={activeModel}
         config={tuningConfig}
         plan={plan}
+        engineStatus={engineStatus}
         tuningAdvice={tuningAdvice}
+        configDirty={configDirty}
         onUpdateConfig={handleUpdateConfig}
         onApplyAndReload={handleApplyAndReload}
         onResetDefaults={handleResetDefaults}
         onClose={() => setLoadConfigOpen(false)}
+        onOpenModels={() => setActiveTab('models')}
       />
+      <ConnectModal />
     </div>
   );
 }

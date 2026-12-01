@@ -9,9 +9,11 @@
 use crate::planner::validate_stock_llama_cpp_flags;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, Notify};
 
@@ -28,6 +30,7 @@ pub struct EngineStatus {
     pub has_mmproj: bool,
     pub cli_args: Vec<String>,
     pub last_event: String,
+    pub stderr_tail: String,
 }
 
 /// Tracks active chat/agent generation turns so reloads wait cleanly at turn boundaries.
@@ -109,25 +112,31 @@ impl<'a> Drop for TurnGuard<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct EngineSupervisor {
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     #[cfg(target_os = "windows")]
-    job_guard: Option<WindowsJobGuard>,
+    job_guard: Arc<Option<WindowsJobGuard>>,
     pub turns: Arc<ActiveTurnTracker>,
     pub events_tx: broadcast::Sender<String>,
-    status: Mutex<EngineStatus>,
+    status: Arc<Mutex<EngineStatus>>,
+    generation: Arc<AtomicU64>,
+    log_tail: Arc<StdMutex<String>>,
+    last_output: Arc<StdMutex<std::time::Instant>>,
+    last_binary: Arc<Mutex<Option<String>>>,
+    compute_fallback_armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EngineSupervisor {
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(64);
         Self {
-            child: Mutex::new(None),
+            child: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "windows")]
-            job_guard: WindowsJobGuard::new().ok(),
+            job_guard: Arc::new(WindowsJobGuard::new().ok()),
             turns: Arc::new(ActiveTurnTracker::new()),
             events_tx,
-            status: Mutex::new(EngineStatus {
+            status: Arc::new(Mutex::new(EngineStatus {
                 running: false,
                 draining: false,
                 active_turns: 0,
@@ -135,8 +144,136 @@ impl EngineSupervisor {
                 model_name: None,
                 has_mmproj: false,
                 cli_args: Vec::new(),
-                last_event: "Idle — no live llama-server loaded".to_string(),
-            }),
+                last_event: "Idle - no live llama-server loaded".to_string(),
+                stderr_tail: String::new(),
+            })),
+            generation: Arc::new(AtomicU64::new(0)),
+            log_tail: Arc::new(StdMutex::new(String::new())),
+            last_output: Arc::new(StdMutex::new(std::time::Instant::now())),
+            last_binary: Arc::new(Mutex::new(None)),
+            compute_fallback_armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn read_log_tail(&self) -> String {
+        self.log_tail
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    fn capture_stream<R: std::io::Read + Send + 'static>(
+        reader: R,
+        tail: Arc<StdMutex<String>>,
+        last_output: Arc<StdMutex<std::time::Instant>>,
+        label: &'static str,
+        log_path: Option<PathBuf>,
+    ) {
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(reader);
+            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+            let mut log_file = log_path.and_then(|path| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            });
+            loop {
+                line_buf.clear();
+                let count = reader.read_until(b'\n', &mut line_buf).unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = last_output.lock() {
+                    *guard = std::time::Instant::now();
+                }
+                if let Some(ref mut file) = log_file {
+                    let _ = file.write_all(label.as_bytes());
+                    let _ = file.write_all(&line_buf);
+                    if !line_buf.ends_with(b"\n") {
+                        let _ = file.write_all(b"\n");
+                    }
+                    let _ = file.flush();
+                }
+                let text = String::from_utf8_lossy(&line_buf);
+                let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
+                guard.push_str(label);
+                guard.push_str(&text);
+                if !text.ends_with('\n') {
+                    guard.push('\n');
+                }
+                if guard.len() > 16384 {
+                    let start = guard.len() - 16384;
+                    let remainder = guard.split_off(start);
+                    *guard = remainder;
+                }
+            }
+        });
+    }
+
+    async fn wait_for_engine_ready(&self, generation: u64, timeout: Duration) -> bool {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+        else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let stall = Duration::from_secs(
+            std::env::var("SILICA_ENGINE_STALL_SECS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|secs| *secs > 0)
+                .unwrap_or(120),
+        );
+        loop {
+            if self.generation.load(Ordering::Acquire) != generation {
+                return false;
+            }
+            {
+                let mut guard = self.child.lock().await;
+                match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(exit_status)) => {
+                            *guard = None;
+                            let mut st = self.status.lock().await;
+                            st.last_event = format!(
+                                "llama-server exited unexpectedly during startup: {}",
+                                exit_status
+                            );
+                            return false;
+                        }
+                        Ok(None) => {}
+                        Err(_) => return false,
+                    },
+                    None => return false,
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            if let Ok(last) = self.last_output.lock() {
+                if last.elapsed() >= stall {
+                    let _ = self.events_tx.send(format!(
+                        "llama-server produced no output for {}s - treating load as stalled",
+                        stall.as_secs()
+                    ));
+                    return false;
+                }
+            }
+            match client.get("http://127.0.0.1:8080/health").send().await {
+                Ok(response) if response.status().as_u16() == 200 => return true,
+                Ok(response) => {
+                    let _ = self.events_tx.send(format!(
+                        "llama-server still loading (HTTP {})",
+                        response.status()
+                    ));
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
         }
     }
 
@@ -148,9 +285,14 @@ impl EngineSupervisor {
     }
 
     pub async fn set_external_upstream(&self, url: Option<String>, model_name: Option<String>) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut tail) = self.log_tail.lock() {
+            tail.clear();
+        }
         let mut st = self.status.lock().await;
         st.upstream_url = url.clone();
         st.running = url.is_some();
+        st.stderr_tail.clear();
         if let Some(m) = model_name {
             st.model_name = Some(m);
         }
@@ -161,8 +303,254 @@ impl EngineSupervisor {
         let _ = self.events_tx.send(st.last_event.clone());
     }
 
+    fn cpu_only_retry_args(args: &[String]) -> Option<Vec<String>> {
+        if args.windows(2).any(|w| w[0] == "-dev" && w[1] == "none") {
+            return None;
+        }
+        let mut retry: Vec<String> = Vec::with_capacity(args.len() + 2);
+        let mut iter = args.iter().cloned().peekable();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "-ngl" => {
+                    retry.push(arg);
+                    if iter.peek().is_some() {
+                        retry.push("0".to_string());
+                        let _ = iter.next();
+                    }
+                }
+                "-dev" | "--rpc" | "-rpc" | "--tensor-split" | "-ts" => {
+                    let _ = iter.next();
+                }
+                _ => retry.push(arg),
+            }
+        }
+        retry.push("-dev".to_string());
+        retry.push("none".to_string());
+        Some(retry)
+    }
+
+    fn is_fatal_model_error(log: &str) -> bool {
+        let lower = log.to_ascii_lowercase();
+        lower.contains("unknown model architecture")
+            || lower.contains("failed to load model")
+            || lower.contains("no such file or directory")
+            || lower.contains("invalid device")
+            || lower.contains("error while handling argument")
+    }
+
+    /// Conservative fallback used when llama-server stalls or misses readiness:
+    /// restore mmap, force f16 KV, ensure CPU KV offload, and cap context.
+    fn safe_retry_args(args: &[String]) -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::with_capacity(args.len() + 4);
+        let mut changed = false;
+        let mut iter = args.iter().cloned().peekable();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "-lm" => {
+                    // Drop `-lm <mode>` -> default mmap loading.
+                    let _ = iter.next();
+                    changed = true;
+                }
+                "-ctk" | "-ctv" => {
+                    out.push(arg);
+                    if let Some(value) = iter.next() {
+                        if value != "f16" {
+                            changed = true;
+                        }
+                        out.push("f16".to_string());
+                    }
+                }
+                "-c" => {
+                    out.push(arg);
+                    if let Some(value) = iter.next() {
+                        let parsed = value.parse::<u32>().unwrap_or(8192);
+                        if parsed > 8192 {
+                            changed = true;
+                        }
+                        out.push(parsed.min(8192).to_string());
+                    }
+                }
+                _ => out.push(arg),
+            }
+        }
+        if !out.iter().any(|a| a == "-nkvo") {
+            changed = true;
+            if let Some(pos) = out.iter().position(|a| a == "--kv-unified") {
+                out.insert(pos + 1, "-nkvo".to_string());
+            } else {
+                out.push("-nkvo".to_string());
+            }
+        }
+        if changed {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Removes worker offload (`--rpc` + `--tensor-split`) so the engine can still start
+    /// master-only when an RPC worker is unreachable or speaks an incompatible RPC version.
+    fn master_only_args(args: &[String]) -> Option<Vec<String>> {
+        if !args.iter().any(|a| a == "--rpc") {
+            return None;
+        }
+        let had_rpc_dev = args
+            .windows(2)
+            .any(|w| w[0] == "-dev" && w[1].contains("RPC"));
+        let mut out = Vec::with_capacity(args.len());
+        let mut iter = args.iter().cloned().peekable();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--rpc" | "-rpc" => {
+                    let _ = iter.next();
+                }
+                "--tensor-split" | "-ts" => {
+                    let _ = iter.next();
+                }
+                "-ngl" if had_rpc_dev => {
+                    out.push(arg);
+                    if iter.peek().is_some() {
+                        out.push("0".to_string());
+                        let _ = iter.next();
+                    }
+                }
+                "-dev" if had_rpc_dev => {
+                    out.push(arg);
+                    if iter.peek().is_some() {
+                        out.push("none".to_string());
+                        let _ = iter.next();
+                    }
+                }
+                _ => out.push(arg),
+            }
+        }
+        Some(out)
+    }
+
+    fn is_rpc_failure(log: &str) -> bool {
+        let lower = log.to_ascii_lowercase();
+        lower.contains("ggml-rpc")
+            || lower.contains("remote rpc server")
+            || lower.contains("malformed response")
+            || lower.contains("rpc server crashed")
+            || (lower.contains("rpc") && lower.contains("peer closed"))
+    }
+
+    fn is_vram_oom(log: &str) -> bool {
+        let lower = log.to_ascii_lowercase();
+        log.contains("ErrorOutOfDeviceMemory")
+            || lower.contains("out of device memory")
+            || lower.contains("failed to allocate vulkan")
+            || lower.contains("failed to allocate compute buffers")
+            || lower.contains("cuda error: out of memory")
+            || lower.contains("cudamalloc failed")
+    }
+
+    fn spawn_exit_monitor(&self, generation: u64) {
+        let supervisor = self.clone();
+        tokio::spawn(async move {
+            let exit: Option<std::process::ExitStatus> = loop {
+                if supervisor.generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let mut guard = supervisor.child.lock().await;
+                let Some(c) = guard.as_mut() else {
+                    return;
+                };
+                match c.try_wait() {
+                    Ok(Some(s)) => {
+                        *guard = None;
+                        break Some(s);
+                    }
+                    Ok(None) => {
+                        drop(guard);
+                        tokio::time::sleep(Duration::from_millis(750)).await;
+                    }
+                    Err(e) => {
+                        *guard = None;
+                        let tail = supervisor.read_log_tail();
+                        let mut st = supervisor.status.lock().await;
+                        st.running = false;
+                        st.upstream_url = None;
+                        st.stderr_tail = tail;
+                        st.last_event = format!("Engine process monitor failed: {}", e);
+                        let _ = supervisor.events_tx.send(st.last_event.clone());
+                        return;
+                    }
+                }
+            };
+
+            if supervisor.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let tail = supervisor.read_log_tail();
+            let (should_fallback, cli_args, model_name, has_mmproj) = {
+                let mut st = supervisor.status.lock().await;
+                if !st.running {
+                    return;
+                }
+                st.running = false;
+                st.upstream_url = None;
+                st.stderr_tail = tail.clone();
+                let summary = match exit {
+                    Some(s) if s.success() => "llama-server exited cleanly".to_string(),
+                    Some(s) => format!("llama-server exited unexpectedly: {}", s),
+                    None => "llama-server exited unexpectedly".to_string(),
+                };
+                let short_tail: String = tail
+                    .chars()
+                    .rev()
+                    .take(700)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                st.last_event = if short_tail.is_empty() {
+                    summary
+                } else {
+                    format!("{} | {}", summary, short_tail.replace('\n', " "))
+                };
+                let _ = supervisor.events_tx.send(st.last_event.clone());
+                let rpc_crash = Self::is_rpc_failure(&tail)
+                    && supervisor
+                        .compute_fallback_armed
+                        .swap(false, Ordering::AcqRel);
+                (
+                    rpc_crash,
+                    st.cli_args.clone(),
+                    st.model_name.clone().unwrap_or_default(),
+                    st.has_mmproj,
+                )
+            };
+
+            if should_fallback {
+                if let Some(retry_args) = Self::master_only_args(&cli_args) {
+                    let binary = supervisor.last_binary.lock().await.clone();
+                    if let Some(binary) = binary {
+                        let _ = supervisor.events_tx.send(
+                            "Post-ready RPC worker crash detected - retrying master-only without --rpc"
+                                .to_string(),
+                        );
+                        let _ = supervisor
+                            .hot_reload_impl(
+                                &binary,
+                                retry_args,
+                                model_name,
+                                has_mmproj,
+                                Duration::from_secs(1),
+                                true,
+                                false,
+                            )
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+
     /// Drains active turns briefly, terminates the supervised child, and marks the engine offline.
     pub async fn stop(&self) -> Result<EngineStatus, String> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let _ = self
             .turns
             .drain_until_turn_boundary(Duration::from_secs(5))
@@ -196,6 +584,28 @@ impl EngineSupervisor {
         has_mmproj: bool,
         drain_grace: Duration,
     ) -> Result<EngineStatus, String> {
+        self.hot_reload_impl(
+            binary,
+            cli_args,
+            model_name,
+            has_mmproj,
+            drain_grace,
+            true,
+            true,
+        )
+        .await
+    }
+
+    async fn hot_reload_impl(
+        &self,
+        binary: &str,
+        cli_args: Vec<String>,
+        model_name: String,
+        has_mmproj: bool,
+        drain_grace: Duration,
+        allow_safe_retry: bool,
+        allow_master_only: bool,
+    ) -> Result<EngineStatus, String> {
         validate_stock_llama_cpp_flags(&cli_args)?;
 
         let _ = self
@@ -208,6 +618,7 @@ impl EngineSupervisor {
                 .send("Drain grace timeout reached — proceeding with reload".to_string());
         }
 
+        self.generation.fetch_add(1, Ordering::AcqRel);
         // Terminate previous child process cleanly.
         {
             let mut guard = self.child.lock().await;
@@ -230,6 +641,17 @@ impl EngineSupervisor {
             }
         }
 
+        if let Ok(mut tail) = self.log_tail.lock() {
+            tail.clear();
+        }
+        if let Ok(mut last) = self.last_output.lock() {
+            *last = std::time::Instant::now();
+        }
+        let log_path = PathBuf::from(".silica-kv-cache/llama-server.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&log_path, b"");
         let spawn_result = Command::new(binary)
             .args(&cli_args)
             .stdout(Stdio::piped())
@@ -241,39 +663,184 @@ impl EngineSupervisor {
         match spawn_result {
             Ok(mut child) => {
                 #[cfg(target_os = "windows")]
-                if let Some(ref job) = self.job_guard {
+                if let Some(ref job) = *self.job_guard {
                     let _ = job.assign_child(&child);
                 }
 
                 if let Some(stdout) = child.stdout.take() {
-                    tokio::task::spawn_blocking(move || {
-                        use std::io::Read;
-                        let mut reader = stdout;
-                        let mut buf = [0u8; 4096];
-                        while reader.read(&mut buf).unwrap_or(0) > 0 {}
-                    });
+                    Self::capture_stream(
+                        stdout,
+                        self.log_tail.clone(),
+                        self.last_output.clone(),
+                        "[out] ",
+                        Some(log_path.clone()),
+                    );
                 }
                 if let Some(stderr) = child.stderr.take() {
-                    tokio::task::spawn_blocking(move || {
-                        use std::io::Read;
-                        let mut reader = stderr;
-                        let mut buf = [0u8; 4096];
-                        while reader.read(&mut buf).unwrap_or(0) > 0 {}
-                    });
+                    Self::capture_stream(
+                        stderr,
+                        self.log_tail.clone(),
+                        self.last_output.clone(),
+                        "[err] ",
+                        Some(log_path.clone()),
+                    );
                 }
+
+                {
+                    let mut bin_guard = self.last_binary.lock().await;
+                    *bin_guard = Some(binary.to_string());
+                }
+                self.compute_fallback_armed.store(
+                    allow_master_only && cli_args.iter().any(|a| a == "--rpc"),
+                    Ordering::Release,
+                );
 
                 let mut guard = self.child.lock().await;
                 *guard = Some(child);
+                drop(guard);
 
+                let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                let mut st = self.status.lock().await;
+                st.running = false;
+                st.upstream_url = None;
+                st.model_name = Some(model_name.clone());
+                st.has_mmproj = has_mmproj;
+                st.cli_args = cli_args.clone();
+                st.stderr_tail.clear();
+                st.last_event =
+                    "llama-server v1.0.0 spawned; waiting for /health readiness".to_string();
+                let _ = self.events_tx.send(st.last_event.clone());
+                drop(st);
+
+                let ready_timeout = std::env::var("SILICA_ENGINE_READY_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(180);
+                let ready = self
+                    .wait_for_engine_ready(generation, Duration::from_secs(ready_timeout))
+                    .await;
+
+                if !ready {
+                    {
+                        let mut guard = self.child.lock().await;
+                        if let Some(mut spawned) = guard.take() {
+                            let _ = spawned.kill();
+                            let _ = spawned.wait();
+                        }
+                    }
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    let tail = self.read_log_tail();
+                    let short_tail: String = tail
+                        .chars()
+                        .rev()
+                        .take(700)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let mut st = self.status.lock().await;
+                    let prior_event = st.last_event.clone();
+                    st.running = false;
+                    st.upstream_url = None;
+                    st.stderr_tail = tail.clone();
+                    st.last_event = if prior_event.starts_with("llama-server exited")
+                        || prior_event.starts_with("Engine process monitor failed")
+                    {
+                        prior_event
+                    } else {
+                        format!(
+                            "llama-server failed to become ready within {}s | {}",
+                            ready_timeout,
+                            short_tail.replace('\n', " ")
+                        )
+                    };
+                    let error_message = st.last_event.clone();
+                    drop(st);
+
+                    if Self::is_vram_oom(&tail) {
+                        if let Some(retry_args) = Self::cpu_only_retry_args(&cli_args) {
+                            let _ = self.events_tx.send(
+                                "GPU VRAM exhausted - retrying with CPU-only inference".to_string(),
+                            );
+                            return Box::pin(self.hot_reload_impl(
+                                binary,
+                                retry_args,
+                                model_name.clone(),
+                                has_mmproj,
+                                drain_grace,
+                                allow_safe_retry,
+                                allow_master_only,
+                            ))
+                            .await
+                            .map_err(|e| {
+                                format!("GPU offload hit VRAM OOM; CPU-only retry failed: {}", e)
+                            });
+                        }
+                    }
+                    // Distributed load failure (worker unreachable, crashed, or RPC protocol
+                    // version mismatch): drop `--rpc` and retry master-only so the engine
+                    // still comes up. Bounded: master-only itself may still try safe profile.
+                    if allow_master_only && Self::is_rpc_failure(&tail) {
+                        if let Some(retry_args) = Self::master_only_args(&cli_args) {
+                            let _ = self.events_tx.send(
+                                "Distributed load failed (RPC worker) - retrying master-only without --rpc"
+                                    .to_string(),
+                            );
+                            return Box::pin(self.hot_reload_impl(
+                                binary,
+                                retry_args,
+                                model_name.clone(),
+                                has_mmproj,
+                                drain_grace,
+                                true,
+                                false,
+                            ))
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "RPC worker load failed; master-only fallback also failed: {}",
+                                    e
+                                )
+                            });
+                        }
+                    }
+                    // Load stall/timeout (not OOM or fatal model incompatibility): fall back
+                    // once to a conservative profile so auto-tuned flags cannot leave the
+                    // engine permanently offline.
+                    if allow_safe_retry && !Self::is_fatal_model_error(&tail) {
+                        if let Some(retry_args) = Self::safe_retry_args(&cli_args) {
+                            let _ = self.events_tx.send(
+                                "Engine failed to become ready - retrying with safe profile (mmap, f16 KV, -nkvo, ctx<=8192)"
+                                    .to_string(),
+                            );
+                            return Box::pin(self.hot_reload_impl(
+                                binary,
+                                retry_args,
+                                model_name.clone(),
+                                has_mmproj,
+                                drain_grace,
+                                false,
+                                allow_master_only,
+                            ))
+                            .await
+                            .map_err(|e| format!("Safe-profile retry failed: {}", e));
+                        }
+                    }
+                    let _ = self.events_tx.send(error_message.clone());
+                    return Err(error_message);
+                }
+
+                let tail = self.read_log_tail();
                 let mut st = self.status.lock().await;
                 st.running = true;
                 st.upstream_url = Some("http://127.0.0.1:8080".to_string());
-                st.model_name = Some(model_name);
-                st.has_mmproj = has_mmproj;
-                st.cli_args = cli_args;
-                st.last_event = "llama-server v1.0.0 started on http://127.0.0.1:8080".to_string();
+                st.stderr_tail = tail;
+                st.last_event = "llama-server v1.0.0 ready on http://127.0.0.1:8080".to_string();
                 let _ = self.events_tx.send(st.last_event.clone());
-                Ok(st.clone())
+                let snapshot = st.clone();
+                drop(st);
+                self.spawn_exit_monitor(generation);
+                Ok(snapshot)
             }
             Err(e) => {
                 let mut st = self.status.lock().await;
@@ -346,5 +913,128 @@ mod tests {
         assert!(!status.running);
         assert!(status.upstream_url.is_none());
         assert!(status.model_name.is_none());
+    }
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn safe_retry_restores_conservative_flags() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "-c",
+            "16384",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "-ngl",
+            "16",
+            "--kv-unified",
+            "-lm",
+            "none",
+        ]);
+        let out = EngineSupervisor::safe_retry_args(&args).expect("should change flags");
+        assert!(!out.iter().any(|a| a == "-lm"));
+        assert!(out.iter().any(|a| a == "-nkvo"));
+        let c_pos = out.iter().position(|a| a == "-c").unwrap();
+        assert_eq!(out[c_pos + 1], "8192");
+        let ctk_pos = out.iter().position(|a| a == "-ctk").unwrap();
+        assert_eq!(out[ctk_pos + 1], "f16");
+        assert!(validate_stock_llama_cpp_flags(&out).is_ok());
+    }
+
+    #[test]
+    fn safe_retry_is_noop_when_already_conservative() {
+        let args = owned(&[
+            "-c",
+            "4096",
+            "-ctk",
+            "f16",
+            "-ctv",
+            "f16",
+            "--kv-unified",
+            "-nkvo",
+        ]);
+        assert!(EngineSupervisor::safe_retry_args(&args).is_none());
+    }
+
+    #[test]
+    fn master_only_args_strips_rpc_and_tensor_split() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "-c",
+            "8192",
+            "-nkvo",
+            "--rpc",
+            "127.0.0.1:51055,127.0.0.1:51056",
+            "--tensor-split",
+            "70.0,10.0,20.0",
+        ]);
+        let out = EngineSupervisor::master_only_args(&args).expect("should strip rpc");
+        assert!(!out.iter().any(|a| a == "--rpc"));
+        assert!(!out.iter().any(|a| a == "--tensor-split"));
+        assert!(!out.iter().any(|a| a.contains("51055")));
+        assert!(out.iter().any(|a| a == "-nkvo"));
+    }
+
+    #[test]
+    fn master_only_args_is_noop_without_rpc() {
+        let args = owned(&["-m", "x.gguf", "-c", "4096"]);
+        assert!(EngineSupervisor::master_only_args(&args).is_none());
+    }
+
+    #[test]
+    fn detects_rpc_failures() {
+        assert!(EngineSupervisor::is_rpc_failure(
+            "ggml-rpc.cpp:696: Remote RPC server crashed or returned malformed response"
+        ));
+        assert!(EngineSupervisor::is_rpc_failure(
+            "ggml-rpc recv returned 0 (peer closed?)"
+        ));
+        assert!(!EngineSupervisor::is_rpc_failure("loading model tensors"));
+    }
+
+    #[test]
+    fn cpu_only_retry_args_strips_rpc_and_sets_dev_none() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "-ngl",
+            "8",
+            "--rpc",
+            "127.0.0.1:51055",
+            "--tensor-split",
+            "85.0,15.0",
+        ]);
+        let out = EngineSupervisor::cpu_only_retry_args(&args).expect("should build retry");
+        assert!(out.windows(2).any(|w| w[0] == "-ngl" && w[1] == "0"));
+        assert!(out.windows(2).any(|w| w[0] == "-dev" && w[1] == "none"));
+        assert!(!out.iter().any(|a| a == "--rpc" || a == "--tensor-split"));
+    }
+
+    #[test]
+    fn detects_fatal_model_errors() {
+        assert!(EngineSupervisor::is_fatal_model_error(
+            "llama_model_load: error loading model: unknown model architecture: 'inkling2_loop'"
+        ));
+        assert!(!EngineSupervisor::is_fatal_model_error(
+            "ggml-rpc recv returned 0"
+        ));
+    }
+
+    #[test]
+    fn detects_vram_oom_across_vulkan_and_legacy_cuda() {
+        assert!(EngineSupervisor::is_vram_oom(
+            "ggml_vulkan: ErrorOutOfDeviceMemory"
+        ));
+        assert!(EngineSupervisor::is_vram_oom(
+            "CUDA error: out of memory at ggml-cuda.cu"
+        ));
+        assert!(EngineSupervisor::is_vram_oom("cudaMalloc failed"));
+        assert!(!EngineSupervisor::is_vram_oom("model loaded successfully"));
     }
 }

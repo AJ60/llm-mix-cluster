@@ -67,16 +67,10 @@ fun SilicaLayerShardingCard(
     // Determine nodes and layer splits
     val nodes = clusterSnapshot?.nodes.orEmpty()
     val masterNode = nodes.firstOrNull { it.isMaster }
-    val modelToken = telemetry.deviceModel.trim().substringAfterLast(" ")
-    val phoneNode = nodes.firstOrNull {
-        !it.isMaster && (
-            it.osType.contains("android", ignoreCase = true) ||
-            it.id.contains("android", ignoreCase = true) ||
-            (modelToken.length >= 3 && it.label.contains(modelToken, ignoreCase = true)) ||
-            it.label.contains("Note", ignoreCase = true) ||
-            it.label.contains("Phone", ignoreCase = true)
-        )
-    } ?: nodes.firstOrNull { !it.isMaster }
+    val localWorkerId = telemetry.workerId.orEmpty()
+    val phoneNode = if (localWorkerId.isNotBlank()) {
+        nodes.firstOrNull { !it.isMaster && it.id == localWorkerId }
+    } else null
 
     val masterLayers = masterNode?.allocatedLayers ?: if (masterReachable) 25 else 0
     val masterRange = if (masterNode != null && masterNode.allocatedLayers > 0) {

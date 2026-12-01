@@ -6,8 +6,9 @@
 //! 3. Cap-Bounded `--tensor-split`: normalized ratios summing cleanly to 100.0.
 //! 4. Automatic pruning of slow/lossy Wi-Fi (>40ms p95 RTT or >1.5% loss) or Edge ARM SBC nodes
 //!    when Master + USB-C nodes already fit the model with safety margin.
-//! 5. Smart `mmap` switching: pass `-lm none` ONLY when `total_safe_pool >= model_need * 1.15`.
-//! 6. Automatic `-nkvo` (CPU KV offload) for <= 4 GB GPUs when target context >= 32,768.
+//! 5. `mmap` by default; emit `-lm none` ONLY when the user explicitly forces it.
+//!    (Auto no-mmap on large models caused llama-server loads to stall and time out.)
+//! 6. Automatic `-nkvo` (CPU KV offload) for <= 4 GB GPUs with long context or quantized KV.
 //! 7. Master-pinned `--mmproj` vision projector + embedding/lm_head budget reservation.
 //! 8. Strict stock `llama.cpp v1.0.0` CLI flag allowlist (zero hallucinated flags).
 
@@ -70,6 +71,8 @@ pub struct LiveNodeInput {
     pub storage_free_mb: f64,
     pub compute_tflops: f64,
     pub handshake_verified: bool,
+    pub native_rpc_ready: bool,
+    pub ggml_rpc_port: Option<u16>,
     pub heartbeat_age_s: u64,
 }
 
@@ -130,6 +133,8 @@ pub struct ModelLoadConfig {
     pub linux_numa_interleave: bool,
     pub enable_context_shift: bool,
     pub mmproj_path: Option<String>,
+    #[serde(default, alias = "binaryPath")]
+    pub binary_path: Option<String>,
     #[serde(alias = "contextLength")]
     pub context_length: u32,
     #[serde(alias = "kvCacheQuant")]
@@ -144,6 +149,8 @@ pub struct ModelLoadConfig {
     pub manual_tensor_split: Option<Vec<f64>>,
     #[serde(alias = "moeCpuOffload")]
     pub moe_cpu_offload: bool,
+    #[serde(default, alias = "gpuAssist")]
+    pub gpu_assist: bool,
     #[serde(alias = "speculativeMode")]
     pub speculative_mode: SpeculativeMode,
     #[serde(alias = "draftModelPath")]
@@ -214,11 +221,13 @@ impl Default for ModelLoadConfig {
             linux_numa_interleave: true,
             enable_context_shift: true,
             mmproj_path: None,
+            binary_path: None,
             context_length: 16384,
             kv_cache_quant: "q8_0".to_string(),
             gpu_offload_layers: None,
             manual_tensor_split: None,
             moe_cpu_offload: true,
+            gpu_assist: false,
             speculative_mode: SpeculativeMode::Off,
             draft_model_path: None,
             draft_max_tokens: 8,
@@ -259,6 +268,7 @@ pub struct PlannedNodeAllocation {
     pub placement_score: f64,
     pub handoff_count: u32,
     pub estimated_handoff_ms: f64,
+    pub native_rpc_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,9 +322,10 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
 
     let raw_ram_cap = match node.os {
         NodeOs::Android => {
-            let half_physical = node.total_ram_mb * 0.50;
-            let avail_guard = node.available_ram_mb * 0.80;
-            half_physical.min(avail_guard).max(0.0)
+            let reserve = 256.0_f64.min(node.available_ram_mb * 0.15);
+            (node.available_ram_mb - reserve)
+                .min((node.total_ram_mb - reserve).max(0.0))
+                .max(0.0)
         }
         NodeOs::Windows => {
             let reserve = (node.total_ram_mb * 0.22).max(2048.0);
@@ -390,13 +401,11 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
     .collect();
 
     for arg in args {
-        if arg.starts_with('-') {
-            if !allowed.contains(arg.as_str()) {
-                return Err(format!(
-                    "Disallowed / non-stock llama.cpp v1.0.0 flag: {}",
-                    arg
-                ));
-            }
+        if arg.starts_with('-') && !allowed.contains(arg.as_str()) {
+            return Err(format!(
+                "Disallowed / non-stock llama.cpp v1.0.0 flag: {}",
+                arg
+            ));
         }
     }
     Ok(())
@@ -486,6 +495,112 @@ fn ordered_worker_chain(
     chain
 }
 
+/// Solves contiguous layer placement with exact per-layer costs and per-node caps.
+///
+/// Returns layer counts for each node (in chain order) that assign every layer exactly
+/// once while respecting `prefix_cost(end) - prefix_cost(start) + pinned <= cap`.
+/// Minimizes the absolute deviation from the requested target counts, so capability-aware
+/// targets are honoured whenever the model fits. Returns `None` when no contiguous
+/// partition fits the caps (caller should lower the context or fall back to streaming).
+fn allocate_contiguous(
+    layer_costs: &[f64],
+    pinned: &[f64],
+    caps: &[f64],
+    targets: &[u32],
+    min_first: u32,
+) -> Option<Vec<u32>> {
+    let n = caps.len();
+    let total = layer_costs.len();
+    if n == 0 {
+        return if total == 0 { Some(Vec::new()) } else { None };
+    }
+    let mut prefix = vec![0.0f64; total + 1];
+    for k in 0..total {
+        prefix[k + 1] = prefix[k] + layer_costs[k];
+    }
+    let inf = f64::INFINITY;
+    let mut dp = vec![vec![inf; total + 1]; n + 1];
+    let mut choice = vec![vec![0usize; total + 1]; n + 1];
+    dp[0][0] = 0.0;
+    for i in 0..n {
+        for b in 0..=total {
+            if !dp[i][b].is_finite() {
+                continue;
+            }
+            let min_end = if i == 0 {
+                b.saturating_add(min_first as usize)
+            } else {
+                b
+            };
+            if min_end > total {
+                continue;
+            }
+            for e in min_end..=total {
+                let cost = prefix[e] - prefix[b] + pinned[i];
+                if cost > caps[i] + 1e-6 {
+                    break;
+                }
+                let count = (e - b) as f64;
+                let target = targets.get(i).copied().unwrap_or(0) as f64;
+                let candidate = dp[i][b] + (count - target).abs();
+                if candidate < dp[i + 1][e] {
+                    dp[i + 1][e] = candidate;
+                    choice[i + 1][e] = b;
+                }
+            }
+        }
+    }
+    if !dp[n][total].is_finite() {
+        return None;
+    }
+    let mut counts = vec![0u32; n];
+    let mut end = total;
+    for i in (0..n).rev() {
+        let start = choice[i + 1][end];
+        counts[i] = (end - start) as u32;
+        end = start;
+    }
+    Some(counts)
+}
+
+/// Last-resort placement when the whole model cannot fit even at minimum context:
+/// fill workers from the tail of the layer sequence up to their exact caps, then give
+/// the remaining prefix to the master (which can stream weights via mmap).
+fn fallback_counts(layer_costs: &[f64], pinned: &[f64], caps: &[f64]) -> Vec<u32> {
+    let n = caps.len();
+    let total = layer_costs.len();
+    let mut counts = vec![0u32; n];
+    if n == 0 {
+        return counts;
+    }
+    let mut end = total;
+    for pos in (1..n).rev() {
+        let mut start = end;
+        let mut cost = pinned[pos];
+        while start > 0 {
+            let next = layer_costs[start - 1];
+            if cost + next > caps[pos] + 1e-6 {
+                break;
+            }
+            cost += next;
+            start -= 1;
+        }
+        counts[pos] = (end - start) as u32;
+        end = start;
+    }
+    counts[0] = end as u32;
+    if counts[0] == 0 && total > 0 {
+        for pos in 1..n {
+            if counts[pos] > 0 {
+                counts[pos] -= 1;
+                counts[0] = 1;
+                break;
+            }
+        }
+    }
+    counts
+}
+
 /// Computes the complete zero-OOM, cap-bounded, non-uniform cluster plan and stock CLI arguments.
 pub fn compute_cluster_plan(
     card: &GgufModelCard,
@@ -563,13 +678,6 @@ pub fn compute_cluster_plan(
         })
         .collect();
 
-    let auto_nkvo = cfg.no_kv_offload.unwrap_or_else(|| {
-        let low_vram_long_ctx =
-            master_vram_total > 0.0 && master_vram_total <= 4300.0 && effective_context >= 32768;
-        let learned_flag = learned.map(|l| l.learned_kv_offload).unwrap_or(false);
-        low_vram_long_ctx || learned_flag
-    });
-
     let total_layer_weights_mb: f64 = profiles.iter().map(|l| l.total_weight_mb).sum();
     let total_kv_mb: f64 = profiles.iter().map(|l| l.kv_cache_mb).sum();
     let total_model_need_mb = card.master_pinned_overhead_mb + total_layer_weights_mb + total_kv_mb;
@@ -587,6 +695,12 @@ pub fn compute_cluster_plan(
                 pruned = true;
                 prune_reason =
                     Some("Browser WebGPU worker cannot serve llama.cpp RPC layers".to_string());
+            } else if !node.native_rpc_ready {
+                pruned = true;
+                prune_reason = Some(
+                    "Handshake-only listener — native ggml RPC opcode dispatch unavailable; 0 layers assigned"
+                        .to_string(),
+                );
             } else if *thermal_state == ThermalState::EmergencyOffload
                 || (*safe_cap_mb + *vram_safe_mb) < 256.0
             {
@@ -617,7 +731,11 @@ pub fn compute_cluster_plan(
             rpc_addr: if node.is_master {
                 None
             } else {
-                Some(format!("{}:{}", node.ip, node.rpc_port))
+                Some(format!(
+                    "{}:{}",
+                    node.ip,
+                    node.ggml_rpc_port.unwrap_or(node.rpc_port)
+                ))
             },
             transport: node.transport,
             safe_cap_mb: *safe_cap_mb,
@@ -634,32 +752,68 @@ pub fn compute_cluster_plan(
             placement_score: 0.0,
             handoff_count: 0,
             estimated_handoff_ms: 0.0,
+            native_rpc_ready: node.native_rpc_ready,
         });
     }
+
+    // Re-clamp the effective context to the memory that survived pruning. Context is
+    // selected before pruning above only to decide whether slow workers are needed;
+    // the final KV footprint must fit the final active pool.
+    let layer_weight_mb: f64 = card
+        .per_layer_profiles
+        .iter()
+        .map(|l| l.total_weight_mb)
+        .sum();
+    let active_pool_mb: f64 = active_indices
+        .iter()
+        .map(|&i| evaluated[i].1 + evaluated[i].2)
+        .sum();
+    let available_for_kv =
+        (active_pool_mb - card.master_pinned_overhead_mb - layer_weight_mb).max(0.0) * 0.9;
+    let mut effective_context = 4096u32;
+    for ctx in [4096u32, 8192, 16384, 32768, 65536, 131072, 262144]
+        .iter()
+        .rev()
+        .copied()
+    {
+        if ctx > requested_context {
+            continue;
+        }
+        let scale = ctx as f64 / base_context as f64;
+        let kv_total: f64 = card
+            .per_layer_profiles
+            .iter()
+            .map(|l| l.kv_cache_mb * scale)
+            .sum();
+        if kv_total <= available_for_kv || ctx == 4096 {
+            effective_context = ctx;
+            break;
+        }
+    }
+    let kv_scale = effective_context as f64 / base_context as f64;
+    let profiles: Vec<LayerFootprint> = card
+        .per_layer_profiles
+        .iter()
+        .map(|profile| LayerFootprint {
+            kv_cache_mb: profile.kv_cache_mb * kv_scale,
+            ..profile.clone()
+        })
+        .collect();
+    let low_vram_gpu = master_vram_total > 0.0 && master_vram_total <= 4300.0;
+    let quantized_kv = cfg.kv_cache_quant != "f16";
+    let auto_nkvo = cfg.no_kv_offload.unwrap_or_else(|| {
+        let low_vram_long_ctx = low_vram_gpu && effective_context >= 32768;
+        // Quantized KV on a 4 GB GPU can stall llama-server at load time; keep the
+        // KV cache in host RAM so the model upload stays within VRAM.
+        let low_vram_quantized_kv = low_vram_gpu && quantized_kv;
+        let learned_flag = learned.map(|l| l.learned_kv_offload).unwrap_or(false);
+        low_vram_long_ctx || low_vram_quantized_kv || learned_flag
+    });
 
     let total_safe_pool_mb: f64 = active_indices
         .iter()
         .map(|&i| allocations[i].safe_cap_mb + allocations[i].vram_safe_mb)
         .sum();
-
-    // Smart mmap rule: ONLY pass `-lm none` when total_safe_pool >= model_need * 1.15.
-    let use_no_mmap = cfg
-        .force_no_mmap
-        .unwrap_or(total_safe_pool_mb >= total_model_need_mb * 1.15);
-
-    // Non-uniform greedy cap-bounded layer assignment respecting Master-pinned overhead first.
-    let mut node_remaining_mb: Vec<f64> = allocations
-        .iter()
-        .map(|a| a.safe_cap_mb + a.vram_safe_mb)
-        .collect();
-
-    if let Some(&master_idx) = active_indices.first() {
-        let master_overhead = card
-            .master_pinned_overhead_mb
-            .min(node_remaining_mb[master_idx]);
-        allocations[master_idx].alloc_mb += master_overhead;
-        node_remaining_mb[master_idx] = (node_remaining_mb[master_idx] - master_overhead).max(0.0);
-    }
 
     let master_idx = active_indices.first().copied().unwrap_or(0);
     let activation_mb = activation_transfer_mb(card);
@@ -680,25 +834,20 @@ pub fn compute_cluster_plan(
             };
             (
                 idx,
-                node_score(node, node_remaining_mb[idx], ema_mult, link_cost_ms),
+                node_score(
+                    node,
+                    allocations[idx].safe_cap_mb + allocations[idx].vram_safe_mb,
+                    ema_mult,
+                    link_cost_ms,
+                ),
             )
         })
         .collect();
 
     let weight_sum: f64 = raw_weights.iter().map(|(_, w)| *w).sum::<f64>().max(1e-6);
     let total_layers = profiles.len() as u32;
-    let mb_per_layer = if profiles.is_empty() {
-        (card.file_size_mb / total_layers.max(1) as f64).max(1.0)
-    } else {
-        (profiles
-            .iter()
-            .map(|p| p.total_weight_mb + p.kv_cache_mb)
-            .sum::<f64>()
-            / profiles.len() as f64)
-            .max(1.0)
-    };
 
-    // Master gets first slice [0, master_layers - 1], workers get contiguous subsequent slices
+    // Master gets the prefix; workers get contiguous subsequent slices.
     let worker_indices = ordered_worker_chain(
         evaluated[master_idx].0,
         &active_indices
@@ -714,129 +863,155 @@ pub fn compute_cluster_plan(
         .chain(worker_indices.iter().copied())
         .collect();
 
-    let mut total_worker_layers = 0u32;
-    let mut worker_layer_counts: Vec<(usize, u32)> = Vec::new();
+    let caps: Vec<f64> = ordered_indices
+        .iter()
+        .map(|&i| allocations[i].safe_cap_mb + allocations[i].vram_safe_mb)
+        .collect();
+    let pinned: Vec<f64> = ordered_indices
+        .iter()
+        .enumerate()
+        .map(|(pos, &i)| {
+            if i == master_idx {
+                card.master_pinned_overhead_mb.min(caps[pos].max(0.0))
+            } else {
+                0.0
+            }
+        })
+        .collect();
 
-    for &w_idx in &worker_indices {
-        let max_cap_layers = (node_remaining_mb[w_idx] / mb_per_layer).floor().max(0.0) as u32;
-        let score_weight = raw_weights
+    // Workers are sized against a dedicated worker budget rather than the full model
+    // including the master. The master's much larger memory would otherwise dominate the
+    // score denominator and leave every worker with a single layer even when it has room
+    // for several. Placement is then solved exactly with actual per-layer costs so no
+    // node receives a span larger than its safe cap (unless the whole model cannot fit,
+    // in which case only the master prefix may overflow and streams via mmap).
+    const WORKER_LAYER_BUDGET_FRACTION: f64 = 0.60;
+    let worker_score_sum: f64 = worker_indices
+        .iter()
+        .filter_map(|&idx| {
+            raw_weights
+                .iter()
+                .find(|(weight_idx, _)| *weight_idx == idx)
+                .map(|(_, score)| *score)
+        })
+        .sum::<f64>()
+        .max(1e-6);
+    let worker_budget = ((total_layers as f64) * WORKER_LAYER_BUDGET_FRACTION).floor() as u32;
+    let mut targets = vec![0u32; ordered_indices.len()];
+    for (pos, &idx) in ordered_indices.iter().enumerate().skip(1) {
+        let score = raw_weights
             .iter()
-            .find(|(idx, _)| *idx == w_idx)
-            .map(|(_, w)| *w)
+            .find(|(weight_idx, _)| *weight_idx == idx)
+            .map(|(_, score)| *score)
             .unwrap_or(1.0);
-        let target_layers = ((total_layers as f64) * (score_weight / weight_sum))
+        targets[pos] = ((worker_budget as f64) * (score / worker_score_sum))
             .round()
             .max(0.0) as u32;
-        let count = max_cap_layers.min(target_layers);
-        worker_layer_counts.push((w_idx, count));
-        total_worker_layers += count;
     }
-
-    if total_worker_layers >= total_layers && total_layers > 1 {
+    let mut worker_target_sum: u32 = targets.iter().skip(1).sum();
+    if worker_target_sum >= total_layers && total_layers > 1 {
         let allowed = total_layers - 1;
-        let mut excess = total_worker_layers - allowed;
-        for (_, count) in worker_layer_counts.iter_mut().rev() {
-            let deduct = (*count).min(excess);
-            *count -= deduct;
+        let mut excess = worker_target_sum - allowed;
+        for pos in (1..targets.len()).rev() {
+            let deduct = targets[pos].min(excess);
+            targets[pos] -= deduct;
             excess -= deduct;
             if excess == 0 {
                 break;
             }
         }
-        total_worker_layers = allowed;
+        worker_target_sum = allowed;
     }
+    targets[0] = total_layers.saturating_sub(worker_target_sum).max(1);
 
-    let master_layers = total_layers.saturating_sub(total_worker_layers).max(1);
-    allocations[master_idx].layer_count = master_layers;
-    allocations[master_idx].layer_start = Some(0);
-    allocations[master_idx].layer_end = Some(master_layers.saturating_sub(1));
-
-    let mut cursor_layer = master_layers;
-    for (w_idx, count) in worker_layer_counts {
-        if count > 0 && cursor_layer < total_layers {
-            allocations[w_idx].layer_count = count;
-            allocations[w_idx].layer_start = Some(cursor_layer);
-            allocations[w_idx].layer_end = Some(cursor_layer + count - 1);
-            cursor_layer += count;
-        } else {
-            allocations[w_idx].layer_count = 0;
-            allocations[w_idx].layer_start = None;
-            allocations[w_idx].layer_end = None;
+    // Solve contiguous placement with actual costs. If the selected context cannot host
+    // every layer within caps, step the context down before falling back to streaming.
+    let mut final_effective_context = effective_context;
+    let mut final_profiles = profiles;
+    let mut final_layer_costs: Vec<f64> = Vec::new();
+    let mut counts: Option<Vec<u32>> = None;
+    for ctx in [4096u32, 8192, 16384, 32768, 65536, 131072, 262144]
+        .iter()
+        .rev()
+        .copied()
+    {
+        if ctx > requested_context || ctx > effective_context {
+            continue;
         }
-    }
-
-    if cursor_layer < total_layers {
-        let remaining = total_layers - cursor_layer;
-        let last_active_idx = worker_indices
+        let scale = ctx as f64 / base_context as f64;
+        let profs: Vec<LayerFootprint> = card
+            .per_layer_profiles
             .iter()
-            .copied()
-            .rev()
-            .find(|&i| allocations[i].layer_count > 0)
-            .unwrap_or(master_idx);
-        let layer_mb = |idx: u32| -> f64 {
-            profiles
-                .get(idx as usize)
-                .map(|p| p.total_weight_mb + p.kv_cache_mb)
-                .unwrap_or(0.0)
-        };
-        let used = allocations[last_active_idx]
-            .layer_start
-            .zip(allocations[last_active_idx].layer_end)
-            .map(|(start, end)| (start..=end).map(&layer_mb).sum::<f64>())
-            .unwrap_or(0.0);
-        let mut headroom = node_remaining_mb[last_active_idx] - used;
-        let mut extra = 0u32;
-        let mut cursor = cursor_layer;
-        while cursor < total_layers {
-            let cost = layer_mb(cursor);
-            if cost <= 0.0 || headroom < cost {
-                break;
-            }
-            headroom -= cost;
-            extra += 1;
-            cursor += 1;
+            .map(|profile| LayerFootprint {
+                kv_cache_mb: profile.kv_cache_mb * scale,
+                ..profile.clone()
+            })
+            .collect();
+        let costs: Vec<f64> = profs
+            .iter()
+            .map(|p| p.total_weight_mb + p.kv_cache_mb)
+            .collect();
+        if let Some(c) = allocate_contiguous(&costs, &pinned, &caps, &targets, 1) {
+            final_effective_context = ctx;
+            final_profiles = profs;
+            final_layer_costs = costs;
+            counts = Some(c);
+            break;
         }
-        if extra > 0 {
-            allocations[last_active_idx].layer_count += extra;
-            allocations[last_active_idx].layer_end = Some(
-                allocations[last_active_idx]
-                    .layer_start
-                    .unwrap_or(cursor_layer)
-                    + extra
-                    - 1,
-            );
+        if ctx == 4096 {
+            final_effective_context = 4096;
+            final_profiles = profs;
+            final_layer_costs = costs;
         }
     }
+    let effective_context = final_effective_context;
+    let profiles = final_profiles;
+    let total_kv_mb: f64 = profiles.iter().map(|l| l.kv_cache_mb).sum();
+    let total_layer_weights_mb: f64 = profiles.iter().map(|l| l.total_weight_mb).sum();
+    let total_model_need_mb = card.master_pinned_overhead_mb + total_layer_weights_mb + total_kv_mb;
+    let counts = counts.unwrap_or_else(|| fallback_counts(&final_layer_costs, &pinned, &caps));
 
-    // Compute exact non-uniform byte allocation based on assigned contiguous spans
+    let mut cursor = 0u32;
+    for (pos, &idx) in ordered_indices.iter().enumerate() {
+        let count = counts[pos];
+        if count > 0 {
+            allocations[idx].layer_count = count;
+            allocations[idx].layer_start = Some(cursor);
+            allocations[idx].layer_end = Some(cursor + count - 1);
+        } else {
+            allocations[idx].layer_count = 0;
+            allocations[idx].layer_start = None;
+            allocations[idx].layer_end = None;
+        }
+        cursor += count;
+    }
+
+    // Compute exact non-uniform byte allocation from the final spans. This is never
+    // clamped: an over-cap value is a real signal that the model does not fit (the
+    // master prefix streams via mmap), not something to hide behind a 100% gauge.
     for &idx in &active_indices {
-        if allocations[idx].layer_count > 0 {
-            if let (Some(start), Some(end)) =
-                (allocations[idx].layer_start, allocations[idx].layer_end)
-            {
-                let mut layer_mb = 0.0f64;
-                for l_idx in start..=end {
-                    if let Some(prof) = profiles.get(l_idx as usize) {
-                        layer_mb += prof.total_weight_mb + prof.kv_cache_mb;
-                    }
+        allocations[idx].alloc_mb = 0.0;
+        if let (Some(start), Some(end)) = (allocations[idx].layer_start, allocations[idx].layer_end)
+        {
+            let mut layer_mb = 0.0f64;
+            for l_idx in start..=end {
+                if let Some(prof) = profiles.get(l_idx as usize) {
+                    layer_mb += prof.total_weight_mb + prof.kv_cache_mb;
                 }
-                let master_pinned = if idx == master_idx {
-                    card.master_pinned_overhead_mb
-                } else {
-                    0.0
-                };
-                allocations[idx].alloc_mb = layer_mb + master_pinned;
             }
+            let master_pinned = if idx == master_idx {
+                card.master_pinned_overhead_mb
+            } else {
+                0.0
+            };
+            allocations[idx].alloc_mb = layer_mb + master_pinned;
         }
     }
 
-    // Hard Zero-OOM clamp guarantee & exact normalized `--tensor-split` summing to 100.0.
-    for alloc in &mut allocations {
-        let max_cap = alloc.safe_cap_mb + alloc.vram_safe_mb;
-        if alloc.alloc_mb > max_cap {
-            alloc.alloc_mb = max_cap;
-        }
-    }
+    // Default to mmap: it starts far faster and avoids the silent load stalls that
+    // an automatic no-mmap (`-lm none`) caused for large models. Only honor an
+    // explicit user/learned request to disable mmap.
+    let use_no_mmap = cfg.force_no_mmap.unwrap_or(false);
 
     let active_alloc_sum: f64 = ordered_indices
         .iter()
@@ -1016,20 +1191,68 @@ pub fn compute_cluster_plan(
     } else {
         profiles.iter().map(|p| p.total_weight_mb).sum::<f64>() / profiles.len() as f64
     };
-    let auto_ngl = if master_vram_safe > 0.0 && avg_layer_weight_mb > 0.0 {
+    let low_vram_large_moe = master_vram_total > 0.0
+        && master_vram_total <= 4300.0
+        && card.arch_mode == ModelArchMode::MoE
+        && card.expert_count >= 32
+        && card.file_size_mb >= 9000.0;
+    let auto_ngl = if low_vram_large_moe && cfg.gpu_assist {
+        if master_vram_safe > 0.0 && avg_layer_weight_mb > 0.0 {
+            ((master_vram_safe / avg_layer_weight_mb) * 0.35)
+                .floor()
+                .max(1.0)
+                .min(8.0) as u32
+        } else {
+            0
+        }
+    } else if low_vram_large_moe {
+        0
+    } else if master_vram_safe > 0.0 && avg_layer_weight_mb > 0.0 {
         (master_vram_safe / avg_layer_weight_mb).floor() as u32
     } else {
         0
     };
+    if let Some(ref rpc_csv) = rpc_endpoints_csv {
+        cli_args.push("--rpc".to_string());
+        cli_args.push(rpc_csv.clone());
+    }
+    if tensor_split.len() > 1 {
+        cli_args.push("--tensor-split".to_string());
+        cli_args.push(tensor_split_csv.clone());
+    }
+
     let ngl = cfg
         .gpu_offload_layers
         .unwrap_or(auto_ngl)
         .min(card.block_count);
-    cli_args.push("-ngl".to_string());
-    cli_args.push(ngl.to_string());
+    let worker_allocated_layers: u32 = allocations.iter().skip(1).map(|a| a.layer_count).sum();
     if ngl == 0 {
-        cli_args.push("-dev".to_string());
-        cli_args.push("none".to_string());
+        if let Some(ref rpc_csv) = rpc_endpoints_csv {
+            if worker_allocated_layers > 0 {
+                let rpc_devs: Vec<String> = rpc_csv
+                    .split(',')
+                    .enumerate()
+                    .map(|(i, _)| format!("RPC{}", i))
+                    .collect();
+                cli_args.push("-ngl".to_string());
+                cli_args.push(worker_allocated_layers.min(card.block_count).to_string());
+                cli_args.push("-dev".to_string());
+                cli_args.push(rpc_devs.join(","));
+            } else {
+                cli_args.push("-ngl".to_string());
+                cli_args.push("0".to_string());
+                cli_args.push("-dev".to_string());
+                cli_args.push("none".to_string());
+            }
+        } else {
+            cli_args.push("-ngl".to_string());
+            cli_args.push("0".to_string());
+            cli_args.push("-dev".to_string());
+            cli_args.push("none".to_string());
+        }
+    } else {
+        cli_args.push("-ngl".to_string());
+        cli_args.push(ngl.to_string());
     }
 
     if let Some(t) = cfg.threads {
@@ -1070,14 +1293,6 @@ pub fn compute_cluster_plan(
     if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE {
         cli_args.push("-ot".to_string());
         cli_args.push(".ffn_.*_exps.=CPU".to_string());
-    }
-    if let Some(ref rpc_csv) = rpc_endpoints_csv {
-        cli_args.push("--rpc".to_string());
-        cli_args.push(rpc_csv.clone());
-    }
-    if tensor_split.len() > 1 {
-        cli_args.push("--tensor-split".to_string());
-        cli_args.push(tensor_split_csv.clone());
     }
     if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
         if let Some(ref draft) = cfg.draft_model_path {
@@ -1191,6 +1406,8 @@ mod tests {
             storage_free_mb: 128000.0,
             compute_tflops: 24.0,
             handshake_verified: true,
+            native_rpc_ready: true,
+            ggml_rpc_port: None,
             heartbeat_age_s: 0,
         }
     }
@@ -1231,6 +1448,8 @@ mod tests {
             storage_free_mb: 32000.0,
             compute_tflops: 2.2,
             handshake_verified: true,
+            native_rpc_ready: true,
+            ggml_rpc_port: None,
             heartbeat_age_s: 3,
         }
     }
@@ -1259,13 +1478,13 @@ mod tests {
             );
         }
 
-        // Strict 50% physical RAM cap on Android (8192 * 0.5 = 4096 MB max)
+        // Android safe cap uses full available RAM minus OS safety reserve (never exceeding MemTotal)
         let phone = plan
             .nodes
             .iter()
             .find(|n| n.node_id == "phone-usb")
             .unwrap();
-        assert!(phone.safe_cap_mb <= 4096.0 + 1e-6);
+        assert!(phone.safe_cap_mb <= 8192.0 + 1e-6);
 
         // Normalized --tensor-split sums cleanly to 100.0
         let split_sum: f64 = plan.tensor_split.iter().sum();
@@ -1282,6 +1501,131 @@ mod tests {
         assert!(plan.cli_args.contains(&"--jinja".to_string()));
         assert!(plan.cli_args.contains(&"--mmproj".to_string()));
         assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
+    }
+
+    #[test]
+    fn workers_with_capacity_receive_multiple_layers_not_one() {
+        // Two Android workers with 2.4 GB safe cap and ~700 MB per layer (weight + KV)
+        // have room for three layers each. They must not be starved to one layer just
+        // because the master has a much larger memory pool in the score denominator.
+        let card = sample_card(48, 684.0, ModelArchMode::Dense, None);
+        let nodes = vec![
+            master_node(16384.0, 4096.0),
+            android_worker("worker-a", 4800.0, LinkTransport::UsbC, 1.2, 32.0),
+            android_worker("worker-b", 4800.0, LinkTransport::UsbC, 1.3, 33.0),
+        ];
+        let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+        for id in ["worker-a", "worker-b"] {
+            let worker = plan.nodes.iter().find(|n| n.node_id == id).unwrap();
+            assert!(
+                worker.layer_count >= 2,
+                "{} only received {} layer(s) despite a {:.0} MB cap and {:.0} MB/layer",
+                id,
+                worker.layer_count,
+                worker.safe_cap_mb + worker.vram_safe_mb,
+                700.0
+            );
+        }
+        let master = plan.nodes.iter().find(|n| n.is_master).unwrap();
+        assert!(master.layer_count >= 1);
+        let split_sum: f64 = plan.tensor_split.iter().sum();
+        assert!((split_sum - 100.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn workers_never_exceed_safe_cap_with_actual_costs() {
+        // Even when the whole model cannot fit the cluster, worker spans must stay
+        // within their safe caps; only the master prefix may overflow (mmap streaming).
+        let card = sample_card(48, 684.0, ModelArchMode::Dense, None);
+        let nodes = vec![
+            master_node(16384.0, 4096.0),
+            android_worker("worker-a", 4800.0, LinkTransport::UsbC, 1.2, 32.0),
+            android_worker("worker-b", 4800.0, LinkTransport::UsbC, 1.3, 33.0),
+        ];
+        let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+        for n in &plan.nodes {
+            if n.pruned || n.is_master {
+                continue;
+            }
+            let cap = n.safe_cap_mb + n.vram_safe_mb;
+            assert!(
+                n.alloc_mb <= cap + 1e-6,
+                "{} allocated {:.0} MB over cap {:.0} MB",
+                n.node_id,
+                n.alloc_mb,
+                cap
+            );
+        }
+        let mut covered = vec![0u8; card.block_count as usize];
+        for n in &plan.nodes {
+            if let (Some(start), Some(end)) = (n.layer_start, n.layer_end) {
+                assert_eq!(end - start + 1, n.layer_count);
+                for layer in start..=end {
+                    covered[layer as usize] += 1;
+                }
+            } else {
+                assert_eq!(n.layer_count, 0);
+            }
+        }
+        assert!(
+            covered.iter().all(|&count| count == 1),
+            "layers must be assigned exactly once, got {:?}",
+            covered
+        );
+    }
+
+    #[test]
+    fn all_active_nodes_fit_when_model_fits_pool() {
+        let card = sample_card(24, 200.0, ModelArchMode::Dense, None);
+        let nodes = vec![
+            master_node(16384.0, 8192.0),
+            android_worker("worker-a", 4800.0, LinkTransport::UsbC, 1.2, 32.0),
+        ];
+        let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+        for n in &plan.nodes {
+            if n.pruned {
+                continue;
+            }
+            let cap = n.safe_cap_mb + n.vram_safe_mb;
+            assert!(
+                n.alloc_mb <= cap + 1e-6,
+                "{} allocated {:.0} MB over cap {:.0} MB",
+                n.node_id,
+                n.alloc_mb,
+                cap
+            );
+        }
+        assert!(
+            plan.nodes
+                .iter()
+                .any(|n| !n.is_master && !n.pruned && n.layer_count > 0),
+            "a fitting model must offload layers to the worker"
+        );
+        // mmap is the safe default even when the pool fits.
+        assert!(plan.mmap_streaming);
+        assert!(!plan.cli_args.contains(&"-lm".to_string()));
+        let split_sum: f64 = plan.tensor_split.iter().sum();
+        assert!((split_sum - 100.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn handshake_only_worker_is_pruned_and_receives_no_layers() {
+        let card = sample_card(24, 200.0, ModelArchMode::Dense, None);
+        let mut worker = android_worker("worker-a", 4800.0, LinkTransport::UsbC, 1.2, 32.0);
+        worker.native_rpc_ready = false;
+        let nodes = vec![master_node(16384.0, 8192.0), worker];
+        let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+        let worker_plan = plan.nodes.iter().find(|n| n.node_id == "worker-a").unwrap();
+        assert!(worker_plan.pruned);
+        assert_eq!(worker_plan.layer_count, 0);
+        assert!(!worker_plan.native_rpc_ready);
+        assert!(worker_plan
+            .prune_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Handshake-only"));
+        let split_sum: f64 = plan.tensor_split.iter().sum();
+        assert!((split_sum - 100.0).abs() < 0.05);
     }
 
     #[test]
@@ -1307,9 +1651,35 @@ mod tests {
         assert!(slow.pruned);
         assert!(hot.pruned);
         assert_eq!(hot.thermal_state, ThermalState::EmergencyOffload);
-        // Pool easily >= 1.15x model need -> --no-mmap active
+        // mmap is the default now; no-mmap must be explicitly forced.
+        assert!(!plan.use_no_mmap);
+        assert!(!plan.cli_args.contains(&"-lm".to_string()));
+    }
+
+    #[test]
+    fn no_mmap_only_when_forced() {
+        let card = sample_card(24, 120.0, ModelArchMode::Dense, None);
+        let nodes = vec![master_node(16384.0, 8192.0)];
+        let mut cfg = ModelLoadConfig::default();
+        cfg.force_no_mmap = Some(true);
+        let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
         assert!(plan.use_no_mmap);
         assert!(plan.cli_args.contains(&"-lm".to_string()));
+    }
+
+    #[test]
+    fn low_vram_quantized_kv_forces_cpu_kv_offload() {
+        let card = sample_card(24, 120.0, ModelArchMode::Dense, None);
+        let nodes = vec![master_node(16384.0, 4096.0)];
+        let mut cfg = ModelLoadConfig::default();
+        cfg.kv_cache_quant = "q8_0".to_string();
+        cfg.context_length = 8192;
+        let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
+        assert!(
+            plan.auto_nkvo,
+            "4 GB GPU + quantized KV must offload KV to CPU"
+        );
+        assert!(plan.cli_args.contains(&"-nkvo".to_string()));
     }
 
     #[test]
@@ -1355,7 +1725,7 @@ mod tests {
         usb.bandwidth_mbps = 480.0;
         let mut wifi = android_worker("wifi", 8192.0, LinkTransport::WifiLan, 60.0, 34.0);
         wifi.bandwidth_mbps = 80.0;
-        let nodes = vec![master.clone(), usb.clone(), wifi.clone()];
+        let nodes = [master.clone(), usb.clone(), wifi.clone()];
         let evaluated: Vec<(&LiveNodeInput, f64, f64, ThermalState)> = nodes
             .iter()
             .map(|node| {
@@ -1391,6 +1761,71 @@ mod tests {
             .find(|pair| pair[0] == "-c")
             .expect("-c flag");
         assert_eq!(ctx_flag[1], plan.effective_context.to_string());
+    }
+
+    #[test]
+    fn opcode_ready_worker_rpc_endpoint_uses_ggml_port() {
+        let card = sample_card(48, 684.0, ModelArchMode::Dense, None);
+        let mut worker = android_worker("ggml", 4800.0, LinkTransport::UsbC, 1.2, 32.0);
+        worker.ggml_rpc_port = Some(50555);
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(16384.0, 4096.0), worker],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let rpc = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "--rpc")
+            .expect("--rpc flag");
+        assert!(rpc[1].contains("192.168.1.42:50555"));
+    }
+
+    #[test]
+    fn large_moe_on_4gb_vram_disables_gpu_offload() {
+        let card = sample_card(24, 575.0, ModelArchMode::MoE, None);
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(32768.0, 4096.0)],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let ngl = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "-ngl")
+            .expect("-ngl flag");
+        assert_eq!(ngl[1], "0");
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-dev" && pair[1] == "none"));
+    }
+
+    #[test]
+    fn gpu_assist_enables_conservative_partial_offload_for_large_moe() {
+        let card = sample_card(24, 575.0, ModelArchMode::MoE, None);
+        let config = ModelLoadConfig {
+            gpu_assist: true,
+            ..Default::default()
+        };
+        let plan = compute_cluster_plan(&card, &[master_node(32768.0, 4096.0)], &config, None);
+        let ngl = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "-ngl")
+            .expect("-ngl flag");
+        let layers: u32 = ngl[1].parse().expect("numeric ngl");
+        assert!((1..=8).contains(&layers));
+        assert!(!plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-dev" && pair[1] == "none"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
     }
 
     #[test]
@@ -1467,5 +1902,36 @@ mod tests {
                 Some(*rpc_port)
             );
         }
+    }
+
+    #[test]
+    fn rpc_workers_with_zero_local_vram_offload_to_rpc_devices() {
+        let card = sample_card(24, 575.0, ModelArchMode::MoE, None);
+        let worker = android_worker("samsung", 4096.0, LinkTransport::UsbC, 12.0, 25.0);
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(32768.0, 4096.0), worker],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let worker_layers: u32 = plan
+            .nodes
+            .iter()
+            .filter(|n| !n.is_master && !n.pruned)
+            .map(|n| n.layer_count)
+            .sum();
+        assert!(worker_layers > 0);
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-ngl" && w[1] == worker_layers.to_string()));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-dev" && w[1] == "RPC0"));
+        assert!(!plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-dev" && w[1] == "none"));
     }
 }

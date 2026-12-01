@@ -88,6 +88,7 @@ export function createDefaultBackendTuningConfig(
     enableContextShift: true,
     contBatching: true,
     gpuOffloadLayers: null,
+    gpuAssist: false,
     manualTensorSplit: '',
     speculativeMode: model.hasNativeMtp ? 'native_mtp' : 'off',
     draftModelPath: '',

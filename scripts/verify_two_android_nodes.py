@@ -87,6 +87,11 @@ def main() -> int:
     parser.add_argument("--apk", default=str(ROOT / "app/build/outputs/apk/debug/app-debug.apk"))
     parser.add_argument("--master-url", default=f"http://127.0.0.1:{MASTER_PORT}")
     parser.add_argument("--port-base", type=int, default=PORT_BASE)
+    parser.add_argument(
+        "--native-rpc",
+        action="store_true",
+        help="start workers with native ggml RPC opcode dispatch instead of handshake-only mode",
+    )
     args = parser.parse_args()
     port_base = args.port_base
 
@@ -140,10 +145,14 @@ def main() -> int:
             print(f"[{serial}] reverse :{MASTER_PORT}, forward {host_port} -> {host_port}")
             adb(serial, "reverse", f"tcp:{MASTER_PORT}", f"tcp:{MASTER_PORT}")
             adb(serial, "forward", f"tcp:{host_port}", f"tcp:{host_port}")
+            if args.native_rpc:
+                ggml_port = host_port + 1000
+                print(f"[{serial}] forward ggml RPC {ggml_port} -> {ggml_port}")
+                adb(serial, "forward", f"tcp:{ggml_port}", f"tcp:{ggml_port}")
             if args.install:
                 adb(serial, "install", "-r", args.apk)
             adb(serial, "shell", "am", "force-stop", PACKAGE)
-            adb(
+            start_cmd = [
                 serial,
                 "shell",
                 "am",
@@ -153,10 +162,12 @@ def main() -> int:
                 "--ei",
                 "extra_rpc_port",
                 str(host_port),
-                "--ez",
-                "extra_force_embedded_rpc",
-                "true",
-            )
+            ]
+            if args.native_rpc:
+                start_cmd += ["--ez", "extra_native_rpc", "true"]
+            else:
+                start_cmd += ["--ez", "extra_force_embedded_rpc", "true"]
+            adb(*start_cmd)
 
         time.sleep(1.5)
         for index in range(len(serials)):
@@ -185,6 +196,14 @@ def main() -> int:
         for serial in serials:
             adb(serial, "shell", "am", "force-stop", PACKAGE, check=False)
             adb(serial, "forward", "--remove", f"tcp:{port_base + serials.index(serial)}", check=False)
+            if args.native_rpc:
+                adb(
+                    serial,
+                    "forward",
+                    "--remove",
+                    f"tcp:{port_base + serials.index(serial) + 1000}",
+                    check=False,
+                )
             adb(serial, "reverse", "--remove", f"tcp:{MASTER_PORT}", check=False)
         if master_proc is not None:
             master_proc.terminate()

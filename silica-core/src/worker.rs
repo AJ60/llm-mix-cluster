@@ -233,6 +233,9 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     worker_kind: None,
                     rtt_ms: None,
                     safe_cap_mb: Some(safe_cap_mb as f64),
+                    native_rpc_ready: Some(true),
+                    ggml_rpc_opcode_ready: Some(true),
+                    ggml_rpc_port: None,
                     calibration_score: None,
                 };
 

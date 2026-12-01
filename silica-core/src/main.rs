@@ -7,6 +7,7 @@
 //!   `clusterd worker`               -> Dedicated Windows/Linux/ARM64 SBC worker (UDP discovery + 8s heartbeat + rpc-server -c)
 //!   `clusterd --auto`               -> Probes UDP :50050 for an existing Master; joins as worker if found, else promotes to master
 
+mod chat_sessions;
 mod discovery;
 mod engine;
 mod gguf;
@@ -14,6 +15,7 @@ mod hardware;
 mod history;
 mod planner;
 mod protocol;
+mod settings_store;
 mod speculative;
 mod tools;
 mod tuning_advisor;
@@ -21,9 +23,9 @@ mod worker;
 
 use axum::{
     body::Body,
-    extract::{Request, State},
-    http::{header, HeaderMap, StatusCode, Uri},
-    middleware::{from_fn, Next},
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::Next,
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -31,9 +33,11 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use chat_sessions::ChatSessionStore;
 use discovery::{
-    discover_master_udp, setup_adb_usb_tunnels, spawn_udp_discovery_responder,
-    WorkerRegisterRequest, WorkerRegistry,
+    discover_master_udp, ensure_adb_connect, ensure_adb_tunnels_only, launch_adb_worker,
+    read_adb_tunnels, spawn_udp_discovery_responder, AdbTunnelMapping, WorkerRegisterRequest,
+    WorkerRegistry,
 };
 use engine::EngineSupervisor;
 use futures_util::StreamExt;
@@ -46,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use speculative::{validate_draft_vocab, SpeculativeMode};
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -55,21 +60,38 @@ use tokio::sync::RwLock;
 #[exclude = "server.js"]
 struct EmbeddedWebAssets;
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReloadJob {
+    id: String,
+    status: String,
+    pct: u8,
+    phase: String,
+    message: String,
+    started_at: u64,
+}
+
 #[derive(Clone)]
 struct AppState {
     registry: WorkerRegistry,
     engine: Arc<EngineSupervisor>,
     history: Arc<RwLock<ClusterHistoryStore>>,
+    chat_sessions: Arc<RwLock<ChatSessionStore>>,
     active_card: Arc<RwLock<Option<GgufModelCard>>>,
     load_config: Arc<RwLock<ModelLoadConfig>>,
     cluster_mode: Arc<RwLock<String>>,
     http_client: reqwest::Client,
+    stream_http_client: reqwest::Client,
     api_token: Option<String>,
-    cluster_secret: String,
     benchmarks: Arc<RwLock<Vec<serde_json::Value>>>,
     failover_url: Arc<RwLock<Option<String>>>,
     hw_cache: Arc<RwLock<Option<(std::time::Instant, hardware::HostHardwareSnapshot)>>>,
-    adb_cache: Arc<RwLock<Option<(std::time::Instant, Vec<String>)>>>,
+    adb_cache: Arc<RwLock<Option<(std::time::Instant, Vec<AdbTunnelMapping>)>>>,
+    snapshot_cache: Arc<RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
+    reload_jobs: Arc<RwLock<std::collections::HashMap<String, ReloadJob>>>,
+    reload_active_job: Arc<RwLock<Option<String>>>,
+    reload_job_seq: Arc<AtomicU64>,
+    assignment_epoch: Arc<AtomicU64>,
     port: u16,
 }
 
@@ -114,9 +136,54 @@ fn resolve_model_path(value: &serde_json::Value) -> Result<String, String> {
     Err("model must be a path or a model preset".to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedClusterState {
+    active_model_path: String,
+    tuning_config: serde_json::Value,
+}
+
+fn cluster_state_path() -> PathBuf {
+    PathBuf::from("cluster_state.json")
+}
+
+fn load_cluster_state() -> Option<PersistedClusterState> {
+    let raw = std::fs::read_to_string(cluster_state_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+async fn save_cluster_state(state: &AppState) {
+    let card = state.active_card.read().await.clone();
+    let config = state.load_config.read().await.clone();
+    let Some(card) = card else {
+        return;
+    };
+    let persisted = PersistedClusterState {
+        active_model_path: card.path.clone(),
+        tuning_config: match serde_json::to_value(config) {
+            Ok(value) => value,
+            Err(_) => return,
+        },
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::write(cluster_state_path(), json);
+        })
+        .await;
+    }
+}
+
 #[derive(Deserialize)]
 struct FetchUrlRequest {
     url: String,
+}
+
+async fn version_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "buildSha": option_env!("GITHUB_SHA").unwrap_or("local"),
+        "runtime": "rust-clusterd",
+    }))
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -155,24 +222,25 @@ async fn cached_hardware(state: &AppState) -> hardware::HostHardwareSnapshot {
     snapshot
 }
 
-async fn cached_adb_serials(state: &AppState) -> Vec<String> {
+async fn cached_adb_tunnels(state: &AppState) -> Vec<AdbTunnelMapping> {
     let now = std::time::Instant::now();
-    if let Some((timestamp, serials)) = state.adb_cache.read().await.as_ref() {
+    if let Some((timestamp, tunnels)) = state.adb_cache.read().await.as_ref() {
         if now.duration_since(*timestamp) < Duration::from_secs(2) {
-            return serials.clone();
+            return tunnels.clone();
         }
     }
-    let serials = match tokio::time::timeout(
+    // Read-only: never re-issue `adb reverse/forward` from the polling path.
+    let tunnels = match tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::task::spawn_blocking(setup_adb_usb_tunnels),
+        tokio::task::spawn_blocking(read_adb_tunnels),
     )
     .await
     {
-        Ok(Ok(serials)) => serials,
+        Ok(Ok(tunnels)) => tunnels,
         _ => Vec::new(),
     };
-    *state.adb_cache.write().await = Some((now, serials.clone()));
-    serials
+    *state.adb_cache.write().await = Some((now, tunnels.clone()));
+    tunnels
 }
 
 fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> ModelLoadConfig {
@@ -205,10 +273,38 @@ async fn inspect_context(state: &AppState) -> (u32, String) {
     (config.context_length, config.kv_cache_quant.clone())
 }
 
+async fn cluster_connect_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let tunnels = match tokio::task::spawn_blocking(ensure_adb_connect).await {
+        Ok(tunnels) => tunnels,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("ADB connect task failed: {}", error)
+                })),
+            )
+                .into_response();
+        }
+    };
+    *state.adb_cache.write().await = Some((std::time::Instant::now(), tunnels.clone()));
+    invalidate_snapshot_cache(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "connectedDevices": tunnels.len(),
+        "tunnels": tunnels,
+    }))
+    .into_response()
+}
+
 async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
     let hw = cached_hardware(&state).await;
     let workers = state.registry.active_verified_workers().await;
-    let adb_serials = cached_adb_serials(&state).await;
+    let adb_tunnels = cached_adb_tunnels(&state).await;
+    let adb_serials = adb_tunnels
+        .iter()
+        .map(|tunnel| tunnel.serial.clone())
+        .collect::<Vec<_>>();
     let platform = match hw.os_name.as_str() {
         "windows" => "windows",
         "darwin" | "macos" => "darwin",
@@ -257,15 +353,33 @@ async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
         "host": hw,
         "verifiedWorkers": workers,
         "adbDevices": adb_serials,
+        "adbTunnels": adb_tunnels,
     }))
 }
 
 async fn register_worker_handler(
     State(state): State<AppState>,
     Json(req): Json<WorkerRegisterRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let browser_worker =
+        req.worker_kind.as_deref() == Some("browser") || req.os_type.eq_ignore_ascii_case("webgpu");
+    let browser_workers_allowed = std::env::var("CLUSTER_ALLOW_BROWSER_WORKERS")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    if browser_worker && !browser_workers_allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "browser/WebGPU workers are disabled"
+            })),
+        )
+            .into_response();
+    }
+    let requested_id = req.id.clone();
     match state.registry.register_and_verify(req).await {
         Ok(node) => {
+            invalidate_snapshot_cache(&state).await;
             let snapshot = build_snapshot(&state).await;
             let assigned = snapshot
                 .get("plan")
@@ -312,17 +426,24 @@ async fn register_worker_handler(
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "ok": true, "node": node, "snapshot": snapshot,
-                    "assignedLayers": allocated_layers, "layerStart": layer_start,
-                    "layerEnd": layer_end, "allocatedMb": allocated_mb,
-                    "recommendedConfig": recommended_config
+                  "ok": true, "node": node, "snapshot": snapshot,
+                  "assignmentEpoch": state.assignment_epoch.load(Ordering::Relaxed),
+                   "etag": snapshot_etag(&snapshot),
+                   "assignedLayers": allocated_layers, "layerStart": layer_start,
+                   "layerEnd": layer_end, "allocatedMb": allocated_mb,
+                   "recommendedConfig": recommended_config
                 })),
             )
+                .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "ok": false, "error": e })),
-        ),
+        Err(e) => {
+            tracing::warn!("Worker registration rejected (id={}): {}", requested_id, e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "ok": false, "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -331,6 +452,7 @@ async fn unregister_worker_handler(
     Json(req): Json<UnregisterRequest>,
 ) -> impl IntoResponse {
     let removed = state.registry.unregister(&req.id).await;
+    invalidate_snapshot_cache(&state).await;
     Json(serde_json::json!({ "ok": true, "removed": removed }))
 }
 
@@ -348,7 +470,12 @@ async fn inspect_gguf_handler(
     let (default_ctx, default_kvq) = inspect_context(&state).await;
     let ctx = req.context_length.unwrap_or(default_ctx);
     let kvq = req.kv_cache_quant.unwrap_or(default_kvq);
-    match inspect_gguf_file(&path, ctx, &kvq) {
+    let inspected = tokio::task::spawn_blocking(move || inspect_gguf_file(&path, ctx, &kvq)).await;
+    let inspected = match inspected {
+        Ok(result) => result,
+        Err(error) => Err(format!("GGUF inspect task failed: {}", error)),
+    };
+    match inspected {
         Ok(card) => {
             let model = model_card_to_preset(&card);
             *state.active_card.write().await = Some(card.clone());
@@ -367,10 +494,150 @@ async fn inspect_gguf_handler(
     }
 }
 
+fn reload_event(state: &AppState, phase: &str, pct: u8, message: &str) {
+    let event = serde_json::json!({
+        "type": "reload",
+        "phase": phase,
+        "pct": pct,
+        "message": message,
+        "ts": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+    });
+    let _ = state.engine.events_tx.send(event.to_string());
+}
+
+async fn set_reload_job(
+    state: &AppState,
+    id: &str,
+    status: &str,
+    pct: u8,
+    phase: &str,
+    message: &str,
+) {
+    let mut jobs = state.reload_jobs.write().await;
+    if let Some(job) = jobs.get_mut(id) {
+        job.status = status.to_string();
+        job.pct = pct;
+        job.phase = phase.to_string();
+        job.message = message.to_string();
+    }
+}
+
+async fn report_reload_progress(
+    state: &AppState,
+    id: Option<&str>,
+    phase: &str,
+    pct: u8,
+    message: &str,
+) {
+    reload_event(state, phase, pct, message);
+    let job_id = match id {
+        Some(id) => Some(id.to_string()),
+        None => state.reload_active_job.read().await.clone(),
+    };
+    if let Some(id) = job_id {
+        set_reload_job(state, &id, "running", pct, phase, message).await;
+    }
+}
+
 async fn reload_model_handler(
     State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
     Json(req): Json<ReloadModelRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let wait = params
+        .get("wait")
+        .map(|value| value == "true")
+        .unwrap_or(false);
+    if wait {
+        return perform_reload(state, req).await.into_response();
+    }
+
+    if let Some(active_id) = state.reload_active_job.read().await.clone() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "A model reload is already in progress",
+                "jobId": active_id,
+            })),
+        )
+            .into_response();
+    }
+
+    let id = format!(
+        "reload-{}",
+        state.reload_job_seq.fetch_add(1, Ordering::Relaxed)
+    );
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    {
+        let mut jobs = state.reload_jobs.write().await;
+        if jobs.len() >= 64 {
+            if let Some(oldest_key) = jobs
+                .iter()
+                .min_by_key(|(_, job)| job.started_at)
+                .map(|(k, _)| k.clone())
+            {
+                jobs.remove(&oldest_key);
+            }
+        }
+        jobs.insert(
+            id.clone(),
+            ReloadJob {
+                id: id.clone(),
+                status: "running".to_string(),
+                pct: 0,
+                phase: "accepted".to_string(),
+                message: "Reload request accepted".to_string(),
+                started_at,
+            },
+        );
+    }
+    report_reload_progress(&state, Some(&id), "accepted", 0, "Reload request accepted").await;
+
+    *state.reload_active_job.write().await = Some(id.clone());
+
+    let background_state = state.clone();
+    let background_job_id = id.clone();
+    tokio::spawn(async move {
+        let (status, Json(body)) = perform_reload(background_state.clone(), req).await;
+        let ok = status.is_success();
+        let message = body
+            .get("message")
+            .or_else(|| body.get("error"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("Reload finished")
+            .to_string();
+        let (phase, pct, job_status) = if ok {
+            ("ready", 100u8, "ok")
+        } else {
+            ("error", 100u8, "error")
+        };
+        set_reload_job(
+            &background_state,
+            &background_job_id,
+            job_status,
+            pct,
+            phase,
+            &message,
+        )
+        .await;
+        reload_event(&background_state, phase, pct, &message);
+        *background_state.reload_active_job.write().await = None;
+    });
+
+    Json(serde_json::json!({ "ok": true, "jobId": id, "status": "running" })).into_response()
+}
+
+async fn perform_reload(
+    state: AppState,
+    req: ReloadModelRequest,
+) -> (StatusCode, Json<serde_json::Value>) {
     let model_path = match resolve_model_path(&req.model_path) {
         Ok(p) => p,
         Err(e) => {
@@ -409,6 +676,8 @@ async fn reload_model_handler(
             );
         }
     };
+    report_reload_progress(&state, None, "inspecting", 15, "GGUF header inspected").await;
+
     if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
         if let Some(ref draft_path) = cfg.draft_model_path {
             match inspect_gguf_file(PathBuf::from(draft_path).as_path(), 4096, "q8_0") {
@@ -463,6 +732,8 @@ async fn reload_model_handler(
         storage_free_mb: hw.storage_free_mb,
         compute_tflops: if hw.vram_total_mb > 0.0 { 24.0 } else { 7.8 },
         handshake_verified: true,
+        native_rpc_ready: true,
+        ggml_rpc_port: None,
         heartbeat_age_s: 0,
     }];
     nodes.extend(state.registry.active_verified_workers().await);
@@ -473,11 +744,26 @@ async fn reload_model_handler(
     drop(history_guard);
 
     let plan = compute_cluster_plan(&card, &nodes, &cfg, learned.as_ref());
+    let binary = cfg
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("SILICA_LLAMA_SERVER_BINARY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "llama-server".to_string());
     *state.active_card.write().await = Some(card.clone());
     *state.load_config.write().await = cfg;
+    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+    invalidate_snapshot_cache(&state).await;
+    save_cluster_state(&state).await;
+    report_reload_progress(&state, None, "planning", 45, "Layer placement planned").await;
+    report_reload_progress(&state, None, "spawning", 65, "Starting llama-server").await;
 
-    let binary =
-        std::env::var("SILICA_LLAMA_SERVER_BINARY").unwrap_or_else(|_| "llama-server".to_string());
     match state
         .engine
         .hot_reload_llama_server(
@@ -490,6 +776,7 @@ async fn reload_model_handler(
         .await
     {
         Ok(status) => {
+            report_reload_progress(&state, None, "ready", 100, "Engine ready").await;
             let snapshot = build_snapshot(&state).await;
             let spawned = status.running;
             (
@@ -501,10 +788,55 @@ async fn reload_model_handler(
                 })),
             )
         }
+        Err(e) => {
+            report_reload_progress(&state, None, "error", 100, &e).await;
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": e,
+                    "plan": plan,
+                    "modelCard": card,
+                    "snapshot": build_snapshot(&state).await
+                })),
+            )
+        }
+    }
+}
+
+async fn reload_job_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let job = state.reload_jobs.read().await.get(&id).cloned();
+    match job {
+        Some(job) => Json(serde_json::json!({ "ok": true, "job": job })).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Reload job not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_settings_handler() -> impl IntoResponse {
+    let settings = settings_store::load_settings();
+    Json(serde_json::json!({
+        "ok": true,
+        "path": settings_store::settings_path().to_string_lossy(),
+        "settings": settings,
+    }))
+}
+
+async fn put_settings_handler(Json(body): Json<serde_json::Value>) -> impl IntoResponse {
+    let value = body.get("settings").cloned().unwrap_or(body);
+    match settings_store::save_settings(&value) {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "path": settings_store::settings_path().to_string_lossy() })).into_response(),
         Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "ok": false, "error": e, "plan": plan, "modelCard": card })),
-        ),
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -524,7 +856,7 @@ async fn history_record_handler(
 }
 
 async fn fetch_url_tool_handler(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     Json(req): Json<FetchUrlRequest>,
 ) -> impl IntoResponse {
     let valid_url = match tools::validate_public_http_url(&req.url) {
@@ -537,8 +869,33 @@ async fn fetch_url_tool_handler(
         }
     };
 
-    match state
-        .http_client
+    let host = valid_url.host_str().unwrap_or("").to_string();
+    let pinned = match tools::validated_socket_addr(&valid_url) {
+        Ok(addr) => addr,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&host, pinned)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    serde_json::json!({ "ok": false, "error": format!("Pinned client build failed: {}", error) }),
+                ),
+            )
+        }
+    };
+    match client
         .get(valid_url)
         .timeout(Duration::from_secs(8))
         .send()
@@ -572,14 +929,28 @@ async fn chat_completions_handler(
 ) -> Response {
     let status = state.engine.status().await;
     let Some(upstream) = status.upstream_url else {
+        let is_loading = state.reload_active_job.read().await.is_some();
+        let (code, message, recovery) = if is_loading {
+            (
+                "ENGINE_LOADING",
+                "Model is still loading and warming up. Retry in a moment.",
+                "Wait for model reload progress to finish.",
+            )
+        } else {
+            (
+                "ENGINE_OFFLINE",
+                "No live inference engine is loaded. Load a GGUF model or connect an upstream llama-server / Ollama endpoint.",
+                "Open Models to load a local .gguf or click Connect Local Server in Chat.",
+            )
+        };
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "error": {
-                    "message": "No live inference engine is loaded. Load a GGUF model or connect an upstream llama-server / Ollama endpoint.",
-                    "code": "ENGINE_OFFLINE"
+                    "message": message,
+                    "code": code
                 },
-                "recovery": "Open Models to load a local .gguf or click Connect Local Server in Chat."
+                "recovery": recovery
             })),
         )
             .into_response();
@@ -591,12 +962,20 @@ async fn chat_completions_handler(
         .unwrap_or(false);
     let target = format!("{}/v1/chat/completions", upstream.trim_end_matches('/'));
 
-    let mut req_builder = state
-        .http_client
-        .post(&target)
-        .header(header::CONTENT_TYPE, "application/json")
-        .timeout(Duration::from_secs(120))
-        .json(&payload);
+    let mut req_builder = if is_stream {
+        state
+            .stream_http_client
+            .post(&target)
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(&payload)
+    } else {
+        state
+            .http_client
+            .post(&target)
+            .header(header::CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(120))
+            .json(&payload)
+    };
     if let Some(auth) = headers.get(header::AUTHORIZATION) {
         if let Ok(value) = auth.to_str() {
             req_builder = req_builder.header(header::AUTHORIZATION, value.to_string());
@@ -680,25 +1059,73 @@ async fn chat_completions_handler(
         };
 
         let mut byte_stream = resp.bytes_stream();
+        let idle_timeout_secs = std::env::var("CLUSTER_STREAM_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut aborted = false;
         loop {
-            tokio::select! {
-                item = byte_stream.next() => {
-                    match item {
-                        Some(Ok(chunk)) => {
-                            if tx.send(Ok(chunk)).await.is_err() {
-                                break;
-                            }
+            let next_item: Option<Result<bytes::Bytes, reqwest::Error>> = if idle_timeout_secs == 0
+            {
+                tokio::select! {
+                    item = byte_stream.next() => item,
+                    _ = keepalive.tick() => {
+                        if tx.send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            break;
                         }
-                        Some(Err(_)) | None => break,
+                        continue;
                     }
                 }
-                _ = keepalive.tick() => {
-                    if tx.send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+            } else {
+                let idle_deadline = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
+                tokio::pin!(idle_deadline);
+                tokio::select! {
+                    item = byte_stream.next() => item,
+                    _ = keepalive.tick() => {
+                        if tx.send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = &mut idle_deadline => {
+                        let _ = tx
+                            .send(Ok(bytes::Bytes::from_static(
+                                b"data: {\"error\":{\"message\":\"Upstream stream idle timeout\",\"code\":\"UPSTREAM_STREAM_IDLE_TIMEOUT\"}}\n\ndata: [DONE]\n\n",
+                            )))
+                            .await;
+                        aborted = true;
                         break;
                     }
                 }
+            };
+
+            match next_item {
+                Some(Ok(chunk)) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    let err_chunk = format!(
+                        "data: {{\"error\":{{\"message\":\"Upstream stream error: {}\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}}}\n\ndata: [DONE]\n\n",
+                        e.to_string().replace('"', "'")
+                    );
+                    let _ = tx.send(Ok(bytes::Bytes::from(err_chunk))).await;
+                    aborted = true;
+                    break;
+                }
+                None => {
+                    let _ = tx
+                        .send(Ok(bytes::Bytes::from_static(
+                            b"data: {\"error\":{\"message\":\"Upstream stream ended unexpectedly\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}\n\ndata: [DONE]\n\n",
+                        )))
+                        .await;
+                    aborted = true;
+                    break;
+                }
             }
         }
+        let _ = aborted;
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -811,6 +1238,8 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         storage_free_mb: hw.storage_free_mb,
         compute_tflops: if hw.vram_total_mb > 0.0 { 24.0 } else { 7.8 },
         handshake_verified: true,
+        native_rpc_ready: true,
+        ggml_rpc_port: None,
         heartbeat_age_s: 0,
     }];
     let mut seen_nodes = std::collections::HashSet::new();
@@ -818,10 +1247,19 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
     let mut workers = state.registry.active_verified_workers().await;
     workers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     for worker in workers {
-        let endpoint = (worker.ip.clone(), worker.rpc_port);
-        if seen_nodes.insert(worker.node_id.clone()) && seen_endpoints.insert(endpoint) {
-            nodes.push(worker);
+        if !seen_nodes.insert(worker.node_id.clone()) {
+            continue;
         }
+        // Distinct node ids may legitimately share 127.0.0.1 when multiple phones
+        // are tunnelled over USB; never drop one. Surface the collision instead.
+        if !seen_endpoints.insert((worker.ip.clone(), worker.rpc_port)) {
+            tracing::warn!(
+                "Workers share RPC endpoint {}:{}; keeping both distinct node ids",
+                worker.ip,
+                worker.rpc_port
+            );
+        }
+        nodes.push(worker);
     }
     nodes
 }
@@ -899,6 +1337,7 @@ fn plan_to_ui(
                 "bandwidthMbps": input.map(|i| i.bandwidth_mbps).unwrap_or(0.0),
                 "tempC": input.map(|i| i.temp_c).unwrap_or(0.0),
                 "handshakeVerified": input.map(|i| i.handshake_verified).unwrap_or(n.is_master),
+                "rpcNativeReady": n.native_rpc_ready,
                 "isConnected": !n.pruned,
                 "safeRamMb": n.safe_cap_mb,
                 "safeVramMb": n.vram_safe_mb,
@@ -995,7 +1434,155 @@ fn plan_to_ui(
     })
 }
 
+const SNAPSHOT_TTL: Duration = Duration::from_millis(750);
+
+async fn invalidate_snapshot_cache(state: &AppState) {
+    *state.snapshot_cache.write().await = None;
+}
+
+fn snapshot_etag(value: &serde_json::Value) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in value.to_string().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3u64);
+    }
+    format!("\"{:x}\"", hash)
+}
+
+fn parse_chat_turns(value: Option<&serde_json::Value>) -> Vec<chat_sessions::ChatTurn> {
+    let Some(array) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .filter_map(|turn| serde_json::from_value(turn.clone()).ok())
+        .collect()
+}
+
+async fn persist_chat_sessions(store: &ChatSessionStore) -> Result<(), String> {
+    let snapshot = store.clone();
+    tokio::task::spawn_blocking(move || snapshot.save(&chat_sessions::default_path()))
+        .await
+        .map_err(|e| format!("Chat session save task failed: {}", e))?
+}
+
+async fn chat_sessions_list_handler(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let model_id = params.get("modelId").map(|value| value.as_str());
+    let store = state.chat_sessions.read().await;
+    Json(serde_json::json!({ "sessions": store.list_summaries(model_id) }))
+}
+
+async fn chat_sessions_create_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let model_id = payload
+        .get("modelId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if model_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "modelId is required" })),
+        )
+            .into_response();
+    }
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|v| v.to_string());
+    let messages = parse_chat_turns(payload.get("messages"));
+    let mut store = state.chat_sessions.write().await;
+    let session = store.create(&model_id, title, messages);
+    if let Err(error) = persist_chat_sessions(&store).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "ok": true, "session": session })).into_response()
+}
+
+async fn chat_sessions_get_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let store = state.chat_sessions.read().await;
+    match store.get(&id) {
+        Some(session) => {
+            Json(serde_json::json!({ "ok": true, "session": session })).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Session not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn chat_sessions_update_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|v| v.to_string());
+    let messages = payload
+        .get("messages")
+        .map(|value| parse_chat_turns(Some(value)));
+    let mut store = state.chat_sessions.write().await;
+    let Some(session) = store.update(&id, title, messages) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Session not found" })),
+        )
+            .into_response();
+    };
+    if let Err(error) = persist_chat_sessions(&store).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "ok": true, "session": session })).into_response()
+}
+
+async fn chat_sessions_delete_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let mut store = state.chat_sessions.write().await;
+    let removed = store.delete(&id);
+    if removed {
+        if let Err(error) = persist_chat_sessions(&store).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+                .into_response();
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "removed": removed })).into_response()
+}
+
 async fn build_snapshot(state: &AppState) -> serde_json::Value {
+    {
+        let cache = state.snapshot_cache.read().await;
+        if let Some((created, value)) = cache.as_ref() {
+            if created.elapsed() < SNAPSHOT_TTL {
+                return value.clone();
+            }
+        }
+    }
     let eng = state.engine.status().await;
     let card = state.active_card.read().await.clone();
     let cfg = state.load_config.read().await.clone();
@@ -1029,7 +1616,41 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
         plan = plan_to_ui(&computed, &nodes, card);
         tuning_advice = tuning_advisor::analyze(&plan, card, &cfg, &nodes);
     }
-    serde_json::json!({
+    // Always report live workers even when no model is loaded, so the UI can
+    // distinguish "master sees no workers" from "no plan yet".
+    let connected_workers: Vec<serde_json::Value> = nodes
+        .iter()
+        .filter(|node| !node.is_master)
+        .map(|node| {
+            serde_json::json!({
+                "nodeId": node.node_id,
+                "label": node.label,
+                "platform": match node.os {
+                    NodeOs::Android => "Android",
+                    NodeOs::Windows | NodeOs::Linux => "Desktop",
+                    NodeOs::EdgeArm => "Edge ARM",
+                    NodeOs::WebGPU => "WebGPU",
+                },
+                "osType": format!("{:?}", node.os).to_lowercase(),
+                "ip": node.ip,
+                "rpcPort": node.rpc_port,
+                "linkType": format!("{:?}", node.transport),
+                "totalRamMb": node.total_ram_mb,
+                "availableRamMb": node.available_ram_mb,
+                "vramTotalMb": node.vram_total_mb,
+                "vramFreeMb": node.vram_free_mb,
+                "memBwGbps": node.mem_bw_gbps,
+                "computeTflops": node.compute_tflops,
+                "bandwidthMbps": node.bandwidth_mbps,
+                "rttMs": node.rtt_p95_ms,
+                "pktLossPct": node.pkt_loss_pct,
+                "handshakeVerified": node.handshake_verified,
+                "nativeRpcReady": node.native_rpc_ready,
+                "heartbeatAgeS": node.heartbeat_age_s,
+            })
+        })
+        .collect();
+    let snapshot = serde_json::json!({
         "activeModel": card.as_ref().map(model_card_to_preset),
         "clusterMode": cluster_mode,
         "tuningConfig": cfg,
@@ -1041,16 +1662,40 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             "serverType": if !eng.running { "offline" } else if eng.upstream_url.as_deref().unwrap_or("").contains("11434") { "ollama" } else if eng.upstream_url.as_deref().unwrap_or("").contains("1234") { "lm-studio" } else { "llama-server" },
             "hasMmproj": eng.has_mmproj,
             "lastEvent": eng.last_event,
+            "stderrTail": eng.stderr_tail,
+            "cliArgs": eng.cli_args,
         },
         "upstreamBaseUrl": eng.upstream_url,
         "learnedProfile": learned_profile,
         "plan": plan,
         "tuningAdvice": tuning_advice,
-    })
+        "connectedWorkers": connected_workers,
+        "assignmentEpoch": state.assignment_epoch.load(Ordering::Relaxed),
+    });
+    *state.snapshot_cache.write().await = Some((std::time::Instant::now(), snapshot.clone()));
+    snapshot
 }
 
-async fn cluster_state_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(build_snapshot(&state).await)
+async fn cluster_state_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let snapshot = build_snapshot(&state).await;
+    let etag = snapshot_etag(&snapshot);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value == etag.as_str())
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag)],
+            Body::empty(),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, [(header::ETAG, etag)], Json(snapshot)).into_response()
 }
 
 async fn cluster_state_post_handler(
@@ -1083,6 +1728,7 @@ async fn cluster_state_post_handler(
             }
         }
     }
+    invalidate_snapshot_cache(&state).await;
     (StatusCode::OK, Json(build_snapshot(&state).await))
 }
 
@@ -1128,20 +1774,26 @@ async fn local_models_handler(
     } else {
         dir.clone()
     };
-    let path = PathBuf::from(&expanded);
     let (ctx, kvq) = inspect_context(&state).await;
-    let mut models = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&path) {
-        for entry in entries.flatten() {
-            let file = entry.path();
-            if file.extension().and_then(|e| e.to_str()) != Some("gguf") {
-                continue;
-            }
-            if let Ok(card) = inspect_gguf_file(&file, ctx, &kvq) {
-                models.push(model_card_to_preset(&card));
+    let scan_dir = expanded.clone();
+    let scanned = tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(&scan_dir);
+        let mut models = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&path) {
+            for entry in entries.flatten().take(256) {
+                let file = entry.path();
+                if file.extension().and_then(|e| e.to_str()) != Some("gguf") {
+                    continue;
+                }
+                if let Ok(card) = inspect_gguf_file(&file, ctx, &kvq) {
+                    models.push(model_card_to_preset(&card));
+                }
             }
         }
-    }
+        models
+    })
+    .await;
+    let models = scanned.unwrap_or_default();
     Json(serde_json::json!({ "directory": expanded, "models": models, "count": models.len() }))
 }
 
@@ -1160,11 +1812,19 @@ async fn models_activate_handler(
         }
     };
     let (ctx, kvq) = inspect_context(&state).await;
-    match inspect_gguf_file(PathBuf::from(&path).as_path(), ctx, &kvq) {
+    let inspect_path = PathBuf::from(&path);
+    let inspected =
+        tokio::task::spawn_blocking(move || inspect_gguf_file(inspect_path.as_path(), ctx, &kvq))
+            .await
+            .unwrap_or_else(|error| Err(format!("Model inspect task failed: {}", error)));
+    match inspected {
         Ok(card) => {
             let defaults = ModelLoadConfig::for_card(&card);
             *state.load_config.write().await = defaults;
             *state.active_card.write().await = Some(card);
+            state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+            invalidate_snapshot_cache(&state).await;
+            save_cluster_state(&state).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": true, "snapshot": build_snapshot(&state).await })),
@@ -1179,12 +1839,15 @@ async fn models_activate_handler(
 
 async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.engine.stop().await {
-        Ok(status) => (
-            StatusCode::OK,
-            Json(
-                serde_json::json!({ "ok": true, "status": status, "snapshot": build_snapshot(&state).await }),
-            ),
-        ),
+        Ok(status) => {
+            invalidate_snapshot_cache(&state).await;
+            (
+                StatusCode::OK,
+                Json(
+                    serde_json::json!({ "ok": true, "status": status, "snapshot": build_snapshot(&state).await }),
+                ),
+            )
+        }
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "ok": false, "error": e })),
@@ -1330,7 +1993,7 @@ fn infer_params_from_name(name: &str) -> f64 {
             .filter(|c| c.is_ascii_digit() || *c == '.')
             .collect();
         if let Ok(v) = nums.parse::<f64>() {
-            if v >= 0.1 && v <= 1000.0 {
+            if (0.1..=1000.0).contains(&v) {
                 return v;
             }
         }
@@ -1452,6 +2115,8 @@ async fn tuning_auto_apply_handler(
         .unwrap_or(&payload);
     cfg = merge_load_config(&cfg, patch_source);
     *state.load_config.write().await = cfg.clone();
+    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+    invalidate_snapshot_cache(&state).await;
 
     let reload_requested = payload
         .get("reloadIfRunning")
@@ -1496,6 +2161,17 @@ async fn tuning_auto_apply_handler(
     }))
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.bytes().zip(b.bytes()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
 async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
     if let Some(expected) = state.api_token {
         let path = request.uri().path().to_string();
@@ -1506,7 +2182,8 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .map(|v| v.strip_prefix("Bearer ").unwrap_or("") == expected)
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|token| constant_time_eq(token, &expected))
             .unwrap_or(false);
         if !public && !authorized {
             return (
@@ -1567,28 +2244,68 @@ async fn cache_stats_handler() -> impl IntoResponse {
     }))
 }
 
-async fn cache_verify_handler(Json(payload): Json<serde_json::Value>) -> impl IntoResponse {
+const MAX_CACHE_VERIFY_SPAN: u64 = 4096;
+
+fn parse_cache_verify_range(payload: &serde_json::Value) -> Result<(u64, u64), String> {
+    let start = payload.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
+    let end = payload.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
+    if start > end {
+        return Err("start must be less than or equal to end".to_string());
+    }
+    if end - start >= MAX_CACHE_VERIFY_SPAN {
+        return Err(format!("range exceeds {} layers", MAX_CACHE_VERIFY_SPAN));
+    }
+    Ok((start, end))
+}
+
+async fn cache_verify_handler(Json(payload): Json<serde_json::Value>) -> Response {
     let model = payload
         .get("modelId")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let start = payload.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
-    let end = payload.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
-    let id = sanitize_cache_id(model);
-    let mut cached = Vec::new();
-    let mut missing = Vec::new();
-    for layer in start..=end {
-        let path = cache_root().join(format!("{}.layer{}.bin", id, layer));
-        if path.exists() {
-            cached.push(layer);
-        } else {
-            missing.push(layer);
+    let (start, end) = match parse_cache_verify_range(&payload) {
+        Ok(range) => range,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+                .into_response()
         }
-    }
+    };
+    let id = sanitize_cache_id(model);
+    let scanned = tokio::task::spawn_blocking(move || {
+        let mut cached = Vec::new();
+        let mut missing = Vec::new();
+        for layer in start..=end {
+            let path = cache_root().join(format!("{}.layer{}.bin", id, layer));
+            if path.exists() {
+                cached.push(layer);
+            } else {
+                missing.push(layer);
+            }
+        }
+        (cached, missing)
+    })
+    .await;
+    let (cached, missing) = match scanned {
+        Ok(result) => result,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("cache verification task failed: {}", error)
+                })),
+            )
+                .into_response()
+        }
+    };
     Json(serde_json::json!({
         "ok": true, "modelId": model, "cached": cached, "missing": missing,
         "allCached": missing.is_empty()
     }))
+    .into_response()
 }
 
 async fn cache_store_layer_handler(Json(payload): Json<serde_json::Value>) -> impl IntoResponse {
@@ -1756,11 +2473,12 @@ async fn wifi_status_handler() -> impl IntoResponse {
     }}))
 }
 
+fn pairing_payload(port: u16) -> String {
+    format!("clusterd://pair?master=127.0.0.1:{}&rpc=50055", port)
+}
+
 async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let payload = format!(
-        "clusterd://pair?master=127.0.0.1:{}&rpc=50055&secret={}",
-        state.port, state.cluster_secret
-    );
+    let payload = pairing_payload(state.port);
     let crc = crc8(payload.as_bytes());
     let mut matrix = vec![vec![false; 21]; 21];
     for (i, b) in payload.bytes().enumerate().take(21 * 21) {
@@ -2018,10 +2736,12 @@ async fn main() {
     spawn_udp_discovery_responder(port);
 
     let history_store = ClusterHistoryStore::load_or_default(&ClusterHistoryStore::default_path());
+    let chat_session_store = ChatSessionStore::load_or_default(&chat_sessions::default_path());
     let state = AppState {
         registry: WorkerRegistry::new(cluster_secret.clone()),
         engine: Arc::new(EngineSupervisor::new()),
         history: Arc::new(RwLock::new(history_store)),
+        chat_sessions: Arc::new(RwLock::new(chat_session_store)),
         active_card: Arc::new(RwLock::new(None)),
         load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
         cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
@@ -2031,14 +2751,62 @@ async fn main() {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client"),
+        stream_http_client: {
+            let mut builder = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none());
+            if let Ok(secs) = std::env::var("CLUSTER_STREAM_TIMEOUT_SECS") {
+                if let Ok(secs) = secs.parse::<u64>() {
+                    if secs > 0 {
+                        builder = builder.timeout(Duration::from_secs(secs));
+                    }
+                }
+            }
+            builder.build().expect("reqwest stream client")
+        },
         api_token,
-        cluster_secret: cluster_secret.clone(),
         benchmarks: Arc::new(RwLock::new(Vec::new())),
         failover_url: Arc::new(RwLock::new(None)),
         hw_cache: Arc::new(RwLock::new(None)),
         adb_cache: Arc::new(RwLock::new(None)),
+        snapshot_cache: Arc::new(RwLock::new(None)),
+        reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        reload_active_job: Arc::new(RwLock::new(None)),
+        reload_job_seq: Arc::new(AtomicU64::new(1)),
+        assignment_epoch: Arc::new(AtomicU64::new(1)),
         port,
     };
+
+    // Opt-in: relaunch each attached phone worker with a unique port on startup.
+    // Default is read-only (see `read_adb_tunnels`) so `npm run dev` never
+    // force-stops devices; use `POST /api/cluster/connect` for an explicit connect.
+    if std::env::var("CLUSTER_ADB_AUTOCONNECT")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+    {
+        let connect_state = state.clone();
+        tokio::spawn(async move {
+            let tunnels = tokio::task::spawn_blocking(ensure_adb_connect)
+                .await
+                .unwrap_or_default();
+            *connect_state.adb_cache.write().await = Some((std::time::Instant::now(), tunnels));
+            invalidate_snapshot_cache(&connect_state).await;
+        });
+    }
+
+    if let Some(persisted) = load_cluster_state() {
+        let (context, kvq) = inspect_context(&state).await;
+        if let Ok(card) = inspect_gguf_file(
+            PathBuf::from(&persisted.active_model_path).as_path(),
+            context,
+            &kvq,
+        ) {
+            *state.active_card.write().await = Some(card);
+            if let Ok(config) = serde_json::from_value::<ModelLoadConfig>(persisted.tuning_config) {
+                *state.load_config.write().await = config;
+            }
+        }
+    }
 
     if let Ok(up) = std::env::var("UPSTREAM_LLAMA_URL") {
         if !up.trim().is_empty() {
@@ -2048,6 +2816,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/api/version", get(version_handler))
         .route("/api/cache/stats", get(cache_stats_handler))
         .route("/api/cache/verify", post(cache_verify_handler))
         .route("/api/cache/store-layer", post(cache_store_layer_handler))
@@ -2072,6 +2841,16 @@ async fn main() {
             get(tuning_advice_handler).post(tuning_advice_handler),
         )
         .route("/api/history", get(history_get_handler))
+        .route(
+            "/api/chat/sessions",
+            get(chat_sessions_list_handler).post(chat_sessions_create_handler),
+        )
+        .route(
+            "/api/chat/sessions/:id",
+            get(chat_sessions_get_handler)
+                .put(chat_sessions_update_handler)
+                .delete(chat_sessions_delete_handler),
+        )
         .route("/api/engine/binaries", get(engine_binaries_handler))
         .route("/api/local/models/add", post(local_models_add_handler))
         .route("/api/nodes/add", post(register_worker_handler))
@@ -2097,6 +2876,7 @@ async fn main() {
         .route("/v1/models", get(v1_models_handler))
         .route("/api/cluster/beacon", get(beacon_handler))
         .route("/api/cluster/hardware", get(hardware_handler))
+        .route("/api/cluster/connect", post(cluster_connect_handler))
         .route("/api/cluster/nodes/register", post(register_worker_handler))
         .route(
             "/api/cluster/nodes/unregister",
@@ -2104,13 +2884,61 @@ async fn main() {
         )
         .route("/api/models/inspect", post(inspect_gguf_handler))
         .route("/api/engine/reload", post(reload_model_handler))
+        .route("/api/engine/jobs/:id", get(reload_job_handler))
+        .route(
+            "/api/settings",
+            get(get_settings_handler).put(put_settings_handler),
+        )
         .route("/api/engine/events", get(engine_events_sse))
         .route("/api/history/record", post(history_record_handler))
         .route("/api/tools/fetch-url", post(fetch_url_tool_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .fallback(static_asset_handler)
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+
+    if std::env::var("SILICA_DISABLE_ADB_AUTO_CONNECT").as_deref() != Ok("1") {
+        let adb_state = state.clone();
+        tokio::spawn(async move {
+            let mut last_launch: std::collections::HashMap<String, std::time::Instant> =
+                std::collections::HashMap::new();
+            loop {
+                if let Ok(tunnels) =
+                    tokio::task::spawn_blocking(move || ensure_adb_tunnels_only(port)).await
+                {
+                    if !tunnels.is_empty() {
+                        *adb_state.adb_cache.write().await =
+                            Some((std::time::Instant::now(), tunnels.clone()));
+                        let workers = adb_state.registry.active_verified_workers().await;
+                        for tunnel in tunnels {
+                            let registered =
+                                workers.iter().any(|w| w.rpc_port == tunnel.control_port);
+                            if !registered {
+                                let should_launch = last_launch
+                                    .get(&tunnel.serial)
+                                    .map(|ts| ts.elapsed() >= Duration::from_secs(30))
+                                    .unwrap_or(true);
+                                if should_launch {
+                                    last_launch
+                                        .insert(tunnel.serial.clone(), std::time::Instant::now());
+                                    let serial = tunnel.serial.clone();
+                                    let control_port = tunnel.control_port;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        launch_adb_worker(&serial, control_port);
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), port))
         .await
@@ -2140,6 +2968,16 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_etag_is_stable_and_changes_with_content() {
+        let a = serde_json::json!({ "plan": { "effectiveContext": 8192 }, "assignmentEpoch": 1 });
+        let b = a.clone();
+        let c = serde_json::json!({ "plan": { "effectiveContext": 16384 }, "assignmentEpoch": 1 });
+        assert_eq!(snapshot_etag(&a), snapshot_etag(&b));
+        assert_ne!(snapshot_etag(&a), snapshot_etag(&c));
+        assert!(snapshot_etag(&a).starts_with('"'));
+    }
+
+    #[test]
     fn crc8_is_stable_for_pairing_payload() {
         assert_eq!(
             crc8(b"clusterd://pair?master=127.0.0.1:3000"),
@@ -2149,5 +2987,38 @@ mod tests {
             crc8(b"clusterd://pair?master=127.0.0.1:3000"),
             crc8(b"clusterd://pair?master=127.0.0.1:3001")
         );
+    }
+
+    #[test]
+    fn pairing_payload_never_contains_cluster_secret() {
+        let payload = pairing_payload(3000);
+        assert!(!payload.contains("secret"));
+        assert!(!payload.contains("clusterd-default-hmac-key"));
+        assert!(payload.contains("master=127.0.0.1:3000"));
+    }
+
+    #[test]
+    fn cache_verify_range_is_bounded() {
+        assert_eq!(
+            parse_cache_verify_range(&serde_json::json!({ "start": 0, "end": 9 })),
+            Ok((0, 9))
+        );
+        assert!(parse_cache_verify_range(&serde_json::json!({
+            "start": 0,
+            "end": u64::MAX
+        }))
+        .is_err());
+        assert!(parse_cache_verify_range(&serde_json::json!({
+            "start": 100,
+            "end": 99
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn constant_time_token_compare_matches_exact_value() {
+        assert!(constant_time_eq("secret-token", "secret-token"));
+        assert!(!constant_time_eq("secret-token", "secret-tokens"));
+        assert!(!constant_time_eq("secret-token", "wrong-token"));
     }
 }

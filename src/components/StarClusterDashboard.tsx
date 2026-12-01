@@ -14,6 +14,7 @@ import {
 import {
   BackendTuningConfig,
   ClusterTuningAdvice,
+  ConnectedWorkerInfo,
   EngineRuntimeStatus,
   GGUF_MODEL_PRESETS,
   GgufModelPreset,
@@ -31,7 +32,9 @@ interface StarClusterDashboardProps {
   tuningAdvice?: ClusterTuningAdvice | null;
   plan: StarClusterPlan;
   liveHardware?: LiveHardwareProbe;
+  connectedWorkers?: ConnectedWorkerInfo[];
   engineStatus?: EngineRuntimeStatus;
+  configDirty?: boolean;
   onRescanDevices: () => void;
   onOpenModels: () => void;
   onOpenLoadConfig: () => void;
@@ -48,7 +51,9 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
   tuningAdvice: serverTuningAdvice,
   plan,
   liveHardware,
+  connectedWorkers = [],
   engineStatus,
+  configDirty = false,
   onRescanDevices,
   onOpenModels,
   onOpenLoadConfig,
@@ -95,6 +100,13 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
   const liveWorkers: PlannedStarNode[] = rawWorkers;
   const masterNode = plan.nodes.find((n) => n.role === 'Master') ?? plan.nodes[0];
   const isEngineLive = Boolean(engineStatus?.running);
+  const engineLastEvent = engineStatus?.lastEvent ?? '';
+  const engineFailed =
+    !isEngineLive &&
+    /exited unexpectedly|failed to become ready|failed to spawn|monitor failed/i.test(
+      engineLastEvent
+    );
+  const engineFailureDetail = (engineStatus?.stderrTail ?? '').trim() || engineLastEvent;
 
   const handleStartOrReload = async () => {
     if (!onApplyAndReload) {
@@ -161,6 +173,22 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
         </div>
       )}
 
+      {configDirty && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs flex items-center justify-between gap-3 text-amber-800 dark:text-amber-300">
+          <span>
+            You have unsaved tuning changes. Background refresh will not overwrite them —
+            apply and reload to activate.
+          </span>
+          <button
+            type="button"
+            onClick={onOpenLoadConfig}
+            className="text-[11px] font-semibold underline opacity-80 hover:opacity-100"
+          >
+            Review draft
+          </button>
+        </div>
+      )}
+
       {/* Cluster Tuning Advisor & Worker Auto-Config Card */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -216,7 +244,7 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              <span>Auto-Tune & Apply</span>
+              <span>{engineStatus?.running ? 'Auto-Tune & Reload' : 'Auto-Tune & Apply'}</span>
             </button>
           )}
         </div>
@@ -311,18 +339,33 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                       className={`w-2.5 h-2.5 rounded-full ${
                         isEngineLive
                           ? 'bg-emerald-500 animate-pulse'
-                          : 'bg-slate-400 dark:bg-slate-600'
+                          : engineFailed
+                            ? 'bg-rose-500'
+                            : 'bg-slate-400 dark:bg-slate-600'
                       }`}
                     />
                     <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      {isEngineLive ? 'Engine Live & Serving' : 'Engine Ready to Start'}
+                      {isEngineLive
+                        ? 'Engine Live & Serving'
+                        : engineFailed
+                          ? 'Engine failed to start'
+                          : 'Engine Ready to Start'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
                     {isEngineLive
                       ? `http://127.0.0.1:8080 · ~${plan.estimatedClusterTokPerSec} tok/s`
-                      : `Cluster Pool: ${(plan.totalSafePoolMb / 1024).toFixed(1)} GB Available`}
+                      : engineFailed
+                        ? 'Check the engine log below'
+                        : `Cluster Pool: ${(plan.totalSafePoolMb / 1024).toFixed(1)} GB Available`}
                   </p>
+                  {engineFailed && (
+                    <p className="max-w-md text-[11px] leading-relaxed text-rose-700 dark:text-rose-300 break-words">
+                      {engineFailureDetail.length > 420
+                        ? `${engineFailureDetail.slice(-420)}`
+                        : engineFailureDetail}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 w-full">
@@ -367,6 +410,19 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                       )}
                     </button>
                   )}
+                  {reloadingEngine && (engineStatus?.reloadProgressPct ?? 0) > 0 && (
+                    <div className="mt-2">
+                      <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-500 transition-all"
+                          style={{ width: `${Math.min(100, engineStatus?.reloadProgressPct ?? 0)}%` }}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                        {Math.round(engineStatus?.reloadProgressPct ?? 0)}% · {engineLastEvent}
+                      </p>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -387,6 +443,29 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                   {1 + liveWorkers.length} {1 + liveWorkers.length === 1 ? 'device' : 'devices'} active
                 </span>
               </div>
+
+              {liveWorkers.length === 0 && connectedWorkers.length > 0 && (
+                <div className="mb-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-2">
+                  <p className="text-[11px] font-mono uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                    Connected workers ({connectedWorkers.length}) — awaiting model load
+                  </p>
+                  {connectedWorkers.map((worker) => (
+                    <div key={worker.nodeId} className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          {worker.label}
+                        </p>
+                        <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                          {worker.ip}:{worker.rpcPort} · {worker.linkType} · age {worker.heartbeatAgeS}s
+                        </p>
+                      </div>
+                      <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                        {worker.handshakeVerified ? 'verified' : 'pending'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {/* Connected Devices List */}
               <div className="space-y-2.5">

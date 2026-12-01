@@ -18,6 +18,25 @@ use tokio::sync::RwLock;
 pub const DISCOVERY_UDP_PORT: u16 = 50050;
 pub const WORKER_TTL_SECS: u64 = 30;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbTunnelMapping {
+    pub serial: String,
+    pub control_port: u16,
+    pub rpc_port: u16,
+}
+
+fn adb_tunnel_ports(base_port: u16, index: usize) -> (u16, u16) {
+    let control_port = base_port.saturating_add(index as u16);
+    (control_port, control_port.saturating_add(1000))
+}
+
+fn is_loopback(ip: &str) -> bool {
+    ip.parse::<IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerRegisterRequest {
     #[serde(alias = "workerId")]
@@ -66,6 +85,12 @@ pub struct WorkerRegisterRequest {
     pub rtt_ms: Option<f64>,
     #[serde(alias = "safeCapMb", default)]
     pub safe_cap_mb: Option<f64>,
+    #[serde(alias = "nativeRpcReady", default)]
+    pub native_rpc_ready: Option<bool>,
+    #[serde(alias = "ggmlRpcOpcodeReady", default)]
+    pub ggml_rpc_opcode_ready: Option<bool>,
+    #[serde(alias = "ggmlRpcPort", default)]
+    pub ggml_rpc_port: Option<u16>,
     #[serde(alias = "calibrationScore", default)]
     pub calibration_score: Option<u32>,
 }
@@ -148,6 +173,23 @@ impl WorkerRegistry {
             }
         };
 
+        let opcode_ready = req.ggml_rpc_opcode_ready.unwrap_or_else(|| {
+            req.native_rpc_ready
+                .unwrap_or(!browser_worker && os != NodeOs::Android)
+        });
+        let ggml_port = req.ggml_rpc_port.filter(|port| *port > 0);
+        // An Android node may only be advertised as native-RPC-ready when it also
+        // reports the ggml RPC port. Otherwise the planner would fall back to the
+        // v10 control port and hand llama-server an endpoint that cannot serve
+        // tensors, causing a hung/empty generation.
+        let native_rpc_ready = if os == NodeOs::Android {
+            opcode_ready && req.ggml_rpc_opcode_ready.unwrap_or(false) && ggml_port.is_some()
+        } else if browser_worker {
+            opcode_ready && req.ggml_rpc_opcode_ready.unwrap_or(false)
+        } else {
+            opcode_ready
+        };
+
         let node = LiveNodeInput {
             node_id: req.id.clone(),
             label: req.label,
@@ -168,7 +210,12 @@ impl WorkerRegistry {
                 } else {
                     reported_safe * 2.0
                 };
-                req.available_ram_mb.max(reported_safe).min(total)
+                let reported_avail = if req.available_ram_mb > 0.0 {
+                    req.available_ram_mb
+                } else {
+                    reported_safe
+                };
+                reported_avail.min(total).max(reported_safe).max(1.0)
             },
             vram_total_mb: req.vram_total_mb.unwrap_or(0.0),
             vram_free_mb: req.vram_free_mb.unwrap_or(0.0),
@@ -196,6 +243,8 @@ impl WorkerRegistry {
                 (calibration * 6.0).round() / 10.0
             }),
             handshake_verified: !browser_worker,
+            native_rpc_ready,
+            ggml_rpc_port: if native_rpc_ready { ggml_port } else { None },
             heartbeat_age_s: 0,
         };
 
@@ -205,7 +254,13 @@ impl WorkerRegistry {
         }
         let mut map = self.inner.write().await;
         if let Some(existing) = map.get(worker_id) {
-            if existing.node.ip != node.ip || existing.node.rpc_port != node.rpc_port {
+            let same_endpoint =
+                existing.node.ip == node.ip && existing.node.rpc_port == node.rpc_port;
+            // ADB devices all appear as 127.0.0.1 and can legitimately move to a
+            // new host port when the master (re)assigns one; accept that move.
+            // Cross-host id reuse stays rejected to prevent spoofing.
+            let loopback_move = is_loopback(&existing.node.ip) && is_loopback(&node.ip);
+            if !same_endpoint && !loopback_move {
                 return Err(format!(
                     "Worker id {} is already registered from {}:{}",
                     worker_id, existing.node.ip, existing.node.rpc_port
@@ -301,51 +356,185 @@ pub fn discover_master_udp(timeout_ms: u64) -> Option<(String, u16, String)> {
     Some((peer.ip().to_string(), port, secret))
 }
 
-/// Configures per-serial ADB USB-C reverse (`:3000`) and forward (`:50052`) tunnels cleanly.
-pub fn setup_adb_usb_tunnels() -> Vec<String> {
+const DEFAULT_ADB_RPC_BASE_PORT: u16 = 50055;
+const FALLBACK_ANDROID_PACKAGE: &str = "com.aistudio.clusterlab.kxmpzq";
+const RPC_CONTROL_ACTIVITY: &str = "com.example.service.RpcControlActivity";
+
+fn adb_base_port() -> u16 {
+    std::env::var("CLUSTER_ADB_RPC_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(DEFAULT_ADB_RPC_BASE_PORT)
+}
+
+/// Lists attached ADB serials in `adb devices` order (only fully `device` rows).
+fn list_adb_serials() -> Vec<String> {
     let Ok(out) = Command::new("adb").args(["devices", "-l"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
         return Vec::new();
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut serials = Vec::new();
-    for line in stdout.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 && parts[1] == "device" {
-            let serial = parts[0].to_string();
-            let _ = Command::new("adb")
-                .args(["-s", &serial, "reverse", "tcp:3000", "tcp:3000"])
-                .output();
-            for port in ["50055", "50056"] {
-                let _ = Command::new("adb")
-                    .args([
-                        "-s",
-                        &serial,
-                        "forward",
-                        &format!("tcp:{}", port),
-                        &format!("tcp:{}", port),
-                    ])
-                    .output();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1] == "device" {
+                Some(parts[0].to_string())
+            } else {
+                None
             }
-            if let Ok(extra) = std::env::var("CLUSTER_ADB_RPC_PORT") {
-                if !extra.is_empty() {
-                    let _ = Command::new("adb")
-                        .args([
-                            "-s",
-                            &serial,
-                            "forward",
-                            &format!("tcp:{}", extra),
-                            &format!("tcp:{}", extra),
-                        ])
-                        .output();
-                }
+        })
+        .collect()
+}
+
+/// Pure read of the expected per-device tunnels. Never mutates ADB state, so it is
+/// safe to call from the hot `/api/cluster/hardware` path.
+pub fn read_adb_tunnels() -> Vec<AdbTunnelMapping> {
+    let base_port = adb_base_port();
+    list_adb_serials()
+        .into_iter()
+        .enumerate()
+        .map(|(index, serial)| {
+            let (control_port, rpc_port) = adb_tunnel_ports(base_port, index);
+            AdbTunnelMapping {
+                serial,
+                control_port,
+                rpc_port,
             }
-            serials.push(serial);
+        })
+        .collect()
+}
+
+fn adb_forward_present(existing: &str, serial: &str, port: u16) -> bool {
+    let needle = format!("tcp:{} tcp:{}", port, port);
+    existing
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(serial) && line.contains(&needle))
+}
+
+fn ensure_forward(existing: &str, serial: &str, port: u16) {
+    if !adb_forward_present(existing, serial, port) {
+        let _ = Command::new("adb")
+            .args([
+                "-s",
+                serial,
+                "forward",
+                &format!("tcp:{}", port),
+                &format!("tcp:{}", port),
+            ])
+            .output();
+    }
+}
+
+fn detect_cluster_package(serial: &str) -> String {
+    if let Ok(out) = Command::new("adb")
+        .args(["-s", serial, "shell", "pm", "list", "packages"])
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let pkg = line.trim().strip_prefix("package:").unwrap_or("").trim();
+            if pkg.contains("clusterlab") || pkg.contains("clusterd") {
+                return pkg.to_string();
+            }
         }
     }
-    serials
+    FALLBACK_ANDROID_PACKAGE.to_string()
+}
+
+fn adb_reverse_present(serial: &str, guest_port: u16) -> bool {
+    let needle = format!("tcp:{}", guest_port);
+    Command::new("adb")
+        .args(["-s", serial, "reverse", "--list"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.contains(&needle))
+        })
+        .unwrap_or(false)
+}
+
+/// Ensures `adb reverse` and `adb forward` tunnels exist for all attached devices
+/// without restarting already-running worker processes.
+pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
+    let serials = list_adb_serials();
+    if serials.is_empty() {
+        return Vec::new();
+    }
+    let base_port = adb_base_port();
+    let existing = Command::new("adb")
+        .args(["forward", "--list"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let mut mappings = Vec::with_capacity(serials.len());
+    for (index, serial) in serials.iter().enumerate() {
+        let (control_port, rpc_port) = adb_tunnel_ports(base_port, index);
+        if !adb_reverse_present(serial, 3000) {
+            let _ = Command::new("adb")
+                .args([
+                    "-s",
+                    serial,
+                    "reverse",
+                    "tcp:3000",
+                    &format!("tcp:{}", master_port),
+                ])
+                .output();
+        }
+        ensure_forward(&existing, serial, control_port);
+        ensure_forward(&existing, serial, rpc_port);
+        mappings.push(AdbTunnelMapping {
+            serial: serial.clone(),
+            control_port,
+            rpc_port,
+        });
+    }
+    mappings
+}
+
+/// Launches (or restarts) the Android worker activity bound to `control_port` in native RPC mode.
+pub fn launch_adb_worker(serial: &str, control_port: u16) {
+    let cluster_secret = std::env::var("CLUSTER_SECRET").unwrap_or_default();
+    let package = detect_cluster_package(serial);
+    let component = format!("{}/{}", package, RPC_CONTROL_ACTIVITY);
+    let _ = Command::new("adb")
+        .args(["-s", serial, "shell", "am", "force-stop", &package])
+        .output();
+    let mut start_args = vec![
+        "-s".to_string(),
+        serial.to_string(),
+        "shell".to_string(),
+        "am".to_string(),
+        "start".to_string(),
+        "-n".to_string(),
+        component,
+        "--ei".to_string(),
+        "extra_rpc_port".to_string(),
+        control_port.to_string(),
+        "--ez".to_string(),
+        "extra_native_rpc".to_string(),
+        "true".to_string(),
+    ];
+    if !cluster_secret.trim().is_empty() && cluster_secret != "clusterd-default-hmac-key" {
+        start_args.push("--es".to_string());
+        start_args.push("extra_cluster_secret".to_string());
+        start_args.push(cluster_secret);
+    }
+    let _ = Command::new("adb").args(&start_args).output();
+}
+
+/// One-shot, idempotent ADB bring-up: for every attached device, ensure the
+/// `adb reverse` to the master, assign a unique host port pair, and (re)launch
+/// the worker activity with that port so each phone binds a distinct N.
+pub fn ensure_adb_connect() -> Vec<AdbTunnelMapping> {
+    let mappings = ensure_adb_tunnels_only(3000);
+    for mapping in &mappings {
+        launch_adb_worker(&mapping.serial, mapping.control_port);
+    }
+    mappings
 }
 
 #[cfg(test)]
@@ -368,17 +557,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_duplicate_worker_id_from_a_different_endpoint() {
+    async fn rejects_duplicate_worker_id_from_a_different_host() {
+        let registry = WorkerRegistry::new("secret".to_string());
+        let mut first = browser_request("worker-a", 50055);
+        first.ip = "10.0.0.5".to_string();
+        assert!(registry.register_and_verify(first).await.is_ok());
+        let mut second = browser_request("worker-a", 50055);
+        second.ip = "10.0.0.6".to_string();
+        let error = registry.register_and_verify(second).await.unwrap_err();
+        assert!(error.contains("already registered"));
+    }
+
+    #[tokio::test]
+    async fn allows_loopback_endpoint_move_for_same_worker_id() {
         let registry = WorkerRegistry::new("secret".to_string());
         assert!(registry
-            .register_and_verify(browser_request("worker-a", 50055))
+            .register_and_verify(browser_request("adb-worker", 50055))
             .await
             .is_ok());
-        let error = registry
-            .register_and_verify(browser_request("worker-a", 50056))
+        assert!(registry
+            .register_and_verify(browser_request("adb-worker", 50056))
             .await
-            .unwrap_err();
-        assert!(error.contains("already registered"));
+            .is_ok());
+        let nodes = registry.active_verified_workers().await;
+        let node = nodes
+            .iter()
+            .find(|n| n.node_id == "adb-worker")
+            .expect("worker present");
+        assert_eq!(node.rpc_port, 50056);
+    }
+
+    #[tokio::test]
+    async fn android_native_ready_requires_ggml_port() {
+        let registry = WorkerRegistry::new("secret".to_string());
+
+        let mut missing = browser_request("android-no-ggml", 50055);
+        missing.os_type = "android".to_string();
+        missing.native_rpc_ready = Some(true);
+        missing.ggml_rpc_opcode_ready = Some(true);
+        missing.ggml_rpc_port = None;
+        let node = registry.register_and_verify(missing).await.unwrap();
+        assert!(!node.native_rpc_ready);
+        assert_eq!(node.ggml_rpc_port, None);
+
+        let mut ready = browser_request("android-ggml", 50056);
+        ready.os_type = "android".to_string();
+        ready.native_rpc_ready = Some(true);
+        ready.ggml_rpc_opcode_ready = Some(true);
+        ready.ggml_rpc_port = Some(51056);
+        let node = registry.register_and_verify(ready).await.unwrap();
+        assert!(node.native_rpc_ready);
+        assert_eq!(node.ggml_rpc_port, Some(51056));
+    }
+
+    #[tokio::test]
+    async fn handshake_only_claim_cannot_mark_browser_worker_rpc_ready() {
+        let registry = WorkerRegistry::new("secret".to_string());
+        let mut req = browser_request("browser-handshake", 50057);
+        req.native_rpc_ready = Some(true);
+        let node = registry
+            .register_and_verify(req)
+            .await
+            .expect("registration should succeed");
+        assert!(!node.native_rpc_ready);
     }
 
     #[tokio::test]
@@ -397,5 +638,11 @@ mod tests {
             .map(|node| node.node_id)
             .collect();
         assert_eq!(ids, vec!["worker-a", "worker-m", "worker-z"]);
+    }
+
+    #[test]
+    fn adb_tunnel_ports_include_ggml_rpc_offset() {
+        assert_eq!(adb_tunnel_ports(50055, 0), (50055, 51055));
+        assert_eq!(adb_tunnel_ports(50055, 1), (50056, 51056));
     }
 }

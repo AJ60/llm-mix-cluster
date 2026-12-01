@@ -24,6 +24,17 @@ data class ShardSpanCacheResult(
     val cachedBytes: Long
 )
 
+data class LayerResidency(
+    val modelHash: String,
+    val layerStart: Int,
+    val layerEnd: Int,
+    val assignmentEpoch: Long,
+    val allCached: Boolean,
+    val missingLayers: List<Int>,
+    val cachedBytes: Long,
+    val capability: String
+)
+
 /**
  * Persistent local flash/RAM cache for streamed GGUF model layer weights and KV buffers.
  * Eliminates repeated multi-hundred-MB transfers over slow Wi-Fi when reconnecting to a Master Hub.
@@ -142,6 +153,50 @@ object TensorCacheManager {
         val manifest = File(getCacheDir(context), "${safeModel}_shard_index.meta")
         val content = "model=$modelId\nlayers=$layerStart..$layerEnd\nsafeCapMb=$safeCapMb\nupdated=${System.currentTimeMillis()}\n"
         runCatching { manifest.writeText(content) }
+    }
+
+    /**
+     * Resolves whether an assignment's layer span is already resident in local storage.
+     * A cache hit means the Master does not need to re-send those layer weights on reload.
+     */
+    fun resolveResidency(
+        context: Context,
+        modelHash: String,
+        layerStart: Int,
+        layerEnd: Int,
+        assignmentEpoch: Long,
+        capability: String
+    ): LayerResidency {
+        val result = checkLayerRangeCached(context, modelHash, layerStart, layerEnd)
+        return LayerResidency(
+            modelHash = modelHash,
+            layerStart = layerStart,
+            layerEnd = layerEnd,
+            assignmentEpoch = assignmentEpoch,
+            allCached = result.allCached,
+            missingLayers = result.missingLayers,
+            cachedBytes = result.cachedBytes,
+            capability = capability
+        )
+    }
+
+    /** Persists the residency manifest for a bound assignment. */
+    fun writeResidencyManifest(
+        context: Context,
+        residency: LayerResidency
+    ) {
+        val safeModel = residency.modelHash.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val manifest = File(getCacheDir(context), "${safeModel}_residency.meta")
+        runCatching {
+            manifest.writeText(
+                "modelHash=${residency.modelHash}\n" +
+                    "layers=${residency.layerStart}..${residency.layerEnd}\n" +
+                    "epoch=${residency.assignmentEpoch}\n" +
+                    "capability=${residency.capability}\n" +
+                    "allCached=${residency.allCached}\n" +
+                    "updated=${System.currentTimeMillis()}\n"
+            )
+        }
     }
 
     fun clearCache(context: Context) {

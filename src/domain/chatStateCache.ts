@@ -35,6 +35,7 @@ export type SseStreamPhase =
 
 export interface SseStreamStatus {
   phase: SseStreamPhase;
+  completionKind?: 'stop' | 'length' | 'tool_calls' | 'upstream_eof' | 'error' | null;
   activeTurnId: string | null;
   modelName: string;
   ttftMs: number;
@@ -83,6 +84,7 @@ function getBrowserStorage(): StorageLike | null {
 export function createDefaultSseStreamStatus(modelName = ''): SseStreamStatus {
   return {
     phase: 'idle',
+    completionKind: null,
     activeTurnId: null,
     modelName,
     ttftMs: 0,
@@ -254,6 +256,8 @@ export function formatSseStreamBadge(status: SseStreamStatus): {
         tone: 'live',
       };
     case 'completed':
+      if (status.completionKind === 'length') return { label: 'Truncated', tone: 'warn' };
+      if (status.completionKind === 'upstream_eof') return { label: 'Interrupted', tone: 'warn' };
       return { label: 'Completed', tone: 'ok' };
     case 'aborted':
       return { label: 'Stopped', tone: 'warn' };
@@ -293,10 +297,17 @@ export interface PersistedChatComparableProps {
   onUpstreamConnected?: unknown;
   onEngineLiveDetected?: unknown;
   onOpenLoadConfig?: unknown;
+  onOpenModels?: unknown;
   onStopEngine?: unknown;
   onMessagesChange?: unknown;
   onStreamStatusChange?: unknown;
   onClearChatCache?: unknown;
+  activeSessionId?: string | null;
+  sessions?: Array<{ id: string; title: string; messageCount: number; updatedAt: number }>;
+  onSelectSession?: unknown;
+  onNewSession?: unknown;
+  onRenameSession?: unknown;
+  onDeleteSession?: unknown;
 }
 
 function summarizePlanForChat(plan: PersistedChatComparableProps['plan']): string {
@@ -337,9 +348,16 @@ export function arePersistedChatPropsEqual(
   if (prev.onUpstreamConnected !== next.onUpstreamConnected) return false;
   if (prev.onEngineLiveDetected !== next.onEngineLiveDetected) return false;
   if (prev.onOpenLoadConfig !== next.onOpenLoadConfig) return false;
+  if (prev.onOpenModels !== next.onOpenModels) return false;
   if (prev.onStopEngine !== next.onStopEngine) return false;
   if (prev.onMessagesChange !== next.onMessagesChange) return false;
   if (prev.onStreamStatusChange !== next.onStreamStatusChange) return false;
   if (prev.onClearChatCache !== next.onClearChatCache) return false;
+  if (prev.activeSessionId !== next.activeSessionId) return false;
+  if (prev.sessions !== next.sessions) return false;
+  if (prev.onSelectSession !== next.onSelectSession) return false;
+  if (prev.onNewSession !== next.onNewSession) return false;
+  if (prev.onRenameSession !== next.onRenameSession) return false;
+  if (prev.onDeleteSession !== next.onDeleteSession) return false;
   return true;
 }

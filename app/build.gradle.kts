@@ -20,6 +20,11 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    val silicaWithVulkan = (project.findProperty("silicaWithVulkan") as String?)?.toBoolean() ?: false
+    val silicaWithGgml = ((project.findProperty("silicaWithGgml") as String?)?.toBoolean() ?: false) || silicaWithVulkan
+    buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
+    buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
       abiFilters += listOf("arm64-v8a")
@@ -27,7 +32,12 @@ android {
     externalNativeBuild {
       cmake {
         cppFlags += "-std=c++17"
-        arguments += listOf("-DANDROID_PLATFORM=android-29", "-DANDROID_STL=c++_shared")
+        arguments += listOf(
+          "-DANDROID_PLATFORM=android-29",
+          "-DANDROID_STL=c++_static",
+          "-DSILICA_WITH_GGML=$silicaWithGgml",
+          "-DSILICA_WITH_VULKAN=$silicaWithVulkan",
+        )
         targets += listOf("rpc_server_probe", "rpc_server_exec", "rpc_server_exec_v82")
       }
     }

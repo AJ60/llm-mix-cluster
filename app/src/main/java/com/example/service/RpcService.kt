@@ -21,6 +21,7 @@ import android.provider.Settings
 import android.os.Process as AndroidProcess
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
+import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +47,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -398,6 +400,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         const val EXTRA_USB_ONLY = "extra_usb_only"
         const val EXTRA_CLUSTER_SECRET = "extra_cluster_secret"
         const val EXTRA_FORCE_EMBEDDED_RPC = "extra_force_embedded_rpc"
+        const val EXTRA_NATIVE_RPC = "extra_native_rpc"
         const val EXTRA_RPC_PORT = "extra_rpc_port"
         const val EXTRA_QR_URI = "extra_qr_uri"
 
@@ -521,7 +524,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
 
         fun applyEngineOverrides(threads: Int, safeRamPercent: Int, restartWorkerIfRunning: Boolean = true) {
-            val pct = safeRamPercent.coerceIn(25, 50)
+            val pct = safeRamPercent.coerceIn(25, 95)
             _telemetry.update { state ->
                 val boundedThreads = if (threads > 0) {
                     threads.coerceIn(1, max(1, state.totalCoreCount))
@@ -529,9 +532,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                     state.calibration.recommendedThreads.coerceIn(1, max(1, state.totalCoreCount))
                 }
                 val total = if (state.totalRamMb > 0L) state.totalRamMb else 4096L
-                // Strict Zero-OOM guarantee: strictly <= 50% physical RAM (leaving remaining 50% / >1.8GB for Android OS)
-                val physicalCeiling = min(total / 2L, max(256L, (total * pct) / 100L))
-                val boundedRam = physicalCeiling
+                val avail = if (state.availableRamMb > 0L) state.availableRamMb else total
+                val osReserve = min(256L, max(128L, avail / 10L))
+                val maxFree = max(256L, avail - osReserve)
+                val boundedRam = min(maxFree, max(256L, (total * pct) / 100L))
                 val layers = (boundedRam / 110L).toInt().coerceIn(2, 28)
                 state.copy(
                     threadOverride = if (threads > 0) boundedThreads else 0,
@@ -878,6 +882,8 @@ class RpcService : Service(), ComponentCallbacks2 {
     private var heartbeatJob: Job? = null
     @Volatile private var forceEmbeddedRpc: Boolean = false
     @Volatile private var rpcPortOverride: Int = 0
+    @Volatile private var ggmlRpcOpcodeReady: Boolean = false
+    @Volatile private var ggmlRpcPort: Int = 0
 
     private fun effectiveRpcPort(): Int =
         if (rpcPortOverride in 1..65535) rpcPortOverride else DEFAULT_RPC_PORT
@@ -888,28 +894,48 @@ class RpcService : Service(), ComponentCallbacks2 {
     private var cooldownStartedEpochMs: Long = 0L
     @Volatile private var lastRpcReloadEpochMs: Long = 0L
     @Volatile private var measuredMemBwGbps: Double = 0.0
+    @Volatile private var lastAppliedAssignmentEpoch: Long = 0L
+    @Volatile private var lastResidency: LayerResidency? = null
     @Volatile private var lastSampledTempC: Float = Float.NaN
     @Volatile private var lastSampledTempEpochMs: Long = 0L
 
-    private fun stableDeviceSuffix(): String {
+    private fun workerIdentity(): Pair<String, String> {
+        val prefs = applicationContext.getSharedPreferences("silica_worker_identity", Context.MODE_PRIVATE)
+        val storedId = prefs.getString("node_id", null)
+        if (!storedId.isNullOrBlank()) {
+            return storedId to (prefs.getString("identity_source", "persisted") ?: "persisted")
+        }
+        val serial = runCatching { Build.getSerial() }.getOrNull()
+            ?.takeIf { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
         val androidId = runCatching {
             Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull().orEmpty()
-        return if (androidId.length >= 8) {
-            androidId.lowercase().take(8)
-        } else {
-            java.util.UUID.randomUUID().toString().replace("-", "").lowercase().take(8)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        val (raw, source) = when {
+            serial != null -> serial to "build_serial"
+            androidId != null -> androidId to "android_id"
+            else -> java.util.UUID.randomUUID().toString() to "persisted_uuid"
         }
-    }
-
-    private fun buildDeviceWorkerId(): String {
-        val raw = "${Build.MANUFACTURER}-${Build.MODEL}-${Build.DEVICE}-${stableDeviceSuffix()}"
+        val digest = runCatching {
+            MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(StandardCharsets.UTF_8))
+        }.getOrElse { raw.toByteArray(StandardCharsets.UTF_8) }
+        val suffix = digest.joinToString("") { "%02x".format(it) }.take(16)
+        val shortModel = "${Build.MANUFACTURER}-${Build.MODEL}"
             .lowercase()
             .replace(Regex("[^a-z0-9]+"), "-")
             .trim('-')
-            .take(48)
-        return "android-${raw.ifBlank { "worker" }}"
+            .take(20)
+        val id = listOf("android", shortModel, suffix).filter { it.isNotBlank() }.joinToString("-")
+        prefs.edit()
+            .putString("node_id", id)
+            .putString("identity_source", source)
+            .apply()
+        appendLog("Worker identity resolved via $source: $id")
+        return id to source
     }
+
+    private fun shortIdentityTag(): String = workerIdentity().first.substringAfterLast('-').take(6)
+
+    private fun buildDeviceWorkerId(): String = workerIdentity().first
 
     override fun onCreate() {
         super.onCreate()
@@ -1155,6 +1181,9 @@ class RpcService : Service(), ComponentCallbacks2 {
         rpcServerJob?.cancel()
         runCatching { serverSocket?.close() }
         runCatching { nativeProcess?.destroyForcibly() }
+        runCatching {
+            File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_${effectiveRpcPort() + 1000}").delete()
+        }
 
         val hostIp = if (forceEmbeddedRpc || usbOnly) "127.0.0.1" else "0.0.0.0"
         val (activeBin, nativeDir) = resolveNativeRpcBinary()
@@ -1541,8 +1570,23 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val input: InputStream = socket.getInputStream()
                 val output: OutputStream = socket.getOutputStream()
 
+                // Only frames starting with the v10 "NONC" request magic are
+                // handshake requests (the reply uses "GGUF"). The master also
+                // sends a legacy 33-byte ggml-rpc HELLO liveness probe, and
+                // llama.cpp sends inference opcodes during model load — neither
+                // is a v10 handshake and neither should be reported as an
+                // authorization failure.
+                val firstByte = ByteArray(1)
+                if ((runCatching { input.read(firstByte, 0, 1) }.getOrDefault(-1)) != 1) {
+                    return@use
+                }
+                if (firstByte[0] != 'N'.code.toByte()) {
+                    return@use
+                }
+
                 val incoming = ByteArray(32)
-                var totalRead = 0
+                incoming[0] = firstByte[0]
+                var totalRead = 1
                 while (totalRead < 32) {
                     val n = runCatching {
                         input.read(incoming, totalRead, 32 - totalRead)
@@ -1553,7 +1597,7 @@ class RpcService : Service(), ComponentCallbacks2 {
 
                 val nonce = if (totalRead >= 32) decodeV10Request(clusterSecret, incoming) else null
                 if (nonce == null) {
-                    appendLog("Rejected unauthorized v10 probe from ${socket.inetAddress.hostAddress} (nonce MAC mismatch)")
+                    appendLog("Rejected unauthorized v10 handshake from ${socket.inetAddress.hostAddress} (nonce MAC mismatch)")
                     return@use
                 }
 
@@ -2146,6 +2190,8 @@ class RpcService : Service(), ComponentCallbacks2 {
         heartbeatJob?.cancel()
         heartbeatJob = serviceScope.launch {
             while (isActive) {
+                // Keep a wide margin under the master's 30s worker TTL; the
+                // register path also performs a v10 handshake + BWPR probe.
                 delay(8000L)
                     notifyMasterViaUdpOrHttp(masterHostPort, isUsb)
             }
@@ -2219,11 +2265,16 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val isNativeRpcRunning = nativeProcess != null && runCatching {
                     nativeProcess?.isAlive == true
                 }.getOrDefault(false)
+                val ggmlPort = effectiveRpcPort() + 1000
+                val ggmlReady = !forceEmbeddedRpc && BuildConfig.SILICA_GGML_RPC &&
+                    File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$ggmlPort").exists()
+                ggmlRpcOpcodeReady = isNativeRpcRunning && ggmlReady
+                ggmlRpcPort = if (ggmlRpcOpcodeReady) ggmlPort else 0
                 val cacheStats = TensorCacheManager.getStats(applicationContext, enabled = true)
 
                 val jsonPayload = org.json.JSONObject().apply {
                     put("id", buildDeviceWorkerId())
-                    put("label", "${curTel.deviceModel.trim()} · ${stableDeviceSuffix()}")
+                    put("label", "${curTel.deviceModel.trim()} · ${shortIdentityTag()}")
                     put("platform", "Android")
                     put("osType", "android")
                     put("addr", "$lanAdvertiseIp:$activePort")
@@ -2272,7 +2323,15 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("cpuUsagePct", HardwareProbe.readCpuUsagePct())
                     put("gpuUsagePct", 0.0)
                     put("linkType", if (isUsb || lanAdvertiseIp == "127.0.0.1") "USB-C Tunnel" else "Wi-Fi LAN")
-                    put("nativeRpcReady", isNativeRpcRunning)
+                    val nativeRpcOpcodeReady = isNativeRpcRunning &&
+                        BuildConfig.SILICA_GGML_RPC &&
+                        ggmlRpcOpcodeReady &&
+                        !forceEmbeddedRpc
+                    put("nativeRpcReady", nativeRpcOpcodeReady)
+                    put("ggmlRpcOpcodeReady", if (nativeRpcOpcodeReady) true else false)
+                    if (nativeRpcOpcodeReady && ggmlRpcPort in 1..65535) {
+                        put("ggmlRpcPort", ggmlRpcPort)
+                    }
                     put("vulkanSupported", vkReady)
                     put("vulkan16BitStorage", vkReady)
                     put("vulkanApiVersion", curTel.vulkanApiVersion)
@@ -2282,6 +2341,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("cachedShards", cacheStats.layerCount)
                     put("cacheHits", cacheStats.hitCount)
                     put("cacheStatus", cacheStats.statusLabel)
+                    put("assignmentEpochAck", lastAppliedAssignmentEpoch)
+                    put("cacheCapability", if (isNativeRpcRunning) "resident_rpc" else "manifest_only")
+                    lastResidency?.let { residency ->
+                        put("cachedLayerStart", residency.layerStart)
+                        put("cachedLayerEnd", residency.layerEnd)
+                        put("cachedLayersAllPresent", residency.allCached)
+                    }
                 }
 
                 val registerUrl = if (isUsb || host == "127.0.0.1") {
@@ -2317,20 +2383,37 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 if (respBody.isNotBlank()) {
                                     runCatching {
                                         val json = org.json.JSONObject(respBody)
+                                        val assignmentEpoch = json.optLong("assignmentEpoch", -1L)
                                         val assignedLayers = json.optInt("assignedLayers", -1)
                                         val layerStart = json.optInt("layerStart", -1)
                                         val layerEnd = json.optInt("layerEnd", -1)
                                         val allocatedMb = json.optLong("allocatedMb", 0L)
-                                        if (assignedLayers >= 0) {
+                                        val epochChanged = assignmentEpoch < 0L || assignmentEpoch != lastAppliedAssignmentEpoch
+                                        if (assignedLayers >= 0 && epochChanged) {
                                             syncAssignedLayersFromMaster(
                                                 layers = assignedLayers,
                                                 layerStart = layerStart,
                                                 layerEnd = layerEnd,
                                                 allocatedMb = allocatedMb
                                             )
+                                            lastAppliedAssignmentEpoch = assignmentEpoch
+                                            val cacheKey = "${curTel.deviceModel.trim()}:$assignedLayers:$layerStart:$layerEnd"
+                                            val capability = if (isNativeRpcRunning) "resident_rpc" else "manifest_only"
+                                            lastResidency = TensorCacheManager.resolveResidency(
+                                                applicationContext,
+                                                cacheKey,
+                                                layerStart,
+                                                layerEnd,
+                                                assignmentEpoch,
+                                                capability
+                                            )
+                                            TensorCacheManager.writeResidencyManifest(applicationContext, lastResidency!!)
                                         }
                                         val recCfg = json.optJSONObject("recommendedConfig")
-                                        if (recCfg != null) {
+                                        // Master advice is re-applied only when the assignment epoch
+                                        // advances; otherwise a noisy advice delta can restart the RPC
+                                        // process mid-session and break the worker's registered port.
+                                        if (recCfg != null && epochChanged) {
                                             val recThreads = recCfg.optInt("recommendedThreads", 0)
                                             val recRamPct = recCfg.optInt("recommendedSafeRamPct", 0)
                                             val recCtx = recCfg.optInt("recommendedContextTokens", 0)
@@ -2642,13 +2725,11 @@ object HardwareProbe {
 
         val totalMb = (memTotalKb / 1024L).coerceAtLeast(1024L)
         val availMb = (memAvailKb / 1024L).coerceAtLeast(256L)
-        // Reserve minimum 1.0 GB for Android OS and system services (512MB on <= 2GB)
-        val minOsReserveMb = if (totalMb <= 2048L) 512L else 1024L
+        // Use full MemAvailable minus a lightweight 10% OS safety margin (128–256 MB).
+        val minOsReserveMb = (availMb / 10L).coerceIn(128L, 256L)
         val maxPhysicalCeiling = max(256L, totalMb - minOsReserveMb)
         val availCeiling = max(256L, availMb - minOsReserveMb)
-        val physicalCapRatio = if (totalMb <= 2048L) 0.40 else 0.50
-        val physicalLimitMb = (totalMb * physicalCapRatio).toLong()
-        val safeCapMb = min(physicalLimitMb, min(maxPhysicalCeiling, availCeiling))
+        val safeCapMb = min(maxPhysicalCeiling, availCeiling)
 
         return MemInfoResult(
             totalMb = totalMb,

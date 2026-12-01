@@ -13,6 +13,7 @@ import com.example.data.ChatCompletionMessage
 import com.example.data.ChatMessageEntity
 import com.example.data.MasterClusterSnapshot
 import com.example.data.MasterHealthResult
+import com.example.data.RemoteClusterNodeInfo
 import com.example.data.SavedPeerEntity
 import com.example.data.SilicaEngineConfig
 import com.example.data.SilicaMasterApiClient
@@ -538,6 +539,13 @@ class SilicaViewModel(
         showQrDialog.value = false
     }
 
+    private fun findLocalWorkerNode(snapshot: MasterClusterSnapshot?): RemoteClusterNodeInfo? {
+        if (snapshot == null) return null
+        val localId = RpcService.telemetry.value.workerId.orEmpty()
+        if (localId.isBlank()) return null
+        return snapshot.nodes.firstOrNull { !it.isMaster && it.id == localId }
+    }
+
     fun syncWithMaster(
         baseUrl: String = uiState.value.config.masterBaseUrl,
         secret: String = uiState.value.config.clusterSecret
@@ -556,15 +564,7 @@ class SilicaViewModel(
                 val snap = SilicaMasterApiClient.fetchClusterState(normalized, secret)
                 clusterSnapshot.value = snap
                 if (snap != null && snap.nodes.isNotEmpty()) {
-                    val tel = RpcService.telemetry.value
-                    val modelToken = tel.deviceModel.trim().substringAfterLast(" ")
-                    val phoneNode = snap.nodes.firstOrNull { remote ->
-                        !remote.isMaster && (
-                            remote.osType.contains("android", ignoreCase = true) ||
-                            remote.id.contains("android", ignoreCase = true) ||
-                            (modelToken.length >= 3 && remote.label.contains(modelToken, ignoreCase = true))
-                        )
-                    } ?: snap.nodes.firstOrNull { !it.isMaster }
+                    val phoneNode = findLocalWorkerNode(snap)
 
                     if (phoneNode != null) {
                         RpcService.syncAssignedLayersFromMaster(
@@ -883,7 +883,7 @@ class SilicaViewModel(
             val localWorkerId = telemetry.workerId
             val phoneNode = snapshot.nodes.firstOrNull { remote ->
                 !remote.isMaster && localWorkerId.isNotBlank() && remote.id == localWorkerId
-            } ?: snapshot.nodes.firstOrNull { !it.isMaster }
+            }
             val otherWorkers = snapshot.nodes.filter { it != masterNode && it != phoneNode }
 
             // 1. Master Hub Node

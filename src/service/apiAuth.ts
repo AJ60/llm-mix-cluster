@@ -37,8 +37,15 @@ export function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+export const API_UNAUTHORIZED_EVENT = 'silica:unauthorized';
+export const API_AUTH_CHANGED_EVENT = 'silica:auth-changed';
+
 export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   for (const [key, value] of Object.entries(authHeaders())) headers.set(key, value);
-  return fetch(input, { ...init, headers });
+  const response = await fetch(input, { ...init, headers });
+  if (response.status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(API_UNAUTHORIZED_EVENT));
+  }
+  return response;
 }

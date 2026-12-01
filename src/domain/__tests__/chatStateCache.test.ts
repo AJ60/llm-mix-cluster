@@ -152,6 +152,22 @@ test('formats SSE stream status badges cleanly', () => {
     { label: 'Completed', tone: 'ok' }
   );
   assert.deepEqual(
+    formatSseStreamBadge({
+      ...createDefaultSseStreamStatus(),
+      phase: 'completed',
+      completionKind: 'length',
+    }),
+    { label: 'Truncated', tone: 'warn' }
+  );
+  assert.deepEqual(
+    formatSseStreamBadge({
+      ...createDefaultSseStreamStatus(),
+      phase: 'completed',
+      completionKind: 'upstream_eof',
+    }),
+    { label: 'Interrupted', tone: 'warn' }
+  );
+  assert.deepEqual(
     formatSseStreamBadge({ ...createDefaultSseStreamStatus(), phase: 'error' }),
     { label: 'Error', tone: 'error' }
   );

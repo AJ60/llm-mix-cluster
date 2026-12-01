@@ -35,8 +35,8 @@ class ExampleRobolectricTest {
         val mem = HardwareProbe.readProcMemInfo()
         assertTrue("Total physical RAM must be positive", mem.totalMb > 0)
         assertTrue(
-            "Safe cap (${mem.safeCapMb} MB) must never exceed 50% of MemTotal (${mem.totalMb / 2} MB)",
-            mem.safeCapMb <= (mem.totalMb / 2)
+            "Safe cap (${mem.safeCapMb} MB) must not exceed MemAvailable (${mem.availableMb} MB)",
+            mem.safeCapMb <= mem.availableMb
         )
     }
 
@@ -56,10 +56,10 @@ class ExampleRobolectricTest {
         assertEquals(1536, buf.int)
         assertEquals(4, buf.int)
 
-        // Engine override clamps RAM strictly <= 50%
+        // Engine override clamps RAM to available memory minus OS margin
         RpcService.applyEngineOverrides(threads = 2, safeRamPercent = 80)
         val snap = RpcService.telemetry.value
-        assertTrue(snap.safeCapMb <= (snap.totalRamMb / 2L).coerceAtLeast(256L))
+        assertTrue(snap.safeCapMb <= snap.totalRamMb.coerceAtLeast(256L))
 
         @Suppress("DEPRECATION")
         service.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)

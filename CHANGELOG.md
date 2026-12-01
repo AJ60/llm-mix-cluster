@@ -2,6 +2,21 @@
 
 All notable changes to **ClusterLab** are documented in this file.
 
+## [Unreleased] - 2026-12-01
+
+### Added
+- **Android Vulkan backend unblocked:** `app/src/main/cpp/CMakeLists.txt` now links the real ggml targets (`ggml` → `ggml-base`/`ggml-cpu`/`ggml-rpc`/`ggml-vulkan`) instead of broken imported shims; SPIRV-Headers fetched under a hyphen-free name with a config shim; host shader-gen toolchain (MSYS2 gcc/g++ + Ninja, static-linked `vulkan-shaders-gen`, `glslc` wrapper) so `-PsilicaWithVulkan=true` builds `librpc_server_exec.so` against `libggml-vulkan.so`.
+- **Web Settings page:** new `Settings` tab (`src/components/SettingsPage.tsx`, `src/domain/settings.ts`) with theme, update channel, engine defaults (GPU assist, context, agent tools), and session prefs; versioned `localStorage` with legacy theme-key migration + banner.
+- **Tauri desktop MVP:** `src-tauri/` shell that spawns `clusterd` as a loopback sidecar (`--port`, default 3000), health-checks it, and serves `dist/`; killed on app exit.
+- **Engine-side settings endpoint:** `GET/PUT /api/settings` (`silica-core/src/settings_store.rs`) persisting a JSON blob to `%APPDATA%\silica\settings.json` / `~/.config/silica/settings.json` (override `SILICA_SETTINGS_PATH`).
+- **E2E coverage:** `src/__tests__/clusterdE2e.test.ts` — async reload-job lifecycle, sync reload 400, settings endpoint round-trip, chat-session persistence across a clusterd restart, and synthetic two-worker v10 registration.
+
+### Fixed
+- Android ggml/Vulkan CMake configure+link failures (FetchContent subdir skipping, `add_dependencies` on subproject targets, SPIRV-Headers package discovery, host Ninja/glslc/DLL/PATH issues, missing `vulkan.hpp`/`spirv.hpp` in NDK sysroot).
+
+### Verified
+- **Two-device live verification (2026-12-01):** `scripts/verify_two_android_nodes.py --install` with the Vulkan APK — Samsung SM-G990E (`RZCT810AMVV` → :50055, safe cap 2807 MB, RTT p95 28.1 ms) and Redmi Note 7 Pro (`ab52c291` → :50056, cap 398 MB, RTT p95 15.6 ms) both passed the nonce-bound v10 handshake and registered as `verifiedWorkers` on the master. Native logs (`SilicaRpcNative`) show correct per-device Vulkan probing: Mali-G78 (api 1.1 < 1.2, 16-bit storage, NEON fallback) and Adreno 612 (api 1.1, no 16-bit, NEON fallback).
+
 ## [2.1.0] - 2026-11-22
 
 **Author:** AJ60

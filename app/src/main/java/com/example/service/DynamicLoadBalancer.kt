@@ -221,7 +221,7 @@ object DynamicLoadBalancer {
         }
 
         // Live Available RAM & onTrimMemory pressure evaluation
-        val osReserveMb = if (safeTotalRamMb <= 2048L) 512L else 1024L
+        val osReserveMb = (safeAvailRamMb / 10L).coerceIn(128L, 256L)
         val availHeadroomMb = max(256L, safeAvailRamMb - osReserveMb)
         val availRatio = safeAvailRamMb.toFloat() / safeTotalRamMb.toFloat()
 
@@ -295,22 +295,18 @@ object DynamicLoadBalancer {
         }
 
         var boundedRamPct = min(thermalRamPct, ramRamPct)
-        if (input.legacyHardwareMode || safeTotalRamMb <= 2048L) {
-            boundedRamPct = min(boundedRamPct, 40)
-        }
-        if (input.safeRamPercentOverride in 25..50) {
+        if (input.safeRamPercentOverride in 25..95) {
             boundedRamPct = min(boundedRamPct, input.safeRamPercentOverride)
         }
-        boundedRamPct = boundedRamPct.coerceIn(25, 50)
+        boundedRamPct = boundedRamPct.coerceIn(25, 95)
 
-        val hardHalfMb = max(256L, safeTotalRamMb / 2L)
-        val rawPhysicalCapMb = min(hardHalfMb, max(256L, (safeTotalRamMb * boundedRamPct) / 100L))
-        val scaledPhysicalMb = if (finalLoadScale <= 0.0f) {
+        val maxPhysicalCapMb = max(256L, safeTotalRamMb - osReserveMb)
+        val scaledAvailMb = if (finalLoadScale <= 0.0f) {
             256L
         } else {
-            max(256L, (rawPhysicalCapMb * finalLoadScale).toLong())
+            max(256L, (availHeadroomMb * finalLoadScale).toLong())
         }
-        val finalSafeCapMb = min(hardHalfMb, min(scaledPhysicalMb, availHeadroomMb)).coerceAtLeast(256L)
+        val finalSafeCapMb = min(maxPhysicalCapMb, min(scaledAvailMb, availHeadroomMb)).coerceAtLeast(256L)
 
         val thermalPressureScore = max(
             ((effectiveHeatC - 30.0f) / 22.0f).coerceIn(0.0f, 1.0f),

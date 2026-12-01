@@ -142,6 +142,7 @@ export interface GgufModelPreset {
   tags?: string[];
   isLocal?: boolean;
   localPath?: string;
+  inspectOnly?: boolean;
   // Extended GGUF model-card & vision fields
   rawArchitecture?: string;
   expertCount?: number;
@@ -415,6 +416,7 @@ export interface BackendTuningConfig {
   contBatching?: boolean;
   // LM Studio / Unsloth / Long-Agent controls
   gpuOffloadLayers?: number | null;
+  gpuAssist?: boolean;
   manualTensorSplit?: string;
   speculativeMode?: SpeculativeMode;
   draftModelPath?: string;
@@ -478,6 +480,7 @@ export interface HfCatalogModel {
   tags: string[];
   summary: string;
   source: 'curated' | 'huggingface';
+  metadataEstimated?: boolean;
 }
 
 export interface EngineRuntimeStatus {
@@ -489,6 +492,8 @@ export interface EngineRuntimeStatus {
   hasMmproj: boolean;
   mmprojPath?: string | null;
   lastEvent: string;
+  stderrTail?: string;
+  cliArgs?: string[];
   lastError?: string | null;
   detectedLlamaBin?: string | null;
   reloadProgressPct?: number;
@@ -508,6 +513,28 @@ export interface LearnedEmaProfile {
   lastUpdatedEpochS: number;
 }
 
+export interface ConnectedWorkerInfo {
+  nodeId: string;
+  label: string;
+  platform: string;
+  osType: string;
+  ip: string;
+  rpcPort: number;
+  linkType: string;
+  totalRamMb: number;
+  availableRamMb: number;
+  vramTotalMb: number;
+  vramFreeMb: number;
+  memBwGbps: number;
+  computeTflops: number;
+  bandwidthMbps: number;
+  rttMs: number;
+  pktLossPct: number;
+  handshakeVerified: boolean;
+  nativeRpcReady?: boolean;
+  heartbeatAgeS: number;
+}
+
 export interface RuntimeClusterSnapshot {
   activeModel: GgufModelPreset;
   clusterMode: ClusterMode;
@@ -517,6 +544,7 @@ export interface RuntimeClusterSnapshot {
   engineStatus?: EngineRuntimeStatus;
   learnedProfile?: LearnedEmaProfile | null;
   tuningAdvice?: ClusterTuningAdvice | null;
+  connectedWorkers?: ConnectedWorkerInfo[];
   updatedAt?: string;
 }
 

@@ -32,21 +32,31 @@ import {
   clearChatStateCache,
   formatSseStreamBadge,
 } from '../domain/chatStateCache';
+import { ChatSessionSummary } from '../service/chatSessions';
+import { ChatSessionBar } from './ChatSessionBar';
 
 export interface ChatTabProps {
   activeModel: GgufModelPreset;
   plan: StarClusterPlan;
   engineStatus?: EngineRuntimeStatus;
   upstreamUrl: string;
+  defaultAgentToolsEnabled?: boolean;
   onUpstreamConnected?: (url: string) => void;
   onEngineLiveDetected?: () => void;
   onOpenLoadConfig?: () => void;
+  onOpenModels?: () => void;
   onStopEngine?: () => Promise<{ ok: boolean; message: string }>;
   messages?: ChatTurn[];
   onMessagesChange?: React.Dispatch<React.SetStateAction<ChatTurn[]>>;
   streamStatus?: SseStreamStatus;
   onStreamStatusChange?: React.Dispatch<React.SetStateAction<SseStreamStatus>>;
   onClearChatCache?: () => void;
+  sessions?: ChatSessionSummary[];
+  activeSessionId?: string | null;
+  onSelectSession?: (id: string) => void;
+  onNewSession?: () => void;
+  onRenameSession?: (id: string, title: string) => void;
+  onDeleteSession?: (id: string) => void;
   isTabVisible?: boolean;
 }
 
@@ -108,21 +118,21 @@ const CodeBlock: React.FC<{ code: string; language?: string }> = ({ code, langua
   };
 
   return (
-    <div className="relative my-3 rounded-xl overflow-hidden border border-slate-700/80 bg-[#080C14] shadow-sm">
-      <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#0D1524] border-b border-slate-700/60 text-[11px] font-mono text-slate-400">
+    <div className="relative my-3 rounded-xl overflow-hidden border border-slate-700/80 bg-[var(--code-bg)] shadow-sm">
+      <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#0D1524] border-b border-slate-700/60 text-[11px] font-mono text-[var(--chat-muted)]">
         <span className="uppercase tracking-wider font-semibold text-slate-300">
           {language || 'code'}
         </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition-colors"
+          className="inline-flex items-center gap-1 text-[var(--chat-muted)] hover:text-white transition-colors"
         >
           {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      <pre className="p-3.5 text-xs font-mono text-slate-200 overflow-x-auto leading-relaxed whitespace-pre">
+      <pre className="p-3.5 text-xs font-mono text-[var(--chat-text)] overflow-x-auto leading-relaxed whitespace-pre">
         <code>{code}</code>
       </pre>
     </div>
@@ -162,7 +172,7 @@ function renderFormattedContent(text: string) {
           // Header levels
           if (trimmed.startsWith('### ')) {
             return (
-              <h4 key={pIdx} className="text-sm font-semibold text-slate-100 pt-2 pb-0.5">
+              <h4 key={pIdx} className="text-sm font-semibold text-[var(--chat-text)] pt-2 pb-0.5">
                 {renderInlineStyles(trimmed.slice(4))}
               </h4>
             );
@@ -190,7 +200,7 @@ function renderFormattedContent(text: string) {
 
           if (isList && lines.length > 0) {
             return (
-              <ul key={pIdx} className="space-y-1.5 pl-4 list-disc text-slate-200">
+              <ul key={pIdx} className="space-y-1.5 pl-4 list-disc text-[var(--chat-text)]">
                 {lines
                   .filter((l) => l.trim().length > 0)
                   .map((line, lIdx) => (
@@ -203,7 +213,7 @@ function renderFormattedContent(text: string) {
           }
 
           return (
-            <p key={pIdx} className="leading-relaxed text-slate-200 whitespace-pre-wrap">
+            <p key={pIdx} className="leading-relaxed text-[var(--chat-text)] whitespace-pre-wrap">
               {renderInlineStyles(p)}
             </p>
           );
@@ -280,12 +290,12 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
               ? 'max-w-[85%] sm:max-w-[75%] px-4 py-3 bg-emerald-600 text-white shadow-md'
               : turn.isError
                 ? 'w-full max-w-4xl p-4 sm:p-5 border border-rose-500/40 bg-rose-500/10 text-rose-300'
-                : 'w-full max-w-4xl p-4 sm:p-5 border border-slate-800/90 bg-[#0F172A]/90 text-slate-100 shadow-sm'
+                : 'w-full max-w-4xl p-4 sm:p-5 border border-slate-800/90 bg-[var(--chat-header)] text-[var(--chat-text)] shadow-sm'
           }`}
         >
           {/* Assistant Message Header Pill */}
           {turn.role === 'assistant' && (
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800/60 text-[11px] text-slate-400">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-800/60 text-[11px] text-[var(--chat-muted)]">
               <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
                 <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
                 <span>{modelName}</span>
@@ -314,7 +324,7 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
 
           {/* Reasoning Trace Collapsible */}
           {turn.reasoning && (
-            <div className="rounded-xl border border-slate-800 bg-[#080C14] overflow-hidden">
+            <div className="rounded-xl border border-slate-800 bg-[var(--code-bg)] overflow-hidden">
               <button
                 type="button"
                 onClick={() => onToggleReasoning(turn.id, !showThink)}
@@ -323,18 +333,18 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
                 <span className="inline-flex items-center gap-2">
                   <Brain
                     className={`w-3.5 h-3.5 ${
-                      turn.isThinkingActive ? 'text-sky-400 animate-pulse' : 'text-slate-400'
+                      turn.isThinkingActive ? 'text-sky-400 animate-pulse' : 'text-[var(--chat-muted)]'
                     }`}
                   />
                   <span>{turn.isThinkingActive ? 'Thinking...' : 'Reasoning Trace'}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-400 font-mono">
-                    {turn.reasoning.split(/\s+/).filter(Boolean).length} tokens
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-800 text-[var(--chat-muted)] font-mono">
+                    {turn.reasoning.split(/\s+/).filter(Boolean).length} words
                   </span>
                 </span>
                 {showThink ? (
-                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                  <ChevronUp className="w-3.5 h-3.5 text-[var(--chat-muted)]" />
                 ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--chat-muted)]" />
                 )}
               </button>
               {showThink && (
@@ -368,14 +378,14 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
                   {turn.toolTraces.map((trace, tIdx) => (
                     <div
                       key={tIdx}
-                      className="p-2 rounded-lg border border-slate-800 bg-[#080C14] space-y-1 font-mono text-[11px]"
+                      className="p-2 rounded-lg border border-slate-800 bg-[var(--code-bg)] space-y-1 font-mono text-[11px]"
                     >
                       <div className="flex items-center justify-between text-sky-400 font-semibold">
                         <span>{trace.summary}</span>
                         {trace.isError && <span className="text-rose-400 font-normal">Failed</span>}
                       </div>
                       {trace.detail && (
-                        <pre className="text-slate-400 max-h-32 overflow-y-auto whitespace-pre-wrap break-words text-[10px] pt-1">
+                        <pre className="text-[var(--chat-muted)] max-h-32 overflow-y-auto whitespace-pre-wrap break-words text-[10px] pt-1">
                           {trace.detail}
                         </pre>
                       )}
@@ -402,7 +412,7 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
 
           {/* Individual Turn Performance Stamp */}
           {turn.role === 'assistant' && !turn.isError && (turn.ttftMs || turn.tokPerSec) && (
-            <div className="text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/80 flex items-center gap-3 flex-wrap">
+            <div className="text-[11px] font-mono text-[var(--chat-muted)] pt-2 border-t border-slate-800/80 flex items-center gap-3 flex-wrap">
               {turn.ttftMs ? (
                 <span>
                   TTFT:{' '}
@@ -440,14 +450,22 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   plan,
   engineStatus,
   upstreamUrl,
+  defaultAgentToolsEnabled = false,
   onEngineLiveDetected,
   onOpenLoadConfig,
+  onOpenModels,
   onStopEngine,
   messages: controlledMessages,
   onMessagesChange,
   streamStatus: controlledStreamStatus,
   onStreamStatusChange,
   onClearChatCache,
+  sessions = [],
+  activeSessionId = null,
+  onSelectSession,
+  onNewSession,
+  onRenameSession,
+  onDeleteSession,
   isTabVisible = true,
 }) => {
   const [internalMessages, setInternalMessages] = useState<ChatTurn[]>(
@@ -465,7 +483,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
-  const [agentToolsEnabled, setAgentToolsEnabled] = useState<boolean>(true);
+  const [agentToolsEnabled, setAgentToolsEnabled] = useState<boolean>(defaultAgentToolsEnabled);
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [liveMetrics, setLiveMetrics] = useState<{
@@ -484,7 +502,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const chatRootRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesRef = useRef<ChatTurn[]>(messages);
   messagesRef.current = messages;
@@ -518,10 +539,26 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     }
   }, [messages, streamStatus, onMessagesChange, onStreamStatusChange]);
 
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    stickToBottomRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom);
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, []);
+
   useEffect(() => {
-    const el = chatRootRef.current;
-    if (isTabVisible && el && el.offsetParent !== null) {
-      chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = chatScrollRef.current;
+    if (isTabVisible && el && stickToBottomRef.current) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     }
   }, [messages, sending, isTabVisible]);
 
@@ -674,6 +711,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     const promptText = (customPrompt ?? input).trim();
     if (!promptText && attachments.length === 0) return;
     if (sending) return;
+    if (!isLive && !upstreamUrl) return;
 
     const userTurnId = `u-${Date.now()}`;
     const assistantTurnId = `a-${Date.now() + 1}`;
@@ -786,6 +824,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
       let rawReasoning = '';
       let buffer = '';
       const toolCallsAccum: Record<number, { id: string; name: string; args: string }> = {};
+      let sawDone = false;
+      let finishReason: string | null = null;
+      let streamError: string | null = null;
 
       sse: while (true) {
         const { value, done } = await reader.read();
@@ -798,14 +839,26 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || trimmed.startsWith(':')) continue;
-          if (trimmed === 'data: [DONE]') break sse;
+          if (trimmed === 'data: [DONE]') {
+            sawDone = true;
+            break sse;
+          }
           if (trimmed.startsWith('data: ')) {
             try {
               const parsed = JSON.parse(trimmed.slice(6));
+              if (parsed.error) {
+                streamError =
+                  parsed.error?.message ||
+                  (typeof parsed.error === 'string' ? parsed.error : 'Upstream stream error');
+                sawDone = true;
+                break sse;
+              }
               const delta = parsed.choices?.[0]?.delta;
               const chunk = delta?.content || '';
               const reasoningChunk = delta?.reasoning_content || '';
               const usageTokens = parsed.usage?.completion_tokens as number | undefined;
+              const reason = parsed.choices?.[0]?.finish_reason;
+              if (typeof reason === 'string' && reason) finishReason = reason;
 
               if (delta?.tool_calls) {
                 for (const tc of delta.tool_calls) {
@@ -883,6 +936,30 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
       // Check for and execute any agentic tool calls
       const pendingTools = Object.values(toolCallsAccum).filter((t) => t.name);
+      if (streamError) {
+        setMessages((prev) =>
+          prev.map((turn) =>
+            turn.id === assistantTurnId
+              ? {
+                  ...turn,
+                  content:
+                    turn.content ||
+                    `⚠️ ${streamError}. The model response was interrupted before completion.`,
+                  isError: true,
+                  isThinkingActive: false,
+                }
+              : turn
+          )
+        );
+        setStreamStatus((prev) => ({
+          ...prev,
+          phase: 'error',
+          completionKind: 'error',
+          updatedAt: Date.now(),
+          errorMessage: streamError,
+        }));
+        return;
+      }
       if (agentToolsEnabled && pendingTools.length > 0) {
         const traces: ToolExecutionTrace[] = [];
         for (const tc of pendingTools) {
@@ -991,12 +1068,40 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           // Keep initial answer and tool traces intact if follow-up synthesis fails
         }
       }
+      const completionKind: SseStreamStatus['completionKind'] =
+        finishReason === 'length'
+          ? 'length'
+          : finishReason === 'tool_calls'
+            ? 'tool_calls'
+            : !sawDone
+              ? 'upstream_eof'
+              : 'stop';
+      const completedWithIssue = completionKind === 'length' || completionKind === 'upstream_eof';
       setStreamStatus((prev) => ({
         ...prev,
-        phase: 'completed',
+        phase: completionKind === 'upstream_eof' ? 'error' : 'completed',
+        completionKind,
         updatedAt: Date.now(),
-        errorMessage: null,
+        errorMessage:
+          completionKind === 'length'
+            ? 'Response truncated (context/token limit reached)'
+            : completionKind === 'upstream_eof'
+              ? 'Upstream stream ended unexpectedly'
+              : null,
       }));
+      if (completedWithIssue) {
+        setMessages((prev) =>
+          prev.map((turn) =>
+            turn.id === assistantTurnId
+              ? {
+                  ...turn,
+                  isError: completionKind === 'upstream_eof' ? true : turn.isError,
+                  isThinkingActive: false,
+                }
+              : turn
+          )
+        );
+      }
     } catch (err: unknown) {
       if ((err as Error)?.name === 'AbortError') {
         setStreamStatus((prev) => ({
@@ -1036,14 +1141,19 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     <div
       ref={chatRootRef}
       data-testid="chat-view-root"
-      className="flex flex-col h-[calc(100vh-8.5rem)] max-w-5xl mx-auto space-y-3"
+      className="flex flex-col h-full min-h-0 max-w-5xl mx-auto space-y-3"
     >
       {/* Top Engine Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl border border-slate-800 bg-[#0F172A]/90 backdrop-blur-md shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl border border-slate-800 bg-[var(--chat-header)] backdrop-blur-md shadow-xs">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+          <div
+            title={isLive ? 'Engine online' : 'Engine offline'}
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+              isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-600'
+            }`}
+          />
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs font-semibold text-slate-200 truncate">
+            <span className="text-xs font-semibold text-[var(--chat-text)] truncate">
               {activeModel.name}
             </span>
             <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 font-mono whitespace-nowrap shrink-0">
@@ -1066,7 +1176,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           {engineStatus?.running && onStopEngine && (
             <button
               type="button"
-              onClick={onStopEngine}
+              onClick={() => {
+                if (window.confirm('Stop the engine? Active generation will be interrupted.')) {
+                  void onStopEngine?.();
+                }
+              }}
               className="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 transition-colors inline-flex items-center gap-1.5"
             >
               <Square className="w-3 h-3 fill-rose-300" />
@@ -1075,33 +1189,71 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           )}
           <button
             type="button"
-            onClick={handleClearHistory}
+            onClick={() => {
+              if (window.confirm('Clear this chat history?')) handleClearHistory();
+            }}
             title="Clear Chat History"
-            className="p-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white transition-colors"
+            className="p-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-[var(--chat-muted)] hover:text-white transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
+      <ChatSessionBar
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        onSelectSession={onSelectSession}
+        onNewSession={onNewSession}
+        onRenameSession={onRenameSession}
+        onDeleteSession={onDeleteSession}
+      />
+
       {/* Main Chat Thread */}
-      <div className="flex-1 rounded-2xl border border-slate-800/90 bg-[#0B0F17] flex flex-col overflow-hidden shadow-inner">
-        <div className="flex-1 p-4 sm:p-6 space-y-5 overflow-y-auto">
+      <div className="relative flex-1 rounded-2xl border border-slate-800/90 bg-[var(--chat-surface)] flex flex-col overflow-hidden shadow-inner">
+        <div
+          ref={chatScrollRef}
+          onScroll={handleChatScroll}
+          className="flex-1 p-4 sm:p-6 space-y-5 overflow-y-auto"
+        >
           {messages.length === 0 ? (
             <div className="h-full min-h-[320px] flex flex-col items-center justify-center text-center max-w-lg mx-auto space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shadow-lg">
                 <Zap className="w-6 h-6" />
               </div>
               <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-200">
+                <h3 className="text-sm font-semibold text-[var(--chat-text)]">
                   {isLive ? `Ready to Infer on ${activeModel.name}` : 'Silica Cluster Engine Offline'}
                 </h3>
-                <p className="text-xs text-slate-400 max-w-sm">
+                <p className="text-xs text-[var(--chat-muted)] max-w-sm">
                   {isLive
                     ? 'Distributed layer streaming with zero-OOM memory caps, persistent flash tensor caching, and agentic tools.'
-                    : 'Connect or launch the engine to begin high-speed distributed inference.'}
+                    : 'Load a GGUF model to start the engine, or connect an external OpenAI-compatible server.'}
                 </p>
               </div>
+
+              {!isLive && (
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {onOpenModels && (
+                    <button
+                      type="button"
+                      onClick={onOpenModels}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors shadow-xs"
+                    >
+                      Browse &amp; Load Model
+                    </button>
+                  )}
+                  {onOpenLoadConfig && (
+                    <button
+                      type="button"
+                      onClick={onOpenLoadConfig}
+                      className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)] text-[var(--text-secondary)] text-xs font-medium transition-colors"
+                    >
+                      Configure Active Model
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Starter Prompt Chips */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 w-full text-left">
@@ -1109,8 +1261,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   <button
                     key={i}
                     type="button"
+                    disabled={!isLive && !upstreamUrl}
                     onClick={() => handleSendMessage(prompt)}
-                    className="p-2.5 rounded-xl border border-slate-800 bg-[#0F172A]/70 hover:border-emerald-500/40 hover:bg-[#1E293B] text-xs text-slate-300 transition-all text-left group"
+                    className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:border-emerald-500/40 hover:bg-[var(--surface-2)] text-xs text-[var(--text-secondary)] transition-all text-left group disabled:opacity-45 disabled:hover:border-[var(--border-subtle)] disabled:hover:bg-[var(--surface-1)]"
                   >
                     <span className="line-clamp-2">{prompt}</span>
                   </button>
@@ -1140,8 +1293,18 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           <div ref={chatBottomRef} />
         </div>
 
+        {showJumpToLatest && (
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            className="absolute bottom-20 right-4 px-3 py-1.5 rounded-full bg-emerald-600 text-white text-[11px] font-medium shadow-lg hover:bg-emerald-500"
+          >
+            Jump to latest ↓
+          </button>
+        )}
+
         {/* Real-Time Cake Performance Status Bar */}
-        <div className="px-4 py-2 bg-[#090D16] border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-slate-400 overflow-x-auto gap-4">
+        <div className="px-4 py-2 bg-[var(--chat-header)] border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-[var(--chat-muted)] overflow-x-auto gap-4">
           <div className="flex items-center gap-4 shrink-0">
             <span
               data-testid="chat-sse-status"
@@ -1199,7 +1362,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           <div className="flex items-center gap-4 shrink-0">
             <span className="text-slate-300">
               Cluster RAM:{' '}
-              <strong className="text-slate-200 font-semibold">{liveMetrics.ramPct}%</strong>
+              <strong className="text-[var(--chat-text)] font-semibold">{liveMetrics.ramPct}%</strong>
             </span>
             <span className="text-slate-300">
               Link RTT:{' '}
@@ -1231,21 +1394,21 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+          <div className="flex items-center justify-between text-xs text-[var(--chat-muted)] px-1">
             <button
               type="button"
               onClick={() => setAgentToolsEnabled((v) => !v)}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
                 agentToolsEnabled
                   ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                  : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-300'
+                  : 'border-slate-800 bg-slate-900 text-[var(--chat-muted)] hover:text-slate-300'
               }`}
             >
               <Globe className="w-3 h-3" />
               <span>Agent Tools: {agentToolsEnabled ? 'ON' : 'OFF'}</span>
             </button>
 
-            <span className="text-[11px] text-slate-400 hidden sm:inline">
+            <span className="text-[11px] text-[var(--chat-muted)] hidden sm:inline">
               Shift + Enter for new line
             </span>
           </div>
@@ -1269,24 +1432,30 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               title="Attach Image (--mmproj)"
-              className="p-2.5 rounded-xl border border-slate-700 bg-slate-800 text-slate-400 hover:text-white hover:bg-slate-700 transition-colors"
+              className="p-2.5 rounded-xl border border-slate-700 bg-slate-800 text-[var(--chat-muted)] hover:text-white hover:bg-slate-700 transition-colors"
             >
               <ImagePlus className="w-4 h-4" />
             </button>
 
-            <input
-              type="text"
+            <textarea
+              rows={2}
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleSendMessage();
+                }
+              }}
               placeholder={
                 isLive
                   ? agentToolsEnabled
                     ? 'Ask anything (Web Search, URL Fetch & Cluster Tools enabled)...'
-                    : 'Type a message (Enter to send)...'
+                    : 'Type a message (Enter to send, Shift+Enter for new line)...'
                   : 'Engine offline — load model to chat'
               }
               disabled={!isLive && !upstreamUrl}
-              className="flex-1 bg-[#080C14] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-hidden focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors disabled:opacity-50"
+              className="flex-1 resize-none bg-[var(--chat-input)] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-[var(--chat-text)] placeholder-[var(--chat-muted)] focus:outline-hidden focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors disabled:opacity-50"
             />
 
             {sending ? (

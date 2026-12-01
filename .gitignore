@@ -48,6 +48,10 @@ android/local.properties
 # Silica Cluster Cache & Runtime Persistence
 .silica-kv-cache/
 cluster_history.json
+chat_sessions.json
+chat_sessions.tmp
+cluster_state.json
+
 
 
 app/.cxx/

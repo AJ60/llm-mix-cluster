@@ -1,7 +1,7 @@
 import { apiFetch } from '../service/apiAuth';
 import React, { useEffect, useState } from 'react';
 import {
-  CheckCircle2,
+  ExternalLink,
   Eye,
   FolderOpen,
   HardDrive,
@@ -14,13 +14,15 @@ import {
   HfCatalogModel,
   StarClusterPlan,
 } from '../types/starCluster';
-import { catalogModelToPreset, CURATED_HF_GGUF_CATALOG } from '../data/hfModelsCatalog';
+import { CURATED_HF_GGUF_CATALOG } from '../data/hfModelsCatalog';
 import { parseLocalGgufModel } from '../data/localModelsScanner';
 
 interface ModelsHubPageProps {
   activeModel: GgufModelPreset;
   plan: StarClusterPlan;
-  onActivateModel: (model: GgufModelPreset) => Promise<void> | void;
+  onActivateModel: (
+    model: GgufModelPreset
+  ) => Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string };
   onOpenLoadConfig: () => void;
 }
 
@@ -48,6 +50,7 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
   const [hfQuery, setHfQuery] = useState('');
   const [hfModels, setHfModels] = useState<HfCatalogModel[]>(CURATED_HF_GGUF_CATALOG);
   const [searchingHf, setSearchingHf] = useState(false);
+  const [localFilter, setLocalFilter] = useState<'all' | 'fits'>('all');
 
   const scanLocalDirectory = async (dir = scanDir) => {
     setScanning(true);
@@ -73,7 +76,43 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
   };
 
   useEffect(() => {
-    scanLocalDirectory('./models');
+    let cancelled = false;
+    (async () => {
+      setScanning(true);
+      try {
+        const dirs = ['./models', '~/Downloads'];
+        const results = await Promise.all(
+          dirs.map(async (dir) => {
+            try {
+              const res = await apiFetch(`/api/local/models?dir=${encodeURIComponent(dir)}`);
+              if (!res.ok) return [] as GgufModelPreset[];
+              const data = (await res.json()) as { models?: GgufModelPreset[] };
+              return data.models || [];
+            } catch {
+              return [] as GgufModelPreset[];
+            }
+          }),
+        );
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const merged: GgufModelPreset[] = [];
+        for (const list of results) {
+          for (const m of list) {
+            const key = m.localPath || m.id;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(m);
+            }
+          }
+        }
+        setLocalModels(merged);
+      } finally {
+        if (!cancelled) setScanning(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleInspectManualPath = async (e: React.FormEvent) => {
@@ -84,7 +123,7 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
       const res = await apiFetch('/api/models/inspect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath: manualFilePath.trim() }),
+        body: JSON.stringify({ path: manualFilePath.trim() }),
       });
       const data = (await res.json()) as { ok?: boolean; model?: GgufModelPreset; error?: string };
       if (!res.ok || !data.model) {
@@ -92,12 +131,14 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
         return;
       }
       setLocalModels((prev) => [data.model!, ...prev.filter((m) => m.id !== data.model!.id)]);
-      await onActivateModel(data.model);
+      const result = await onActivateModel(data.model);
       setStatusMsg({
-        ok: true,
-        text: `Parsed ${data.model.name} (${data.model.architecture} · ${data.model.layers}L${data.model.mmprojPath ? ' · Companion mmproj paired' : ''})`,
+        ok: result.ok,
+        text: result.ok
+          ? `Loaded ${data.model.name} (${data.model.architecture} · ${data.model.layers}L${data.model.mmprojPath ? ' · Companion mmproj paired' : ''})`
+          : result.message,
       });
-      setManualFilePath('');
+      if (result.ok) setManualFilePath('');
     } catch {
       setStatusMsg({ ok: false, text: 'Failed to contact server for GGUF inspection.' });
     }
@@ -110,57 +151,79 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
       const slice = file.slice(0, Math.min(file.size, 131072));
       const buf = new Uint8Array(await slice.arrayBuffer());
       const parsed = parseLocalGgufModel(file.name, file.size, buf, null);
-      setLocalModels((prev) => [parsed, ...prev.filter((m) => m.id !== parsed.id)]);
-      await onActivateModel(parsed);
+      const inspected: GgufModelPreset = { ...parsed, inspectOnly: true };
+      setLocalModels((prev) => [inspected, ...prev.filter((m) => m.id !== inspected.id)]);
       setStatusMsg({
         ok: true,
-        text: `Inspected binary GGUF header for ${parsed.name} (${parsed.architecture} · ${parsed.layers}L · vocab ${parsed.vocabHash?.slice(0, 8) || 'ok'})`,
+        text: `Inspected ${inspected.name} (${inspected.architecture} · ${inspected.layers}L). Metadata only — enter its full server-side path to load it.`,
       });
     } catch {
       setStatusMsg({ ok: false, text: 'Could not read binary GGUF header from selected file.' });
     }
   };
 
+  const handleActivate = async (model: GgufModelPreset) => {
+    setStatusMsg(null);
+    const result = await onActivateModel(model);
+    setStatusMsg({ ok: result.ok, text: result.message });
+  };
+
   const handleSearchHf = async (e: React.FormEvent) => {
     e.preventDefault();
     setSearchingHf(true);
+    setStatusMsg(null);
     try {
       const res = await apiFetch(`/api/hf/models?q=${encodeURIComponent(hfQuery.trim())}`);
-      if (res.ok) {
-        const data = (await res.json()) as { models: HfCatalogModel[] };
-        setHfModels(data.models);
+      if (!res.ok) {
+        setStatusMsg({ ok: false, text: `Hugging Face search failed (HTTP ${res.status}).` });
+        return;
       }
+      const data = (await res.json()) as { models: HfCatalogModel[] };
+      setHfModels(data.models);
+      if (data.models.length === 0) {
+        setStatusMsg({
+          ok: true,
+          text: `No GGUF repositories found for "${hfQuery.trim() || 'all models'}".`,
+        });
+      }
+    } catch {
+      setStatusMsg({ ok: false, text: 'Unable to reach the coordinator for Hugging Face search.' });
     } finally {
       setSearchingHf(false);
     }
   };
 
   const poolGb = (plan.totalSafePoolMb / 1024).toFixed(1);
+  const filteredLocalModels =
+    localFilter === 'fits'
+      ? localModels.filter((m) => m.sizeMb <= plan.totalSafePoolMb)
+      : localModels;
 
   return (
     <div className="space-y-5">
       {/* Header & Source Switcher */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-            Models & GGUF Inspector
+          <h1 className="text-lg font-semibold text-[var(--text-primary)]">
+            Models &amp; GGUF Inspector
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Point to any <code className="font-mono-num">.gguf</code> to parse its binary header, auto-pair{' '}
-            <code className="font-mono-num">*mmproj*</code> on Master, and compute zero-OOM layer sharding for your{' '}
-            <span className="font-mono-num text-slate-800 dark:text-slate-200">{poolGb} GB</span> safe pool.
+          <p className="text-xs text-[var(--text-muted)] mt-0.5">
+            Auto-scans <code className="font-mono-num">./models</code> &amp;{' '}
+            <code className="font-mono-num">~/Downloads</code>, pairs{' '}
+            <code className="font-mono-num">*mmproj*</code> on Master, and computes zero-OOM layer sharding for your{' '}
+            <span className="font-mono-num text-[var(--text-primary)]">{poolGb} GB</span> safe pool.
           </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1424] p-0.5 text-xs">
+          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setSourceTab('local')}
               className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
                 sourceTab === 'local'
-                  ? 'bg-white dark:bg-[#1A2438] text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'bg-[var(--surface-1)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)]'
               }`}
             >
               Local GGUF
@@ -170,8 +233,8 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
               onClick={() => setSourceTab('huggingface')}
               className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
                 sourceTab === 'huggingface'
-                  ? 'bg-white dark:bg-[#1A2438] text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'bg-[var(--surface-1)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)]'
               }`}
             >
               Hugging Face
@@ -303,63 +366,116 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
             </div>
           </div>
 
+          {/* Suggested Filter Chips */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-[var(--text-muted)] font-medium mr-1">Filter:</span>
+              <button
+                type="button"
+                onClick={() => setLocalFilter('all')}
+                className={`px-2.5 py-1 rounded-full border transition-colors ${
+                  localFilter === 'all'
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
+                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)]'
+                }`}
+              >
+                All Local ({localModels.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocalFilter('fits')}
+                className={`px-2.5 py-1 rounded-full border transition-colors ${
+                  localFilter === 'fits'
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
+                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)]'
+                }`}
+              >
+                Fits Safe Pool (≤ {poolGb} GB)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSourceTab('huggingface')}
+                className="px-2.5 py-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)] transition-colors"
+              >
+                Curated HF Catalog
+              </button>
+            </div>
+          </div>
+
           {/* Discovered Local Models Grid */}
-          {localModels.length > 0 ? (
+          {filteredLocalModels.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {localModels.map((model) => {
+              {filteredLocalModels.map((model) => {
                 const isActive = activeModel.id === model.id;
+                const fitsPool = model.sizeMb <= plan.totalSafePoolMb;
                 return (
                   <div
                     key={model.id}
-                    className={`rounded-xl border p-4 bg-white dark:bg-[#111827] flex flex-col justify-between gap-3 ${
+                    className={`rounded-xl border p-4 bg-[var(--surface-1)] flex flex-col justify-between gap-3 ${
                       isActive
                         ? 'border-emerald-500/70'
-                        : 'border-slate-200 dark:border-slate-800'
+                        : 'border-[var(--border-subtle)]'
                     }`}
                   >
                     <div>
-                      <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
                         <span className="inline-flex items-center gap-1.5 font-mono-num">
                           <HardDrive className="w-3.5 h-3.5" />
                           {model.quant} · {model.architecture}
                         </span>
-                        {model.mmprojPath && (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                            <Eye className="w-3.5 h-3.5" />
-                            Vision
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+                              fitsPool
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {fitsPool ? 'Fits Pool' : 'Tight'}
                           </span>
-                        )}
+                          {model.mmprojPath && (
+                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                              <Eye className="w-3.5 h-3.5" />
+                              Vision
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-1.5">
+                      <h3 className="text-sm font-semibold text-[var(--text-primary)] mt-1.5">
                         {model.name}
                       </h3>
-                      <p className="text-xs font-mono-num text-slate-500 dark:text-slate-400 mt-1">
+                      <p className="text-xs font-mono-num text-[var(--text-muted)] mt-1">
                         {(model.sizeMb / 1024).toFixed(2)} GB · {model.layers} layers ·{' '}
                         {model.contextLengthDefault.toLocaleString()} ctx
                       </p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => onActivateModel(model)}
-                      className={`w-full py-2 rounded-lg text-xs font-medium transition-colors ${
+                      disabled={model.inspectOnly}
+                      onClick={() => handleActivate(model)}
+                      className={`w-full py-2 rounded-lg text-xs font-medium transition-colors disabled:opacity-50 ${
                         isActive
                           ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                          : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90'
+                          : 'bg-emerald-600 hover:bg-emerald-500 text-white'
                       }`}
                     >
-                      {isActive ? 'Active on Cluster' : 'Load on Cluster'}
+                      {model.inspectOnly
+                        ? 'Inspect Only — Use Server Path'
+                        : isActive
+                          ? 'Active on Cluster'
+                          : 'Load on Cluster'}
                     </button>
                   </div>
                 );
               })}
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              No local GGUF models found in <code className="font-mono-num">{scanDir}</code>. Switch to{' '}
+            <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-8 text-center text-xs text-[var(--text-muted)]">
+              No matching local GGUF models found. Switch to{' '}
               <button
                 type="button"
                 onClick={() => setSourceTab('huggingface')}
-                className="text-emerald-700 dark:text-emerald-400 font-medium underline"
+                className="text-emerald-600 dark:text-emerald-400 font-medium underline"
               >
                 Hugging Face
               </button>{' '}
@@ -391,50 +507,50 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
           </form>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {hfModels.map((item) => {
-              const isActive = activeModel.id === item.id;
-              const fitsPool = item.sizeMb <= plan.totalSafePoolMb;
-              return (
-                <div
-                  key={item.id}
-                  className={`rounded-xl border p-4 bg-white dark:bg-[#111827] flex flex-col justify-between gap-3 ${
-                    isActive
-                      ? 'border-emerald-500/70'
-                      : 'border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                      <span>{item.architecture} · {item.defaultQuant}</span>
-                      <span className={fitsPool ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
-                        {fitsPool ? 'Fits Pool' : 'mmap stream'}
-                      </span>
-                    </div>
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-1">
-                      {item.name}
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
-                      {item.summary}
-                    </p>
-                    <p className="text-xs font-mono-num text-slate-600 dark:text-slate-300 mt-2">
-                      {(item.sizeMb / 1024).toFixed(1)} GB · {item.layers}L · {item.activeParamsB}B active
-                    </p>
+            {hfModels.map((item) => (
+              <div
+                key={item.id}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 flex flex-col justify-between gap-3"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                    <span>{item.architecture} · {item.defaultQuant}</span>
+                    <span className="text-amber-600 dark:text-amber-400">Estimated</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onActivateModel(catalogModelToPreset(item))}
-                    className={`w-full py-2 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
-                      isActive
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                        : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90'
-                    }`}
-                  >
-                    {isActive && <CheckCircle2 className="w-3.5 h-3.5" />}
-                    {isActive ? 'Active on Cluster' : 'Select & Auto-Configure'}
-                  </button>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-1">
+                    {item.name}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
+                    {item.summary}
+                  </p>
+                  <p className="text-xs font-mono-num text-slate-600 dark:text-slate-300 mt-2">
+                    ~{(item.sizeMb / 1024).toFixed(1)} GB · ~{item.layers}L · ~{item.activeParamsB}B active
+                  </p>
+                  <div className="flex flex-wrap gap-1 mt-2">
+                    {item.tags.slice(0, 4).map((tag) => (
+                      <span
+                        key={tag}
+                        className="px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-[10px] font-mono-num text-slate-600 dark:text-slate-300"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2">
+                    {(item.downloads / 1000).toFixed(0)}k downloads · {item.likes} likes
+                  </p>
                 </div>
-              );
-            })}
+                <a
+                  href={item.hfUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full py-2 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+                >
+                  View on Hugging Face
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+            ))}
           </div>
         </div>
       )}

@@ -1,7 +1,7 @@
 //! Optional Web Search & URL Fetch tools with strict outbound network safety validation
 //! (blocks loopback, RFC1918 private networks, link-local metadata IPs, and non-HTTP(S) schemes).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use url::Url;
 
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -78,6 +78,20 @@ pub fn validate_public_http_url(raw: &str) -> Result<Url, String> {
     }
 
     Ok(parsed)
+}
+
+pub fn validated_socket_addr(parsed: &Url) -> Result<SocketAddr, String> {
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL must contain a valid hostname".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "Hostname resolution failed".to_string())?;
+    let addr = addrs
+        .find(|candidate| !is_blocked_ip(candidate.ip()))
+        .ok_or_else(|| "All resolved addresses are blocked".to_string())?;
+    Ok(addr)
 }
 
 #[cfg(test)]

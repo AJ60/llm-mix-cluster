@@ -29,6 +29,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['moe', 'reasoning', 'tool-use', 'fast'],
     summary: 'Sparse Mixture-of-Experts: only 3.3B parameters fire per token for 30B quality at tiny-model speed.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-bitnet-1.58',
@@ -52,6 +53,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['ternary', 'cpu', 'edge'],
     summary: 'Ultra-compact 1.58-bit ternary weights optimized for CPU AVX2/NEON LUT kernels with minimal VRAM.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-qwen25-coder-32b',
@@ -76,6 +78,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['coding', 'dense', 'hermes', 'opencode'],
     summary: 'Top-performing coding and agentic harness model for OpenCode, Hermes, Cline, and repo refactors.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-qwen25-7b-instruct',
@@ -100,6 +103,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['fast', 'single-node', 'chat', 'coding'],
     summary: 'Fits comfortably inside a single desktop GPU or modern phone node with long-context headroom.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-deepseek-r1-14b',
@@ -123,6 +127,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['reasoning', 'dense', 'math'],
     summary: 'Chain-of-thought distilled 14B model ideal for balanced dual Windows + Linux node execution.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-gemma3-12b',
@@ -146,6 +151,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['chat', 'fast', 'balanced'],
     summary: 'Compact high-precision instruction model tuned for crisp multi-turn reasoning & local tool calling.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-llama33-70b',
@@ -169,6 +175,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['dense', 'reasoning', 'multi-node'],
     summary: 'Flagship 70B instruction model designed to span Linux + Windows + helper nodes in 1-Hop Star mode.',
     source: 'curated',
+    metadataEstimated: true,
   },
   {
     id: 'hf-qwen3-8b',
@@ -192,6 +199,7 @@ export const CURATED_HF_GGUF_CATALOG: HfCatalogModel[] = [
     tags: ['fast', 'single-node', 'thinking'],
     summary: 'Hybrid thinking/non-thinking 8B model with ultra-low latency on any desktop or laptop node.',
     source: 'curated',
+    metadataEstimated: true,
   },
 ];
 
@@ -265,6 +273,7 @@ export function catalogModelToPreset(
     hfUrl: item.hfUrl,
     summary: `${(variant.sizeMb / 1024).toFixed(1)} GB · ${item.layers}L · ${item.activeParamsB}B active / ${item.totalParamsB}B total`,
     tags: item.tags,
+    inspectOnly: true,
   };
 }
 
@@ -319,5 +328,6 @@ export function inferHfModelMetadata(raw: {
     tags: (raw.tags ?? []).slice(0, 5),
     summary: `Live Hugging Face GGUF repository · ~${(sizeMb / 1024).toFixed(1)} GB (${isTernary ? 'TQ1_0' : 'Q4_K_M'})`,
     source: 'huggingface',
+    metadataEstimated: true,
   };
 }

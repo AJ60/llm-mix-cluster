@@ -11,6 +11,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -48,6 +49,12 @@
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define SILICA_COMPILED_WITH_ARM_NEON 1
+#endif
+
+#if defined(SILICA_WITH_GGML)
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-rpc.h"
 #endif
 
 // -----------------------------------------------------------------------------
@@ -1084,6 +1091,67 @@ inline bool serve_v10_client(
     return true;
 }
 
+#if defined(SILICA_WITH_GGML)
+inline bool start_ggml_rpc_server(
+    const std::string& host,
+    int port,
+    int threads,
+    bool gpu_backend_enabled
+) {
+    // Honor the requested bind address: USB/loopback workers pass 127.0.0.1 (reached via
+    // adb forward), Wi-Fi workers pass 0.0.0.0 so the master can reach them on the LAN.
+    const std::string bind_host = host.empty() ? "127.0.0.1" : host;
+    const std::string endpoint = bind_host + ":" + std::to_string(port);
+    const char* env_cache = std::getenv("XDG_CACHE_HOME");
+    const std::string cache_dir = (env_cache != nullptr && env_cache[0] != '\0')
+        ? std::string(env_cache) + "/ggml-rpc"
+        : std::string();
+    const size_t worker_threads = static_cast<size_t>(std::max(1, threads));
+
+    ggml_backend_load_all();
+    std::thread([endpoint, cache_dir, worker_threads, gpu_backend_enabled]() {
+        // Expose the verified Vulkan GPU when the startup probe enabled it; otherwise fall
+        // back to the CPU device. A single device keeps the master's per-node memory
+        // accounting predictable, and mobile GPUs share system RAM anyway.
+        ggml_backend_dev_t device = gpu_backend_enabled
+            ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
+            : nullptr;
+        if (device == nullptr) {
+            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        if (device == nullptr) {
+            return; // no backend device registered; leave the opcode-ready marker absent
+        }
+        ggml_backend_rpc_start_server(
+            endpoint.c_str(),
+            cache_dir.empty() ? nullptr : cache_dir.c_str(),
+            worker_threads,
+            1,
+            &device
+        );
+    }).detach();
+
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        size_t free_mem = 0;
+        size_t total_mem = 0;
+        ggml_backend_rpc_get_device_memory(endpoint.c_str(), 0, &free_mem, &total_mem);
+        if (total_mem > 0) {
+            if (!cache_dir.empty()) {
+                const std::string marker = std::string(env_cache) + "/ggml_rpc_ready_" + std::to_string(port);
+                FILE* file = std::fopen(marker.c_str(), "w");
+                if (file != nullptr) {
+                    std::fputs("ready", file);
+                    std::fclose(file);
+                }
+            }
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    return false;
+}
+#endif
+
 inline int run_v10_rpc_server(
     const std::string& host,
     int port,
@@ -1164,6 +1232,7 @@ int main(int argc, char** argv) {
     bool probe_only = false;
     std::string host = "0.0.0.0";
     int port = 50055;
+    int ggml_rpc_port = 0;
     std::string secret = "clusterd-default-hmac-key";
 
     for (int i = 1; i < argc; ++i) {
@@ -1173,6 +1242,8 @@ int main(int argc, char** argv) {
             host = argv[++i];
         } else if ((std::strcmp(argv[i], "-p") == 0 || std::strcmp(argv[i], "--port") == 0) && i + 1 < argc) {
             port = std::max(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--ggml-rpc-port") == 0 && i + 1 < argc) {
+            ggml_rpc_port = std::max(0, std::atoi(argv[++i]));
         } else if ((std::strcmp(argv[i], "-s") == 0 || std::strcmp(argv[i], "--secret") == 0) && i + 1 < argc) {
             secret = argv[++i];
         } else if (std::strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -1193,6 +1264,19 @@ int main(int argc, char** argv) {
     if (probe_only) {
         return 0;
     }
+
+#if defined(SILICA_WITH_GGML)
+    if (ggml_rpc_port > 0) {
+        silica::start_ggml_rpc_server(
+            host,
+            ggml_rpc_port,
+            threads > 0 ? threads : 4,
+            cfg.gpu_backend_enabled
+        );
+    }
+#else
+    (void) ggml_rpc_port;
+#endif
 
     const char* env_secret = std::getenv("SILICA_CLUSTER_SECRET");
     if (env_secret != nullptr && env_secret[0] != '\0') secret = env_secret;

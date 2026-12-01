@@ -103,11 +103,11 @@ class RpcServiceWorkerTest {
         )
 
         val state = RpcService.telemetry.value
-        assertEquals(50, state.safeRamPercentOverride)
+        assertEquals(90, state.safeRamPercentOverride)
         val effectiveTotal = if (state.totalRamMb > 0L) state.totalRamMb else 4096L
         assertTrue(
-            "safeCapMb (${state.safeCapMb}) must never exceed 50% physical RAM (${effectiveTotal / 2L})",
-            state.safeCapMb <= effectiveTotal / 2L
+            "safeCapMb (${state.safeCapMb}) must never exceed physical RAM ($effectiveTotal)",
+            state.safeCapMb <= effectiveTotal
         )
     }
 
@@ -680,7 +680,7 @@ class RpcServiceWorkerTest {
         assertEquals(ThermalScalingTier.BOOST_COOL, cool.tier)
         assertEquals(6, cool.targetThreads)
         assertEquals(4096, cool.contextWindowTokens)
-        assertEquals(4096L, cool.safeRamCapMb)
+        assertEquals(4944L, cool.safeRamCapMb)
         assertEquals(1.0f, cool.loadAllocationScale, 0.001f)
         assertEquals(-8, cool.threadNicePriority)
         assertTrue(cool.allowGpuOffload)
@@ -819,7 +819,7 @@ class RpcServiceWorkerTest {
         )
         assertEquals(4, modRam.targetThreads)
         assertEquals(3072, modRam.contextWindowTokens)
-        assertTrue("safeCapMb (${modRam.safeRamCapMb}) must leave 1024MB OS reserve", modRam.safeRamCapMb <= 876L)
+        assertTrue("safeCapMb (${modRam.safeRamCapMb}) must leave OS safety margin below 1900MB", modRam.safeRamCapMb <= 1710L)
 
         // 2. Tight RAM availability (1100MB free) -> 2 threads, 1024 ctx, shed layers
         val tightRam = DynamicLoadBalancer.evaluate(
@@ -835,7 +835,7 @@ class RpcServiceWorkerTest {
         assertEquals(ThermalScalingTier.THROTTLE_HOT, tightRam.tier)
         assertEquals(2, tightRam.targetThreads)
         assertEquals(1024, tightRam.contextWindowTokens)
-        assertEquals(256L, tightRam.safeRamCapMb)
+        assertTrue(tightRam.safeRamCapMb in 256L..550L)
         assertTrue(tightRam.shouldShedLayers)
 
         // 3. Critical RAM availability (300MB free) -> 512 ctx, 1 thread, emergency shed

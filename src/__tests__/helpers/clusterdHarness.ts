@@ -30,7 +30,15 @@ function freePort(): Promise<number> {
   });
 }
 
-export async function startClusterd(extraEnv: Record<string, string> = {}): Promise<ClusterdHarness> {
+export interface StartClusterdOptions {
+  cwd?: string;
+  keepCwd?: boolean;
+}
+
+export async function startClusterd(
+  extraEnv: Record<string, string> = {},
+  opts: StartClusterdOptions = {},
+): Promise<ClusterdHarness> {
   const candidates = [
     path.join(root, 'silica-core', 'target', 'release', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
     path.join(root, 'silica-core', 'target', 'debug', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
@@ -40,13 +48,16 @@ export async function startClusterd(extraEnv: Record<string, string> = {}): Prom
     throw new Error('clusterd not built; run `cd silica-core && cargo build`');
   }
   const port = await freePort();
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'silica-clusterd-test-'));
+  const cwd = opts.cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), 'silica-clusterd-test-'));
+  fs.mkdirSync(cwd, { recursive: true });
+  const keepCwd = opts.keepCwd ?? Boolean(opts.cwd);
   const child: ChildProcess = spawn(binary, ['--port', String(port), '--bind', '127.0.0.1'], {
     cwd,
     env: {
       ...process.env,
       CLUSTER_SECRET: 'clusterd-default-hmac-key',
       SILICA_TENSOR_CACHE_DIR: path.join(cwd, 'cache'),
+      SILICA_DISABLE_ADB_AUTO_CONNECT: '1',
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -77,7 +88,17 @@ export async function startClusterd(extraEnv: Record<string, string> = {}): Prom
                 resolve();
               }, 3000);
             });
-            fs.rmSync(cwd, { recursive: true, force: true });
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            if (keepCwd) return;
+            for (let attempt = 0; attempt < 10; attempt += 1) {
+              try {
+                fs.rmSync(cwd, { recursive: true, force: true });
+                return;
+              } catch {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+              }
+            }
           },
         };
       }
