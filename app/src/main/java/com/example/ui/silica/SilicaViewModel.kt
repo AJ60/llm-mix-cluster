@@ -22,6 +22,7 @@ import com.example.service.AutoFixAction
 import com.example.service.DeviceTelemetryState
 import com.example.service.RpcService
 import com.example.service.TensorCacheManager
+import com.example.service.VulkanDriverStabilityStore
 import com.example.service.WorkerRunState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -458,6 +459,14 @@ class SilicaViewModel(
         }
     }
 
+    fun setRamBoostEnabled(enabled: Boolean) {
+        RpcService.setRamBoostEnabled(app, enabled)
+    }
+
+    fun setDualGpuCpuEnabled(enabled: Boolean) {
+        RpcService.setDualGpuCpuEnabled(app, enabled)
+    }
+
     fun setBridgeMode(usbOnly: Boolean) {
         val secret = uiState.value.config.clusterSecret
         viewModelScope.launch {
@@ -468,7 +477,7 @@ class SilicaViewModel(
             putExtra(RpcService.EXTRA_USB_ONLY, usbOnly)
             putExtra(RpcService.EXTRA_CLUSTER_SECRET, secret)
         }
-        app.startService(intent)
+        ContextCompat.startForegroundService(app, intent)
     }
 
     fun saveMasterEndpointSettings(
@@ -494,6 +503,7 @@ class SilicaViewModel(
 
     fun runAutoTune() {
         viewModelScope.launch(Dispatchers.IO) {
+            VulkanDriverStabilityStore.clearDriverUnstable(app)
             val profile = RpcService.runAutoCalibration(app)
             repository.updateEngineConfig {
                 it.copy(threadCountOverride = profile.recommendedThreads)
@@ -508,9 +518,26 @@ class SilicaViewModel(
         }
         ContextCompat.startForegroundService(app, intent)
         viewModelScope.launch {
-            delay(1300L)
-            val cfg = uiState.value.config
-            syncWithMaster(cfg.masterBaseUrl, cfg.clusterSecret)
+            var waited = 0L
+            while (waited < 3500L && RpcService.telemetry.value.isScanningMaster) {
+                delay(250L)
+                waited += 250L
+            }
+            val tel = RpcService.telemetry.value
+            val rawMaster = tel.pairedMasterAddress.substringBefore(" ").trim()
+            val resolvedUrl = if (rawMaster.contains(":") && !rawMaster.startsWith("USB", ignoreCase = true) && !rawMaster.startsWith("Not", ignoreCase = true)) {
+                SilicaMasterApiClient.normalizeBaseUrl("http://$rawMaster")
+            } else {
+                uiState.value.config.masterBaseUrl
+            }
+            repository.updateEngineConfig {
+                it.copy(
+                    masterBaseUrl = resolvedUrl,
+                    usbBridgeOnly = tel.usbLoopbackOnly,
+                    clusterSecret = tel.clusterSecret.ifBlank { it.clusterSecret }
+                )
+            }
+            syncWithMaster(resolvedUrl, tel.clusterSecret.ifBlank { uiState.value.config.clusterSecret })
         }
     }
 
@@ -588,7 +615,9 @@ class SilicaViewModel(
                 }
             } else {
                 clusterSnapshot.value = null
-                RpcService.logEngineEvent("Master probe unreachable: $normalized")
+                if (wasReachable) {
+                    RpcService.logEngineEvent("Master probe unreachable: $normalized")
+                }
             }
 
             // Refresh TCP ping on manually saved peers
@@ -601,13 +630,25 @@ class SilicaViewModel(
         }
     }
 
-    fun addManualPeer(label: String, rawAddress: String, isMasterRole: Boolean) {
+    fun addManualPeer(label: String, rawAddress: String, isMasterRole: Boolean, apiToken: String = "") {
         val cleanAddr = rawAddress.trim()
             .removePrefix("http://")
             .removePrefix("https://")
             .substringBefore("/")
-        val hostPort = if (cleanAddr.contains(":")) cleanAddr else "$cleanAddr:50052"
+        val defaultPort = if (isMasterRole) 3000 else 50052
+        val hostPort = if (cleanAddr.contains(":")) cleanAddr else "$cleanAddr:$defaultPort"
         if (hostPort.substringBefore(":").isBlank()) return
+
+        if (isMasterRole) {
+            val tok = apiToken.trim()
+            val qr = buildString {
+                append("clusterd://pair?master=").append(hostPort)
+                if (tok.isNotEmpty()) {
+                    append("&apiToken=").append(tok)
+                }
+            }
+            pairWithQrPayload(qr)
+        }
 
         viewModelScope.launch {
             val ping = SilicaMasterApiClient.probePeerTcp(hostPort)
@@ -667,7 +708,21 @@ class SilicaViewModel(
         when (action) {
             AutoFixAction.AUTO_DETECT_MASTER -> autoDetectCluster()
             AutoFixAction.RECALIBRATE_DEVICE -> runAutoTune()
-            AutoFixAction.START_SHARING -> toggleNodeEngine(true)
+            AutoFixAction.START_SHARING -> {
+                toggleNodeEngine(true)
+                viewModelScope.launch(Dispatchers.IO) {
+                    val deadline = System.currentTimeMillis() + 4500L
+                    while (System.currentTimeMillis() < deadline) {
+                        val state = RpcService.telemetry.value.workerState
+                        if (state == WorkerRunState.RUNNING_USB || state == WorkerRunState.RUNNING_WIFI) {
+                            break
+                        }
+                        delay(200L)
+                    }
+                    RpcService.runAutoDiagnostics(app)
+                }
+                return
+            }
             AutoFixAction.SWITCH_TO_USB_SAFE_MODE -> setBridgeMode(true)
             AutoFixAction.FREE_MEMORY_AND_RESTART -> {
                 toggleNodeEngine(false)

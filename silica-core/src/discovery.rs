@@ -5,7 +5,7 @@
 //!   GGUF/RPC v9/v1.0.0 handshake AND an active heartbeat (< 30s TTL).
 
 use crate::planner::{LinkTransport, LiveNodeInput, NodeOs};
-use crate::protocol::probe_worker_link_quality;
+use crate::protocol::{probe_worker_handshake, probe_worker_link_quality};
 use crate::protocol::{GgufHandshakeFrame, LinkQuality, WorkerHandshakeStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 pub const DISCOVERY_UDP_PORT: u16 = 50050;
-pub const WORKER_TTL_SECS: u64 = 30;
+pub const WORKER_TTL_SECS: u64 = 75;
+pub const WORKER_RECONNECTING_SECS: u64 = 25;
+pub const BANDWIDTH_PROBE_INTERVAL_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,12 +95,30 @@ pub struct WorkerRegisterRequest {
     pub ggml_rpc_port: Option<u16>,
     #[serde(alias = "calibrationScore", default)]
     pub calibration_score: Option<u32>,
+    #[serde(alias = "backendType", default)]
+    pub backend_type: Option<String>,
+    #[serde(alias = "swapTotalMb", default)]
+    pub swap_total_mb: Option<f64>,
+    #[serde(alias = "swapFreeMb", default)]
+    pub swap_free_mb: Option<f64>,
+    #[serde(alias = "ramBoostBonusMb", default)]
+    pub ram_boost_bonus_mb: Option<f64>,
+    #[serde(alias = "ramBoostEnabled", default)]
+    pub ram_boost_enabled: Option<bool>,
+    #[serde(alias = "ramBoostTier", default)]
+    pub ram_boost_tier: Option<String>,
+    #[serde(alias = "secondaryCpuRpcPort", default)]
+    pub secondary_cpu_rpc_port: Option<u16>,
+    #[serde(alias = "secondaryCpuSafeCapMb", default)]
+    pub secondary_cpu_safe_cap_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct VerifiedWorkerRecord {
     pub node: LiveNodeInput,
+    pub backend_type: Option<String>,
     pub last_seen: Instant,
+    pub last_bw_probe: Instant,
 }
 
 #[derive(Clone)]
@@ -129,7 +149,21 @@ impl WorkerRegistry {
 
         let browser_worker = req.worker_kind.as_deref() == Some("browser")
             || req.os_type.eq_ignore_ascii_case("webgpu");
-        let (frame, link) = if browser_worker {
+        let cached_bw = {
+            let map = self.inner.read().await;
+            map.get(req.id.trim()).and_then(|rec| {
+                if rec.node.ip == req.ip
+                    && rec.node.rpc_port == port
+                    && rec.last_bw_probe.elapsed().as_secs() < BANDWIDTH_PROBE_INTERVAL_SECS
+                {
+                    Some((rec.node.bandwidth_mbps, rec.last_bw_probe))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let (frame, link, bw_probe_ts) = if browser_worker {
             (
                 GgufHandshakeFrame {
                     rpc_version: 0,
@@ -145,14 +179,51 @@ impl WorkerRegistry {
                     bandwidth_mbps: req.link_bandwidth_mbps.unwrap_or(0.0),
                     pkt_loss_pct: 0.0,
                 },
+                Instant::now(),
             )
+        } else if let Some((cached_bw_mbps, prev_bw_ts)) = cached_bw {
+            let secret = self.cluster_secret.clone();
+            let probe_res = tokio::task::spawn_blocking(move || {
+                probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000)).or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(250));
+                    probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000))
+                })
+            })
+            .await
+            .map_err(|e| format!("Handshake task panicked: {}", e))?;
+            match probe_res {
+                Ok((frame, rtt_ms)) => (
+                    frame,
+                    LinkQuality {
+                        rtt_ms,
+                        rtt_p95_ms: rtt_ms,
+                        bandwidth_mbps: cached_bw_mbps,
+                        pkt_loss_pct: 0.0,
+                    },
+                    prev_bw_ts,
+                ),
+                Err(_) => {
+                    // An already-verified worker sent a valid HTTP heartbeat while its reverse
+                    // TCP probe was transiently busy (e.g. Wi-Fi DTIM sleep or brief RPC restart).
+                    // Refresh last_seen so it does not flicker out of the cluster.
+                    let mut map = self.inner.write().await;
+                    if let Some(rec) = map.get_mut(req.id.trim()) {
+                        if rec.node.ip == req.ip && rec.node.rpc_port == port {
+                            rec.last_seen = Instant::now();
+                            return Ok(rec.node.clone());
+                        }
+                    }
+                    return Err("Worker handshake probe timed out".to_string());
+                }
+            }
         } else {
             let secret = self.cluster_secret.clone();
             tokio::task::spawn_blocking(move || {
-                probe_worker_link_quality(sock_addr, &secret, Duration::from_millis(1800))
+                probe_worker_link_quality(sock_addr, &secret, Duration::from_millis(3000))
             })
             .await
-            .map_err(|e| format!("Handshake task panicked: {}", e))??
+            .map_err(|e| format!("Handshake task panicked: {}", e))?
+            .map(|(frame, link)| (frame, link, Instant::now()))?
         };
 
         let os = match req.os_type.to_ascii_lowercase().as_str() {
@@ -190,6 +261,7 @@ impl WorkerRegistry {
             opcode_ready
         };
 
+        let req_is_loopback = is_loopback(&req.ip);
         let node = LiveNodeInput {
             node_id: req.id.clone(),
             label: req.label,
@@ -246,6 +318,18 @@ impl WorkerRegistry {
             native_rpc_ready,
             ggml_rpc_port: if native_rpc_ready { ggml_port } else { None },
             heartbeat_age_s: 0,
+            local_gpus: Vec::new(),
+            swap_total_mb: req.swap_total_mb.unwrap_or(0.0).max(0.0),
+            swap_free_mb: req.swap_free_mb.unwrap_or(0.0).max(0.0),
+            ram_boost_bonus_mb: req.ram_boost_bonus_mb.unwrap_or(0.0).max(0.0),
+            ram_boost_enabled: req.ram_boost_enabled.unwrap_or(false),
+            ram_boost_tier: req.ram_boost_tier.filter(|s| !s.trim().is_empty()),
+            secondary_cpu_rpc_port: if native_rpc_ready && !req_is_loopback {
+                req.secondary_cpu_rpc_port.filter(|&p| p > 0)
+            } else {
+                None
+            },
+            secondary_cpu_safe_cap_mb: req.secondary_cpu_safe_cap_mb.unwrap_or(0.0).max(0.0),
         };
 
         let worker_id = req.id.trim();
@@ -271,7 +355,9 @@ impl WorkerRegistry {
             worker_id.to_string(),
             VerifiedWorkerRecord {
                 node: node.clone(),
+                backend_type: req.backend_type.filter(|s| !s.trim().is_empty()),
                 last_seen: Instant::now(),
+                last_bw_probe: bw_probe_ts,
             },
         );
         Ok(node)
@@ -283,8 +369,17 @@ impl WorkerRegistry {
         map.remove(node_id).is_some()
     }
 
-    /// Returns ONLY verified ONLINE workers whose heartbeat age < 30s (evicting stale entries).
+    /// Returns verified workers whose heartbeat age < WORKER_TTL_SECS (75s), evicting stale entries.
     pub async fn active_verified_workers(&self) -> Vec<LiveNodeInput> {
+        self.active_verified_workers_with_meta()
+            .await
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// Returns verified workers together with optional backend_type metadata.
+    pub async fn active_verified_workers_with_meta(&self) -> Vec<(LiveNodeInput, Option<String>)> {
         let now = Instant::now();
         let mut map = self.inner.write().await;
         map.retain(|_, rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS);
@@ -292,7 +387,7 @@ impl WorkerRegistry {
             .map(|rec| {
                 let mut n = rec.node.clone();
                 n.heartbeat_age_s = now.duration_since(rec.last_seen).as_secs();
-                n
+                (n, rec.backend_type.clone())
             })
             .collect()
     }

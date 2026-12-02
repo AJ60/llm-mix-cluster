@@ -200,10 +200,14 @@ pub fn probe_linux_hardware() -> HostHardwareSnapshot {
         .trim()
         .to_string();
 
+    let local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
     let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) =
         match probe_nvidia_gpu() {
             Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
-            None => (None, 0.0, 0.0, 0.0, 0.0),
+            None => match local_gpus.first() {
+                Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
+                None => (None, 0.0, 0.0, 0.0, 0.0),
+            },
         };
 
     HostHardwareSnapshot {
@@ -215,6 +219,7 @@ pub fn probe_linux_hardware() -> HostHardwareSnapshot {
         vram_total_mb,
         vram_free_mb,
         gpu_name,
+        local_gpus,
         cpu_cores,
         big_cores,
         cpu_temp_c,

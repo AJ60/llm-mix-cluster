@@ -308,6 +308,14 @@ data class DeviceTelemetryState(
     val totalRamMb: Long = 0L,
     val availableRamMb: Long = 0L,
     val safeCapMb: Long = 0L,
+    val swapTotalMb: Long = 0L,
+    val swapFreeMb: Long = 0L,
+    val ramBoostBonusMb: Long = 0L,
+    val ramBoostEnabled: Boolean = true,
+    val ramBoostTier: String = "None",
+    val dualGpuCpuEnabled: Boolean = true,
+    val secondaryCpuRpcPort: Int = 0,
+    val secondaryCpuSafeCapMb: Long = 0L,
     val bigCoreCount: Int = 4,
     val totalCoreCount: Int = Runtime.getRuntime().availableProcessors(),
     val threadOverride: Int = 0,
@@ -605,6 +613,45 @@ class RpcService : Service(), ComponentCallbacks2 {
             }
         }
 
+        fun currentPairedApiToken(): String? = activeService?.pairedApiToken
+
+        fun setRamBoostEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
+                .putBoolean("ram_boost_enabled", enabled)
+                .apply()
+            val mem = HardwareProbe.readProcMemInfo()
+            val bonus = if (enabled) mem.ramBoostBonusMb else 0L
+            _telemetry.update {
+                it.copy(
+                    ramBoostEnabled = enabled,
+                    swapTotalMb = mem.swapTotalMb,
+                    swapFreeMb = mem.swapFreeMb,
+                    ramBoostTier = mem.ramBoostTier,
+                    ramBoostBonusMb = bonus
+                )
+            }
+            appendLog(
+                if (enabled) "RAM-Boost (${mem.ramBoostTier}) enabled (+${bonus} MB safe extended pool)"
+                else "RAM-Boost disabled — using strictly physical RAM cap"
+            )
+            activeService?.let { svc ->
+                svc.lastPairedMasterHostPort?.let { master ->
+                    svc.notifyMasterViaUdpOrHttp(master, _telemetry.value.usbLoopbackOnly)
+                }
+            }
+        }
+
+        fun setDualGpuCpuEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
+                .putBoolean("dual_gpu_cpu_enabled", enabled)
+                .apply()
+            _telemetry.update { it.copy(dualGpuCpuEnabled = enabled) }
+            appendLog(
+                if (enabled) "Dual Worker GPU + CPU sharing enabled"
+                else "Dual Worker GPU + CPU sharing disabled — single primary backend only"
+            )
+        }
+
         fun logEngineEvent(message: String) {
             appendLog(message)
         }
@@ -709,6 +756,19 @@ class RpcService : Service(), ComponentCallbacks2 {
             return Triple(hostPort, "clusterd-default-hmac-key", isUsb)
         }
 
+        fun parseQrApiToken(raw: String): String? {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("clusterd://", ignoreCase = true)) return null
+            val query = trimmed.substringAfter("?", "")
+            for (part in query.split("&")) {
+                val kv = part.split("=", limit = 2)
+                if (kv.size == 2 && (kv[0].equals("apiToken", ignoreCase = true) || kv[0].equals("api_token", ignoreCase = true))) {
+                    return kv[1].trim().takeIf { it.isNotEmpty() }
+                }
+            }
+            return null
+        }
+
         /**
          * Explicit RpcService startup probe & backend selector:
          * - Probes `VK_KHR_16bit_storage`, `storageBuffer16BitAccess`, `maxPushConstantsSize`,
@@ -810,6 +870,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                     totalRamMb = mem.totalMb,
                     availableRamMb = mem.availableMb,
                     safeCapMb = lbDecision.safeRamCapMb,
+                    swapTotalMb = mem.swapTotalMb,
+                    swapFreeMb = mem.swapFreeMb,
+                    ramBoostTier = mem.ramBoostTier,
+                    ramBoostBonusMb = if (current.ramBoostEnabled) mem.ramBoostBonusMb else 0L,
                     bigCoreCount = cores,
                     totalCoreCount = cpu.totalCoreCount,
                     cpuFeatures = cpu.featuresSummary,
@@ -878,12 +942,16 @@ class RpcService : Service(), ComponentCallbacks2 {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var pipelineInitJob: Job? = null
     private var rpcServerJob: Job? = null
     private var heartbeatJob: Job? = null
     @Volatile private var forceEmbeddedRpc: Boolean = false
     @Volatile private var rpcPortOverride: Int = 0
     @Volatile private var ggmlRpcOpcodeReady: Boolean = false
     @Volatile private var ggmlRpcPort: Int = 0
+    @Volatile private var secondaryCpuProcess: Process? = null
+    @Volatile private var secondaryCpuGgmlPort: Int = 0
+    @Volatile private var secondaryCpuSafeCapMb: Long = 0L
 
     private fun effectiveRpcPort(): Int =
         if (rpcPortOverride in 1..65535) rpcPortOverride else DEFAULT_RPC_PORT
@@ -937,10 +1005,49 @@ class RpcService : Service(), ComponentCallbacks2 {
 
     private fun buildDeviceWorkerId(): String = workerIdentity().first
 
+    @Volatile
+    private var pairedApiToken: String? = null
+
+    private fun savePairingPrefs(masterHostPort: String?, apiToken: String?, usbOnly: Boolean) {
+        getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
+            .putString("paired_master", masterHostPort ?: "")
+            .putString("paired_api_token", apiToken ?: "")
+            .putBoolean("usb_loopback_only", usbOnly)
+            .apply()
+    }
+
+    private fun loadPairingPrefs() {
+        val prefs = getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
+        val savedMaster = prefs.getString("paired_master", null)?.takeIf { it.isNotBlank() }
+        val savedToken = prefs.getString("paired_api_token", null)?.takeIf { it.isNotBlank() }
+        if (savedMaster != null && lastPairedMasterHostPort == null) {
+            lastPairedMasterHostPort = savedMaster
+        }
+        if (savedToken != null && pairedApiToken == null) {
+            pairedApiToken = savedToken
+        }
+        val ramBoostEnabled = prefs.getBoolean("ram_boost_enabled", true)
+        val dualGpuCpuEnabled = prefs.getBoolean("dual_gpu_cpu_enabled", true)
+        val mem = HardwareProbe.readProcMemInfo()
+        _telemetry.update {
+            it.copy(
+                usbLoopbackOnly = if (prefs.contains("usb_loopback_only")) prefs.getBoolean("usb_loopback_only", true) else it.usbLoopbackOnly,
+                pairedMasterAddress = savedMaster ?: it.pairedMasterAddress,
+                ramBoostEnabled = ramBoostEnabled,
+                dualGpuCpuEnabled = dualGpuCpuEnabled,
+                swapTotalMb = mem.swapTotalMb,
+                swapFreeMb = mem.swapFreeMb,
+                ramBoostTier = mem.ramBoostTier,
+                ramBoostBonusMb = if (ramBoostEnabled) mem.ramBoostBonusMb else 0L
+            )
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         activeService = this
         createNotificationChannel()
+        loadPairingPrefs()
         _telemetry.update { it.copy(workerId = buildDeviceWorkerId()) }
         val (activeBin, nativeDir) = resolveNativeRpcBinary()
         val startupLibDir = activeBin?.parentFile?.absolutePath ?: nativeDir
@@ -1004,10 +1111,21 @@ class RpcService : Service(), ComponentCallbacks2 {
                         "Switched bind policy to Wi-Fi Proxy with HMAC cluster_secret enforcement (:50055)"
                     }
                 )
-                if (wasRunning) {
+                savePairingPrefs(lastPairedMasterHostPort, pairedApiToken, usbOnly)
+                val targetMaster = lastPairedMasterHostPort
+                if (!usbOnly && (targetMaster == null || targetMaster.startsWith("127.0.0.1"))) {
+                    startForegroundSafely()
+                    autoDetectMasterNode(forceWifi = true)
+                } else if (wasRunning) {
                     launchNativeOrEmbeddedRpcServer(usbOnly, secret)
-                    lastPairedMasterHostPort?.let { master ->
+                    targetMaster?.let { master ->
                         startMasterHeartbeatLoop(master, usbOnly)
+                    }
+                } else if (!usbOnly) {
+                    startForegroundSafely()
+                    startWorkerPipeline(usbOnly = false, clusterSecret = secret)
+                    if (targetMaster != null && !targetMaster.startsWith("127.0.0.1")) {
+                        startMasterHeartbeatLoop(targetMaster, false)
                     }
                 }
                 return START_STICKY
@@ -1016,7 +1134,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val rawQr = intent.getStringExtra(EXTRA_QR_URI).orEmpty()
                 val parsed = parseQrPairingPayload(rawQr)
                 if (parsed != null) {
+                    pairedApiToken = parseQrApiToken(rawQr) ?: pairedApiToken
                     val (masterAddr, secret, isUsb) = parsed
+                    lastPairedMasterHostPort = masterAddr
+                    savePairingPrefs(masterAddr, pairedApiToken, isUsb)
                     _telemetry.update {
                         it.copy(
                             pairedMasterAddress = masterAddr,
@@ -1044,7 +1165,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             }
             ACTION_AUTO_DETECT_MASTER -> {
                 startForegroundSafely()
-                autoDetectMasterNode()
+                autoDetectMasterNode(forceWifi = !_telemetry.value.usbLoopbackOnly)
                 return START_STICKY
             }
             else -> {
@@ -1057,6 +1178,14 @@ class RpcService : Service(), ComponentCallbacks2 {
 
                 startForegroundSafely()
                 startWorkerPipeline(usbOnly = usbOnly, clusterSecret = secret)
+                val targetMaster = lastPairedMasterHostPort
+                if (targetMaster != null && (usbOnly || !targetMaster.startsWith("127.0.0.1"))) {
+                    startMasterHeartbeatLoop(targetMaster, usbOnly)
+                } else if (usbOnly) {
+                    startMasterHeartbeatLoop("127.0.0.1:3000", true)
+                } else {
+                    autoDetectMasterNode()
+                }
                 return START_STICKY
             }
         }
@@ -1109,6 +1238,7 @@ class RpcService : Service(), ComponentCallbacks2 {
     }
 
     private fun startWorkerPipeline(usbOnly: Boolean, clusterSecret: String) {
+        pipelineInitJob?.cancel()
         _telemetry.update {
             it.copy(
                 workerState = WorkerRunState.PROBING,
@@ -1118,51 +1248,55 @@ class RpcService : Service(), ComponentCallbacks2 {
             )
         }
 
-        // Stage 1: Explicit startup probe for VK_KHR_16bit_storage, driver stability, RAM, and thermal state.
-        val (activeBin, nativeDir) = resolveNativeRpcBinary()
-        val startupLibDir = activeBin?.parentFile?.absolutePath ?: nativeDir
-        val startupProbe = initializeStartupBackend(
-            context = this,
-            nativeBinary = activeBin,
-            libDir = "$startupLibDir:$nativeDir",
-            forceRefresh = true
-        )
-        if (!_telemetry.value.calibration.isCalibrated) {
-            val profile = NodeAutoCalibrator.runCalibration(
-                context = this,
-                preProbedVk = startupProbe.vulkan
+        pipelineInitJob = serviceScope.launch(Dispatchers.IO) {
+            // Stage 1: Explicit startup probe for VK_KHR_16bit_storage, driver stability, RAM, and thermal state.
+            val (activeBin, nativeDir) = resolveNativeRpcBinary()
+            val startupLibDir = activeBin?.parentFile?.absolutePath ?: nativeDir
+            val startupProbe = initializeStartupBackend(
+                context = this@RpcService,
+                nativeBinary = activeBin,
+                libDir = "$startupLibDir:$nativeDir",
+                forceRefresh = true
             )
-            _telemetry.update { state ->
-                val override = state.threadOverride
-                val cores = if (override > 0) {
-                    override.coerceIn(1, max(1, state.totalCoreCount))
-                } else {
-                    profile.recommendedThreads
+            if (!isActive) return@launch
+            if (!_telemetry.value.calibration.isCalibrated) {
+                val profile = NodeAutoCalibrator.runCalibration(
+                    context = this@RpcService,
+                    preProbedVk = startupProbe.vulkan
+                )
+                _telemetry.update { state ->
+                    val override = state.threadOverride
+                    val cores = if (override > 0) {
+                        override.coerceIn(1, max(1, state.totalCoreCount))
+                    } else {
+                        profile.recommendedThreads
+                    }
+                    val ramCap = if (state.safeRamPercentOverride in 25..50 && state.totalRamMb > 0L) {
+                        max(256L, (state.totalRamMb * state.safeRamPercentOverride) / 100L)
+                    } else {
+                        profile.recommendedSafeRamMb
+                    }
+                    state.copy(
+                        calibration = profile,
+                        safeCapMb = ramCap,
+                        bigCoreCount = cores
+                    )
                 }
-                val ramCap = if (state.safeRamPercentOverride in 25..50 && state.totalRamMb > 0L) {
-                    max(256L, (state.totalRamMb * state.safeRamPercentOverride) / 100L)
-                } else {
-                    profile.recommendedSafeRamMb
-                }
-                state.copy(
-                    calibration = profile,
-                    safeCapMb = ramCap,
-                    bigCoreCount = cores
+                appendLog(
+                    "Auto-Calibrated: ${profile.tierLabel} (Score ${profile.performanceScore}/100, " +
+                        "SafeRAM=${profile.recommendedSafeRamMb}MB, Threads=${profile.recommendedThreads}, ${profile.benchmarkDurationMs}ms)"
                 )
             }
+            if (!isActive) return@launch
+            val snap = _telemetry.value
             appendLog(
-                "Auto-Calibrated: ${profile.tierLabel} (Score ${profile.performanceScore}/100, " +
-                    "SafeRAM=${profile.recommendedSafeRamMb}MB, Threads=${profile.recommendedThreads}, ${profile.benchmarkDurationMs}ms)"
+                "RAM Guard: MemTotal=${snap.totalRamMb}MB, MemAvail=${snap.availableRamMb}MB -> Calibrated SafeCap=${snap.safeCapMb}MB (<=50%)"
             )
-        }
-        val snap = _telemetry.value
-        appendLog(
-            "RAM Guard: MemTotal=${snap.totalRamMb}MB, MemAvail=${snap.availableRamMb}MB -> Calibrated SafeCap=${snap.safeCapMb}MB (<=50%)"
-        )
 
-        // Stage 2: Launch native RPC server with verified Vulkan 1.2+ / FP16 or immediate multi-threaded ARM NEON fallback.
-        launchNativeOrEmbeddedRpcServer(usbOnly, clusterSecret, preProbedStartup = startupProbe)
-        startSafetyTelemetryMonitor()
+            // Stage 2: Launch native RPC server with verified Vulkan 1.1+ / FP16 or immediate multi-threaded ARM NEON fallback.
+            launchNativeOrEmbeddedRpcServer(usbOnly, clusterSecret, preProbedStartup = startupProbe)
+            startSafetyTelemetryMonitor()
+        }
     }
 
     private fun isPortFree(port: Int): Boolean {
@@ -1181,6 +1315,10 @@ class RpcService : Service(), ComponentCallbacks2 {
         rpcServerJob?.cancel()
         runCatching { serverSocket?.close() }
         runCatching { nativeProcess?.destroyForcibly() }
+        runCatching { secondaryCpuProcess?.destroyForcibly() }
+        secondaryCpuProcess = null
+        secondaryCpuGgmlPort = 0
+        secondaryCpuSafeCapMb = 0L
         runCatching {
             File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_${effectiveRpcPort() + 1000}").delete()
         }
@@ -1190,12 +1328,13 @@ class RpcService : Service(), ComponentCallbacks2 {
 
         rpcServerJob = serviceScope.launch(Dispatchers.IO) {
             val cacheDir = TensorCacheManager.getCacheDir(applicationContext)
-            val chosenPort = effectiveRpcPort()
+            var chosenPort = effectiveRpcPort()
 
-            // If port is already bound (e.g. orphan process or background daemon), check if it's alive
+            // If port is already bound (e.g. orphan process or system daemon), check if it's a live Silica RPC server
             if (!isPortFree(chosenPort)) {
                 val isRpcAlive = try {
                     Socket().use { s ->
+                        s.soTimeout = 600
                         s.connect(InetSocketAddress("127.0.0.1", chosenPort), 400)
                         val hello = ByteArray(33)
                         hello[0] = 14
@@ -1204,8 +1343,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         s.outputStream.flush()
                         // Read handshake reply before closing to prevent Expected HELLO log spam
                         val resp = ByteArray(8)
-                        s.inputStream.read(resp)
-                        true
+                        s.inputStream.read(resp) > 0
                     }
                 } catch (_: Exception) { false }
 
@@ -1223,6 +1361,23 @@ class RpcService : Service(), ComponentCallbacks2 {
                         delay(2500L)
                     }
                     if (!isActive) return@launch
+                } else {
+                    val fallbackPort = ((chosenPort + 1)..(chosenPort + 30)).firstOrNull { candidate ->
+                        isPortFree(candidate) && isPortFree(candidate + 1000)
+                    }
+                    if (fallbackPort != null) {
+                        appendLog("Port $chosenPort is occupied by another process — switching RPC listener to free port $fallbackPort.")
+                        rpcPortOverride = fallbackPort
+                        chosenPort = fallbackPort
+                        _telemetry.update {
+                            it.copy(
+                                bindAddress = "$hostIp:$chosenPort",
+                                pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort&secret=${it.clusterSecret}"
+                            )
+                        }
+                    } else {
+                        appendLog("Port $chosenPort is occupied and no fallback port in ${chosenPort + 1}..${chosenPort + 30} is free.")
+                    }
                 }
             }
 
@@ -1402,6 +1557,47 @@ class RpcService : Service(), ComponentCallbacks2 {
                         proc = pb.start()
                         nativeProcess = proc
 
+                        // Optional dual GPU + CPU RPC worker when device has Vulkan GPU + sufficient RAM/RAM-Boost & thermals
+                        runCatching { secondaryCpuProcess?.destroyForcibly() }
+                        secondaryCpuProcess = null
+                        secondaryCpuGgmlPort = 0
+                        secondaryCpuSafeCapMb = 0L
+                        val boostBonus = if (currentSnap.ramBoostEnabled) liveMem.ramBoostBonusMb else 0L
+                        val effectiveTotalPool = liveMem.totalMb + boostBonus
+                        if (useGpu &&
+                            currentSnap.dualGpuCpuEnabled &&
+                            BuildConfig.SILICA_GGML_RPC &&
+                            effectiveTotalPool >= 5000L &&
+                            currentSnap.totalCoreCount >= 6 &&
+                            liveThermal.tempCelsius < 40.0f
+                        ) {
+                            val cpuCtrlPort = ((chosenPort + 1)..(chosenPort + 25)).firstOrNull { cand ->
+                                cand != chosenPort && isPortFree(cand) && isPortFree(cand + 1000)
+                            }
+                            if (cpuCtrlPort != null) {
+                                val cpuGgmlPort = cpuCtrlPort + 1000
+                                val cpuThreads = min(4, max(2, currentSnap.bigCoreCount / 2 + 1))
+                                val cpuCapMb = ((loadDecision.safeRamCapMb + boostBonus) * 35L) / 100L
+                                val cpuCmd = "export LD_LIBRARY_PATH=\"${activeBin.parentFile?.absolutePath ?: nativeDir}:$nativeDir\"; " +
+                                    "export XDG_CACHE_HOME=\"${cacheDir.absolutePath}\"; export HOME=\"${cacheDir.absolutePath}\"; " +
+                                    "export OMP_NUM_THREADS=$cpuThreads; export GGML_NUM_THREADS=$cpuThreads; " +
+                                    "export SILICA_FORCE_CPU=1; export SILICA_GPU_BACKEND_DISABLED=1; export GGML_VK_VISIBLE_DEVICES=; " +
+                                    "exec \"${activeBin.absolutePath}\" -H $hostIp -p $cpuCtrlPort --ggml-rpc-port $cpuGgmlPort -d CPU --disable-gpu -t $cpuThreads"
+                                val cpuPb = ProcessBuilder("/system/bin/sh", "-c", cpuCmd)
+                                cpuPb.directory(cacheDir)
+                                cpuPb.environment()["SILICA_CLUSTER_SECRET"] = currentSnap.clusterSecret
+                                cpuPb.environment()["SILICA_SAFE_CAP_MB"] = cpuCapMb.toString()
+                                cpuPb.environment()["SILICA_FORCE_CPU"] = "1"
+                                val cpuProc = runCatching { cpuPb.start() }.getOrNull()
+                                if (cpuProc != null) {
+                                    secondaryCpuProcess = cpuProc
+                                    secondaryCpuGgmlPort = cpuGgmlPort
+                                    secondaryCpuSafeCapMb = cpuCapMb
+                                    appendLog("[dual-rpc] Spawned secondary CPU worker on $hostIp:$cpuCtrlPort (ggml=$cpuGgmlPort, threads=$cpuThreads, cap=${cpuCapMb}MB)")
+                                }
+                            }
+                        }
+
                         _telemetry.update {
                             it.copy(
                                 bindAddress = "$hostIp:$chosenPort",
@@ -1410,6 +1606,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 totalRamMb = liveMem.totalMb,
                                 availableRamMb = liveMem.availableMb,
                                 safeCapMb = loadDecision.safeRamCapMb,
+                                swapTotalMb = liveMem.swapTotalMb,
+                                swapFreeMb = liveMem.swapFreeMb,
+                                ramBoostTier = liveMem.ramBoostTier,
+                                ramBoostBonusMb = boostBonus,
+                                secondaryCpuRpcPort = secondaryCpuGgmlPort,
+                                secondaryCpuSafeCapMb = secondaryCpuSafeCapMb,
                                 thermalScalingTier = loadDecision.tier,
                                 targetContextTokens = loadDecision.contextWindowTokens,
                                 loadAllocationScale = loadDecision.loadAllocationScale,
@@ -1467,7 +1669,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         nativeProcess = null
 
                         // Seamless, zero-delay fallback to the optimized ARM NEON CPU execution path
-                        val fatalCrashSignal = useGpu && exitCode > 128 && exitCode != 143
+                        val fatalCrashSignal = useGpu && exitCode > 128 && exitCode != 143 && runtimeMs < 15_000L
                         val fastVulkanCrash = useGpu && exitCode != 0 && exitCode != 143 && runtimeMs < 4000L
                         if (useGpu && (vulkanRuntimeFailureDetected.get() || fatalCrashSignal || fastVulkanCrash) && isActive) {
                             val failReason = "runtime=${runtimeMs}ms exit=$exitCode"
@@ -1529,6 +1731,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                         runCatching {
                             if (proc?.isAlive == true) proc.destroyForcibly()
                         }
+                        runCatching { secondaryCpuProcess?.destroyForcibly() }
+                        secondaryCpuProcess = null
+                        secondaryCpuGgmlPort = 0
+                        secondaryCpuSafeCapMb = 0L
                     }
                 }
             } else {
@@ -1871,6 +2077,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                             totalRamMb = mem.totalMb,
                             availableRamMb = mem.availableMb,
                             safeCapMb = decision.safeRamCapMb,
+                            swapTotalMb = mem.swapTotalMb,
+                            swapFreeMb = mem.swapFreeMb,
+                            ramBoostTier = mem.ramBoostTier,
+                            ramBoostBonusMb = if (it.ramBoostEnabled) mem.ramBoostBonusMb else 0L,
                             batteryPercent = bat.levelPercent,
                             isPluggedIn = bat.isPlugged,
                             temperatureCelsius = bat.tempCelsius,
@@ -1914,6 +2124,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                         totalRamMb = mem.totalMb,
                         availableRamMb = mem.availableMb,
                         safeCapMb = decision.safeRamCapMb,
+                        swapTotalMb = mem.swapTotalMb,
+                        swapFreeMb = mem.swapFreeMb,
+                        ramBoostTier = mem.ramBoostTier,
+                        ramBoostBonusMb = if (it.ramBoostEnabled) mem.ramBoostBonusMb else 0L,
                         batteryPercent = bat.levelPercent,
                         isPluggedIn = bat.isPlugged,
                         temperatureCelsius = bat.tempCelsius,
@@ -2007,14 +2221,28 @@ class RpcService : Service(), ComponentCallbacks2 {
      * Step 3: Registers with the Master via both UDP `CLUSTERD_REGISTER:50055` and HTTP
      *         `POST /api/nodes/add` fallback so the Master's handshake succeeds immediately.
      */
-    private fun autoDetectMasterNode() {
+    private fun autoDetectMasterNode(forceWifi: Boolean = false) {
         _telemetry.update { it.copy(isScanningMaster = true) }
-        appendLog("Auto-Detecting Master Node on Wi-Fi LAN (UDP :50050 + HTTP /24 beacon) & USB ADB...")
+        appendLog(
+            if (forceWifi) "Auto-Detecting Master Node on Wi-Fi LAN (UDP :50050 + HTTP /24 beacon)..."
+            else "Auto-Detecting Master Node on Wi-Fi LAN (UDP :50050 + HTTP /24 beacon) & USB ADB..."
+        )
 
         serviceScope.launch {
             var discoveredMaster: String? = null
             var discoveredSecret = _telemetry.value.clusterSecret
-            var useUsb = true
+            var useUsb = !forceWifi
+
+            // Fast-path: probe previously paired LAN Master IP before scanning the subnet
+            val prevMaster = lastPairedMasterHostPort?.takeIf { it.isNotBlank() && !it.startsWith("127.0.0.1") }
+            if (prevMaster != null) {
+                val prevHit = probeSingleBeacon(prevMaster)
+                if (prevHit != null) {
+                    discoveredMaster = prevHit.first
+                    if (prevHit.second.isNotBlank()) discoveredSecret = prevHit.second
+                    useUsb = false
+                }
+            }
 
             // Acquire WifiManager.MulticastLock so OEM Wi-Fi power savers do not drop UDP broadcast replies
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -2081,17 +2309,20 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
             }
 
-            val loopbackMaster = probeLoopbackMaster()
-            if (loopbackMaster != null) {
-                discoveredMaster = loopbackMaster.first
-                if (loopbackMaster.second.isNotBlank()) discoveredSecret = loopbackMaster.second
-                useUsb = true
-                appendLog("Preferring ADB loopback master at ${loopbackMaster.first}")
+            if (!forceWifi) {
+                val loopbackMaster = probeLoopbackMaster()
+                if (loopbackMaster != null) {
+                    discoveredMaster = loopbackMaster.first
+                    if (loopbackMaster.second.isNotBlank()) discoveredSecret = loopbackMaster.second
+                    useUsb = true
+                    appendLog("Preferring ADB loopback master at ${loopbackMaster.first}")
+                }
             }
 
             if (discoveredMaster != null) {
                 val master = discoveredMaster!!
                 lastPairedMasterHostPort = master
+                savePairingPrefs(master, pairedApiToken, useUsb)
                 _telemetry.update {
                     it.copy(
                         isScanningMaster = false,
@@ -2102,11 +2333,22 @@ class RpcService : Service(), ComponentCallbacks2 {
                         pairingQrPayload = "clusterd://pair?master=$master&rpc=${effectiveRpcPort()}&secret=$discoveredSecret"
                     )
                 }
-                appendLog("Auto-Detected Master at $master! Binding TCP :50055 before registering.")
+                appendLog("Auto-Detected Master at $master! Binding TCP :${effectiveRpcPort()} before registering.")
                 startWorkerPipeline(usbOnly = useUsb, clusterSecret = discoveredSecret)
                 delay(200L)
                 notifyMasterViaUdpOrHttp(master, useUsb)
                 startMasterHeartbeatLoop(master, useUsb)
+            } else if (forceWifi) {
+                _telemetry.update {
+                    it.copy(
+                        isScanningMaster = false,
+                        pairedMasterAddress = "Not paired on Wi-Fi LAN",
+                        usbLoopbackOnly = false,
+                        bindAddress = "0.0.0.0:${effectiveRpcPort()}"
+                    )
+                }
+                appendLog("No Master found on Wi-Fi LAN — verify PC & phone are on the same subnet or scan QR.")
+                startWorkerPipeline(usbOnly = false, clusterSecret = discoveredSecret)
             } else {
                 // Default to plug-and-play USB ADB loopback & Wi-Fi LAN (:50055) so both work out of the box
                 lastPairedMasterHostPort = "127.0.0.1:3000"
@@ -2145,27 +2387,51 @@ class RpcService : Service(), ComponentCallbacks2 {
         }.getOrNull()
     }
 
+    private suspend fun probeSingleBeacon(hostPort: String): Pair<String, String>? {
+        val normalized = if (hostPort.contains(":")) hostPort else "$hostPort:3000"
+        return runCatching {
+            val conn = (java.net.URL("http://$normalized/api/cluster/beacon").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 600
+                readTimeout = 800
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    val json = org.json.JSONObject(text)
+                    val port = json.optInt("port", 3000)
+                    val host = normalized.substringBefore(":")
+                    "$host:$port" to json.optString("secret", "")
+                } else null
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
     private suspend fun probeSubnetHttpBeaconFallback(): Pair<String, String>? {
         val localIp = detectLocalLanIpv4()
-        val candidates = mutableListOf("127.0.0.1", "10.0.2.2")
+        val candidates = mutableListOf<String>()
         val parts = localIp.split(".")
         if (parts.size == 4 && localIp != "127.0.0.1") {
             val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
             val selfOctet = parts[3].toIntOrNull() ?: -1
-            // Probe common gateway & DHCP host octets quickly in parallel batches
-            val priorityOctets = (listOf(1, 2, 10, 20, 50, 100, 101, 102, 103, 104, 105, 110, 120, 150, 200, 254) +
-                (1..64).toList()).distinct().filter { it != selfOctet }
+            // Prioritize common host/DHCP octets, then sweep the full /24 (1..254)
+            val priorityOctets = (listOf(1, 2, 10, 11, 12, 20, 50, 100, 101, 102, 103, 104, 105, 110, 120, 150, 200, 254) +
+                (1..254).toList()).distinct().filter { it != selfOctet }
             priorityOctets.forEach { oct -> candidates.add("$prefix.$oct") }
+        } else {
+            candidates.addAll(listOf("127.0.0.1", "10.0.2.2"))
         }
 
-        for (batch in candidates.chunked(16)) {
+        for (batch in candidates.chunked(32)) {
             val hits = batch.map { host ->
                 serviceScope.async {
                     runCatching {
                         val conn = (java.net.URL("http://$host:3000/api/cluster/beacon").openConnection() as java.net.HttpURLConnection).apply {
                             requestMethod = "GET"
-                            connectTimeout = 280
-                            readTimeout = 350
+                            connectTimeout = 550
+                            readTimeout = 800
                         }
                         try {
                             if (conn.responseCode in 200..299) {
@@ -2190,10 +2456,9 @@ class RpcService : Service(), ComponentCallbacks2 {
         heartbeatJob?.cancel()
         heartbeatJob = serviceScope.launch {
             while (isActive) {
-                // Keep a wide margin under the master's 30s worker TTL; the
-                // register path also performs a v10 handshake + BWPR probe.
-                delay(8000L)
-                    notifyMasterViaUdpOrHttp(masterHostPort, isUsb)
+                // Keep a wide margin under the master's 75s worker TTL (25s reconnecting threshold).
+                delay(5000L)
+                notifyMasterViaUdpOrHttp(masterHostPort, isUsb)
             }
         }
     }
@@ -2220,6 +2485,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                         readTimeout = 800
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
+                        pairedApiToken?.takeIf { it.isNotBlank() }?.let { tok ->
+                            setRequestProperty("Authorization", "Bearer $tok")
+                        }
                     }
                     try {
                         conn.outputStream.use { it.write(payload) }
@@ -2322,6 +2590,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("storageFreeMb", storageStats.availableBytes / (1024L * 1024L))
                     put("cpuUsagePct", HardwareProbe.readCpuUsagePct())
                     put("gpuUsagePct", 0.0)
+                    put(
+                        "backendType",
+                        if (vkReady) "Vulkan0 (${curTel.activeBackend.label})"
+                        else curTel.activeBackend.label
+                    )
+                    put("vramTotalMb", if (vkReady) curTel.totalRamMb.toDouble() else 0.0)
+                    put("vramFreeMb", if (vkReady) curTel.availableRamMb.toDouble() else 0.0)
                     put("linkType", if (isUsb || lanAdvertiseIp == "127.0.0.1") "USB-C Tunnel" else "Wi-Fi LAN")
                     val nativeRpcOpcodeReady = isNativeRpcRunning &&
                         BuildConfig.SILICA_GGML_RPC &&
@@ -2331,6 +2606,19 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("ggmlRpcOpcodeReady", if (nativeRpcOpcodeReady) true else false)
                     if (nativeRpcOpcodeReady && ggmlRpcPort in 1..65535) {
                         put("ggmlRpcPort", ggmlRpcPort)
+                    }
+                    put("swapTotalMb", curTel.swapTotalMb.toDouble())
+                    put("swapFreeMb", curTel.swapFreeMb.toDouble())
+                    put("ramBoostBonusMb", if (curTel.ramBoostEnabled) curTel.ramBoostBonusMb.toDouble() else 0.0)
+                    put("ramBoostEnabled", curTel.ramBoostEnabled)
+                    put("ramBoostTier", curTel.ramBoostTier)
+                    val secCpuReady = !isUsb && lanAdvertiseIp != "127.0.0.1" &&
+                        secondaryCpuProcess?.isAlive == true &&
+                        secondaryCpuGgmlPort in 1..65535 &&
+                        File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$secondaryCpuGgmlPort").exists()
+                    if (secCpuReady) {
+                        put("secondaryCpuRpcPort", secondaryCpuGgmlPort)
+                        put("secondaryCpuSafeCapMb", secondaryCpuSafeCapMb.toDouble())
                     }
                     put("vulkanSupported", vkReady)
                     put("vulkan16BitStorage", vkReady)
@@ -2371,6 +2659,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                             readTimeout = 8000
                             doOutput = true
                             setRequestProperty("Content-Type", "application/json")
+                            pairedApiToken?.takeIf { it.isNotBlank() }?.let { tok ->
+                                setRequestProperty("Authorization", "Bearer $tok")
+                            }
                         }
                         try {
                             conn.outputStream.use { os ->
@@ -2499,7 +2790,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                                                         loadBalancerReason = reconciled.reason
                                                     )
                                                 }
+                                                val threadsActuallyChanged = reconciled.targetThreads != activePrevThreads
                                                 if (reconciled.shouldReloadRpcProcess &&
+                                                    threadsActuallyChanged &&
                                                     (curState.workerState == WorkerRunState.RUNNING_USB || curState.workerState == WorkerRunState.RUNNING_WIFI)
                                                 ) {
                                                     appendLog("[load-balancer] Master sync (ALF=${"%.2f".format(adaptiveLoadFactor)}, cap=${masterCapThreads}, ctx=${reconciled.contextWindowTokens}, threads=${reconciled.targetThreads}) -> reloading RPC worker.")
@@ -2512,6 +2805,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 }
                                 true
                             } else {
+                                if (conn.responseCode == 401) {
+                                    appendLog("Master returned 401 Unauthorized — enter CLUSTER_API_TOKEN via QR or Pair dialog.")
+                                    _telemetry.update {
+                                        it.copy(pairedMasterAddress = "$host:$httpPort (Token Required)")
+                                    }
+                                }
                                 false
                             }
                         } finally {
@@ -2527,6 +2826,8 @@ class RpcService : Service(), ComponentCallbacks2 {
     }
 
     fun stopWorkerAndFreeRam(reason: String = "Manual Stop") {
+        pipelineInitJob?.cancel()
+        pipelineInitJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
         monitorJob?.cancel()
@@ -2535,6 +2836,10 @@ class RpcService : Service(), ComponentCallbacks2 {
         serverSocket = null
         runCatching { nativeProcess?.destroyForcibly() }
         nativeProcess = null
+        runCatching { secondaryCpuProcess?.destroyForcibly() }
+        secondaryCpuProcess = null
+        secondaryCpuGgmlPort = 0
+        secondaryCpuSafeCapMb = 0L
         unregisterFromMasterAsync()
         System.gc()
 
@@ -2544,7 +2849,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                 workerState = WorkerRunState.STOPPED,
                 activeLayersAssigned = 0,
                 availableRamMb = freshMem.availableMb,
-                safeCapMb = freshMem.safeCapMb
+                safeCapMb = freshMem.safeCapMb,
+                swapTotalMb = freshMem.swapTotalMb,
+                swapFreeMb = freshMem.swapFreeMb,
+                ramBoostTier = freshMem.ramBoostTier,
+                ramBoostBonusMb = if (it.ramBoostEnabled) freshMem.ramBoostBonusMb else 0L,
+                secondaryCpuRpcPort = 0,
+                secondaryCpuSafeCapMb = 0L
             )
         }
         appendLog("Worker stopped & RAM freed ($reason). Available RAM: ${freshMem.availableMb} MB")
@@ -2637,7 +2948,11 @@ object HardwareProbe {
     data class MemInfoResult(
         val totalMb: Long,
         val availableMb: Long,
-        val safeCapMb: Long
+        val safeCapMb: Long,
+        val swapTotalMb: Long = 0L,
+        val swapFreeMb: Long = 0L,
+        val ramBoostTier: String = "None",
+        val ramBoostBonusMb: Long = 0L
     )
 
     data class CpuProbeResult(
@@ -2702,6 +3017,8 @@ object HardwareProbe {
     fun readProcMemInfo(): MemInfoResult {
         var memTotalKb = 4_194_304L // 4 GB fallback
         var memAvailKb = 2_097_152L // 2 GB fallback
+        var swapTotalKb = 0L
+        var swapFreeKb = 0L
         try {
             File("/proc/meminfo").forEachLine { line ->
                 when {
@@ -2717,7 +3034,18 @@ object HardwareProbe {
                             .substringBefore(" ")
                             .toLongOrNull() ?: memAvailKb
                     }
-                    // SwapFree and zram lines are intentionally ignored
+                    line.startsWith("SwapTotal:") -> {
+                        swapTotalKb = line.substringAfter("SwapTotal:")
+                            .trim()
+                            .substringBefore(" ")
+                            .toLongOrNull() ?: swapTotalKb
+                    }
+                    line.startsWith("SwapFree:") -> {
+                        swapFreeKb = line.substringAfter("SwapFree:")
+                            .trim()
+                            .substringBefore(" ")
+                            .toLongOrNull() ?: swapFreeKb
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -2731,10 +3059,41 @@ object HardwareProbe {
         val availCeiling = max(256L, availMb - minOsReserveMb)
         val safeCapMb = min(maxPhysicalCeiling, availCeiling)
 
+        val swapTotalMb = (swapTotalKb / 1024L).coerceAtLeast(0L)
+        val swapFreeMb = (swapFreeKb / 1024L).coerceAtLeast(0L)
+        val ramBoostTier = when {
+            swapTotalMb >= 7500L -> "+8GB"
+            swapTotalMb >= 3500L -> "+4GB"
+            swapTotalMb >= 1500L -> "+2GB"
+            swapTotalMb >= 512L -> "+1GB"
+            else -> "None"
+        }
+        val tierCapMb = when {
+            swapTotalMb >= 7500L -> 6144L
+            swapTotalMb >= 3500L -> 3584L
+            swapTotalMb >= 1500L -> 2048L
+            swapTotalMb >= 512L -> 512L
+            else -> 0L
+        }
+        // Only grant Extended RAM / RAM-Boost when physical MemAvailable >= 768 MB and SwapFree >= 512 MB
+        // so Android LMK stays safely cushioned.
+        val ramBoostBonusMb = if (availMb >= 768L && swapFreeMb >= 512L && tierCapMb > 0L) {
+            min(
+                tierCapMb,
+                min((swapFreeMb * 45L) / 100L, (totalMb * 55L) / 100L)
+            ).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
         return MemInfoResult(
             totalMb = totalMb,
             availableMb = availMb,
-            safeCapMb = safeCapMb
+            safeCapMb = safeCapMb,
+            swapTotalMb = swapTotalMb,
+            swapFreeMb = swapFreeMb,
+            ramBoostTier = ramBoostTier,
+            ramBoostBonusMb = ramBoostBonusMb
         )
     }
 

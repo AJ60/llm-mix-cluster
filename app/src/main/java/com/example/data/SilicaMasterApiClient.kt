@@ -102,6 +102,9 @@ object SilicaMasterApiClient {
                         if (secret.isNotBlank()) {
                             setRequestProperty("X-Cluster-Secret", secret)
                         }
+                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                            setRequestProperty("Authorization", "Bearer $tok")
+                        }
                     }
                     try {
                         val code = conn.responseCode
@@ -163,6 +166,9 @@ object SilicaMasterApiClient {
                         if (secret.isNotBlank()) {
                             setRequestProperty("X-Cluster-Secret", secret)
                         }
+                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                            setRequestProperty("Authorization", "Bearer $tok")
+                        }
                     }
                     try {
                         if (conn.responseCode !in 200..299) return@runCatching emptyList()
@@ -202,6 +208,9 @@ object SilicaMasterApiClient {
                         setRequestProperty("Accept", "application/json")
                         if (secret.isNotBlank()) {
                             setRequestProperty("X-Cluster-Secret", secret)
+                        }
+                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                            setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
                     try {
@@ -284,6 +293,9 @@ object SilicaMasterApiClient {
                         setRequestProperty("Content-Type", "application/json")
                         if (secret.isNotBlank()) {
                             setRequestProperty("X-Cluster-Secret", secret)
+                        }
+                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                            setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
                     try {

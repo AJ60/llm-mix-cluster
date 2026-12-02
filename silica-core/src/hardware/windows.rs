@@ -211,10 +211,14 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
     let (storage_total_mb, storage_free_mb) = query_windows_storage_mb();
     let cpu_usage_pct = query_windows_cpu_usage_pct();
     let cpu_temp_c = query_windows_cpu_temp_c();
+    let local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
     let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) =
         match probe_nvidia_gpu() {
             Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
-            None => (None, 0.0, 0.0, 0.0, 0.0),
+            None => match local_gpus.first() {
+                Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
+                None => (None, 0.0, 0.0, 0.0, 0.0),
+            },
         };
 
     HostHardwareSnapshot {
@@ -226,6 +230,7 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
         vram_total_mb,
         vram_free_mb,
         gpu_name,
+        local_gpus,
         cpu_cores,
         big_cores: (cpu_cores / 2).max(2),
         cpu_temp_c,

@@ -370,6 +370,24 @@ export interface PlannedStarNode extends StarClusterNode {
   placementScore?: number;
   handoffCount?: number;
   estimatedHandoffMs?: number;
+  ramBoostMb?: number;
+  ramBoostTier?: string | null;
+  secondaryCpuRpcAddr?: string | null;
+}
+
+export interface TierAllocation {
+  tierId: string;
+  nodeId: string;
+  label: string;
+  devId: string;
+  role: 'dgpu' | 'igpu' | 'cpu' | 'worker_gpu' | 'worker_cpu' | string;
+  layerCount: number;
+  layerStart?: number | null;
+  layerEnd?: number | null;
+  allocMb: number;
+  safeCapMb: number;
+  tensorSplitPct: number;
+  ramBoostMb: number;
 }
 
 export type FitVerdict = 'Fast' | 'Best Fit' | 'Streaming';
@@ -398,6 +416,8 @@ export interface StarClusterPlan {
   mmapStreaming: boolean;
   autoNkvo: boolean;
   masterMmprojPath?: string | null;
+  deviceListArg?: string | null;
+  tierAllocations?: TierAllocation[];
   cliArgs: string[];
   emaLearnedRuns?: number;
 }
@@ -408,6 +428,7 @@ export interface BackendTuningConfig {
   contextLength: ContextLengthOption;
   kvCacheQuant: KvCacheQuantOption;
   enableFlashAttn: boolean;
+  reasoningMode?: 'auto' | 'off' | 'on';
   moeCpuOffload: boolean;
   windowsNoMmap: boolean;
   linuxMlock: boolean;
@@ -494,6 +515,7 @@ export interface EngineRuntimeStatus {
   lastEvent: string;
   stderrTail?: string;
   cliArgs?: string[];
+  activeRpcEndpoints?: string[];
   lastError?: string | null;
   detectedLlamaBin?: string | null;
   reloadProgressPct?: number;
@@ -520,6 +542,7 @@ export interface ConnectedWorkerInfo {
   osType: string;
   ip: string;
   rpcPort: number;
+  ggmlRpcPort?: number | null;
   linkType: string;
   totalRamMb: number;
   availableRamMb: number;
@@ -530,15 +553,51 @@ export interface ConnectedWorkerInfo {
   bandwidthMbps: number;
   rttMs: number;
   pktLossPct: number;
+  cpuUsagePct?: number;
+  gpuUsagePct?: number;
+  backendType?: string | null;
+  connectionStatus?: 'online' | 'reconnecting';
   handshakeVerified: boolean;
   nativeRpcReady?: boolean;
   heartbeatAgeS: number;
+  swapTotalMb?: number;
+  swapFreeMb?: number;
+  ramBoostBonusMb?: number;
+  ramBoostEnabled?: boolean;
+  ramBoostTier?: string | null;
+  secondaryCpuRpcPort?: number | null;
+  secondaryCpuSafeCapMb?: number;
+}
+
+export interface LocalGpuDeviceInfo {
+  devId: string;
+  name: string;
+  isDiscrete: boolean;
+  totalMb: number;
+  freeMb: number;
+}
+
+export interface MasterHardwareSummary {
+  hostname: string;
+  gpuName?: string | null;
+  localGpus?: LocalGpuDeviceInfo[];
+  cpuCores: number;
+  bigCores: number;
+  totalRamMb: number;
+  availableRamMb: number;
+  vramTotalMb: number;
+  vramFreeMb: number;
+  cpuUsagePct: number;
+  gpuUsagePct: number;
+  cpuTempC: number;
+  gpuTempC: number;
 }
 
 export interface RuntimeClusterSnapshot {
   activeModel: GgufModelPreset;
   clusterMode: ClusterMode;
   tuningConfig: BackendTuningConfig;
+  masterHardware?: MasterHardwareSummary | null;
   plan: StarClusterPlan;
   upstreamBaseUrl: string;
   engineStatus?: EngineRuntimeStatus;

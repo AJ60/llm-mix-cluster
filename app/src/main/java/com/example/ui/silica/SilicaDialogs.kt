@@ -252,12 +252,13 @@ private fun ModelChoiceRow(
 @Composable
 fun AddManualPeerDialog(
     onDismiss: () -> Unit,
-    onAddPeer: (label: String, address: String, isMaster: Boolean) -> Unit
+    onAddPeer: (label: String, address: String, isMaster: Boolean, apiToken: String) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     var label by remember { mutableStateOf("") }
     var address by remember { mutableStateOf("192.168.1.") }
     var isMaster by remember { mutableStateOf(false) }
+    var apiToken by remember { mutableStateOf("") }
 
     val hostPart = address.trim().substringBefore(":")
     val isValid = hostPart.length >= 3 && !hostPart.endsWith(".")
@@ -307,11 +308,24 @@ fun AddManualPeerDialog(
                         label = { Text("Master Hub") }
                     )
                 }
+                if (isMaster) {
+                    OutlinedTextField(
+                        value = apiToken,
+                        onValueChange = { apiToken = it },
+                        label = { Text("Bearer Token (CLUSTER_API_TOKEN)") },
+                        placeholder = { Text("Optional — required if Master uses --bind 0.0.0.0") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("add_peer_token_input")
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onAddPeer(label, address, isMaster) },
+                onClick = { onAddPeer(label, address, isMaster, apiToken) },
                 enabled = isValid,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = cs.primary,

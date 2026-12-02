@@ -177,6 +177,57 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
     # Populate without MakeAvailable: we add only the ggml subproject manually below.
     FetchContent_Populate(llama_cpp)
 
+    if(SILICA_WITH_VULKAN)
+        set(_ggml_vk_cpp "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.cpp")
+        if(EXISTS "${_ggml_vk_cpp}")
+            file(READ "${_ggml_vk_cpp}" _ggml_vk_src)
+            string(REPLACE "\r\n" "\n" _ggml_vk_src "${_ggml_vk_src}")
+            string(REPLACE
+                "if (api_version < VK_API_VERSION_1_2) {\n        GGML_LOG_ERROR(\"ggml_vulkan: Error: Vulkan 1.2 required.\");\n        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, \"Vulkan 1.2 required\");\n    }"
+                "if (api_version < VK_API_VERSION_1_1) {\n        GGML_LOG_ERROR(\"ggml_vulkan: Error: Vulkan 1.1 required.\");\n        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, \"Vulkan 1.1 required\");\n    }"
+                _ggml_vk_src "${_ggml_vk_src}")
+            string(REPLACE
+                "    return vk11_features.storageBuffer16BitAccess;"
+                "    if (vk11_features.storageBuffer16BitAccess) {\n        return true;\n    }\n    VkPhysicalDevice16BitStorageFeatures ext16_features{};\n    ext16_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;\n    device_features2.pNext = &ext16_features;\n    vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);\n    return ext16_features.storageBuffer16BitAccess;"
+                _ggml_vk_src "${_ggml_vk_src}")
+            # Zero-initialize Vulkan 1.1/1.2 feature & property structs (on Vulkan 1.1 devices,
+            # vkGetPhysicalDeviceFeatures2 skips unknown VK_1_2 sTypes leaving stack garbage)
+            # and guard Vulkan 1.2 buffer_device_address / memory_model on API >= 1.2 + valid proc.
+            string(REPLACE
+                "VkPhysicalDeviceVulkan11Features vk11_features;"
+                "VkPhysicalDeviceVulkan11Features vk11_features{};"
+                _ggml_vk_src "${_ggml_vk_src}")
+            string(REPLACE
+                "VkPhysicalDeviceVulkan12Features vk12_features;"
+                "VkPhysicalDeviceVulkan12Features vk12_features{};"
+                _ggml_vk_src "${_ggml_vk_src}")
+            string(REPLACE
+                "VkPhysicalDeviceVulkan12Properties vk12_props;"
+                "VkPhysicalDeviceVulkan12Properties vk12_props{};"
+                _ggml_vk_src "${_ggml_vk_src}")
+            string(REPLACE
+                "device->buffer_device_address = vk12_features.bufferDeviceAddress;"
+                "device->buffer_device_address = vk12_features.bufferDeviceAddress && (device->properties.apiVersion >= VK_API_VERSION_1_2) && (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress != nullptr);"
+                _ggml_vk_src "${_ggml_vk_src}")
+            string(REPLACE
+                "device->vulkan_memory_model = vk12_features.vulkanMemoryModel;"
+                "device->vulkan_memory_model = vk12_features.vulkanMemoryModel && (device->properties.apiVersion >= VK_API_VERSION_1_2);"
+                _ggml_vk_src "${_ggml_vk_src}")
+            file(WRITE "${_ggml_vk_cpp}" "${_ggml_vk_src}")
+        endif()
+
+        set(_ggml_vk_buf_cpp "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp")
+        if(EXISTS "${_ggml_vk_buf_cpp}")
+            file(READ "${_ggml_vk_buf_cpp}" _ggml_vk_buf_src)
+            string(REPLACE "\r\n" "\n" _ggml_vk_buf_src "${_ggml_vk_buf_src}")
+            string(REPLACE
+                "    if (device->buffer_device_address) {"
+                "    if (device->buffer_device_address && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress != nullptr) {"
+                _ggml_vk_buf_src "${_ggml_vk_buf_src}")
+            file(WRITE "${_ggml_vk_buf_cpp}" "${_ggml_vk_buf_src}")
+        endif()
+    endif()
+
     # FetchContent_Populate above already marked llama_cpp as populated, so
     # FetchContent_MakeAvailable would skip add_subdirectory. Add only the ggml
     # subproject manually (we don't need llama/src, common, tools, etc.).

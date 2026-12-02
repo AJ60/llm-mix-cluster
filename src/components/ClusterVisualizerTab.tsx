@@ -7,12 +7,21 @@ import {
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
-import { ConnectedWorkerInfo, GgufModelPreset, PlannedStarNode, StarClusterPlan } from '../types/starCluster';
+import {
+  ConnectedWorkerInfo,
+  EngineRuntimeStatus,
+  GgufModelPreset,
+  MasterHardwareSummary,
+  PlannedStarNode,
+  StarClusterPlan,
+} from '../types/starCluster';
 
 interface ClusterVisualizerTabProps {
   plan: StarClusterPlan;
   activeModel: GgufModelPreset;
   connectedWorkers?: ConnectedWorkerInfo[];
+  engineStatus?: EngineRuntimeStatus | null;
+  masterHardware?: MasterHardwareSummary | null;
   onRefresh?: () => void;
   onAutoBalance?: () => void;
   onStopAndFree?: () => void;
@@ -36,6 +45,8 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
   plan,
   activeModel,
   connectedWorkers = [],
+  engineStatus = null,
+  masterHardware = null,
   onRefresh,
   onAutoBalance,
   onStopAndFree,
@@ -61,6 +72,14 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
   const activeNodes = useMemo(() => {
     return [master, ...workers].filter(Boolean);
   }, [master, workers]);
+
+  const topologyWorkers = useMemo(() => {
+    return [...workers, ...standbyWorkers];
+  }, [workers, standbyWorkers]);
+
+  const allCardNodes = useMemo(() => {
+    return [...activeNodes, ...standbyWorkers];
+  }, [activeNodes, standbyWorkers]);
 
   const totalLayers = Math.max(1, activeModel.layers || 28);
 
@@ -123,7 +142,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
 
   // Topology SVG Dimensions
   const svgW = 860;
-  const svgH = Math.max(220, workers.length * 90 + 40);
+  const svgH = Math.max(220, topologyWorkers.length * 90 + 40);
   const masterX = 122;
   const masterY = svgH / 2;
   const workerX = 738;
@@ -375,11 +394,16 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
           </defs>
 
           {/* Links between Master and Workers */}
-          {workers.map((w, idx) => {
-            const startY = (svgH - (workers.length * 80)) / 2 + 40;
-            const curY = workers.length === 1 ? svgH / 2 : startY + idx * 80;
-            const isHighLatency = (w.rttMs || 0) > 25;
-            const strokeColor = isHighLatency ? '#F59E0B' : '#10B981';
+          {topologyWorkers.map((w, idx) => {
+            const startY = (svgH - (topologyWorkers.length * 80)) / 2 + 40;
+            const curY = topologyWorkers.length === 1 ? svgH / 2 : startY + idx * 80;
+            const isStandby = w.pruned || w.allocatedLayers === 0;
+            const isHighLatency = isStandby || (w.rttMs || 0) > 25;
+            const strokeColor = isStandby ? '#F59E0B' : isHighLatency ? '#F59E0B' : '#10B981';
+            const linkShort =
+              w.linkType.toLowerCase().includes('wi-fi') || w.linkType.toLowerCase().includes('wifi')
+                ? 'Wi-Fi'
+                : 'USB';
 
             return (
               <g key={w.nodeId}>
@@ -389,16 +413,16 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                   fill="none"
                   stroke={strokeColor}
                   strokeWidth="2.5"
-                  strokeDasharray="6 3"
+                  strokeDasharray={isStandby ? '4 6' : '6 3'}
                   filter="url(#glow)"
-                  className="animate-pulse opacity-80"
+                  className={`${isStandby ? 'opacity-50' : 'animate-pulse opacity-80'}`}
                 />
 
                 {/* Link RTT badge at midpoint */}
-                <g transform={`translate(${(masterX + workerX) / 2 - 35}, ${(masterY + curY) / 2 - 12})`}>
-                  <rect width="70" height="22" rx="11" fill="#0D1524" stroke={strokeColor} strokeWidth="1" />
+                <g transform={`translate(${(masterX + workerX) / 2 - 42}, ${(masterY + curY) / 2 - 12})`}>
+                  <rect width="84" height="22" rx="11" fill="#0D1524" stroke={strokeColor} strokeWidth="1" />
                   <text
-                    x="35"
+                    x="42"
                     y="15"
                     textAnchor="middle"
                     fill={strokeColor}
@@ -406,7 +430,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     fontFamily="monospace"
                     fontWeight="bold"
                   >
-                    {Number(w.rttMs || 0).toFixed(1)}ms · USB
+                    {Number(w.rttMs || 0).toFixed(1)}ms · {linkShort}
                   </text>
                 </g>
 
@@ -420,15 +444,16 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     height="64"
                     rx="10"
                     fill="#111827"
-                    stroke={NODE_COLORS[(idx + 1) % NODE_COLORS.length].stroke}
+                    stroke={isStandby ? '#F59E0B' : NODE_COLORS[(idx + 1) % NODE_COLORS.length].stroke}
                     strokeWidth="1.5"
+                    strokeDasharray={isStandby ? '4 3' : undefined}
                     className="hover:fill-[#1F2937] transition-colors"
                   />
                   <text x="12" y="22" fill="#E2E8F0" fontSize="11" fontWeight="600">
                     {w.label.length > 23 ? `${w.label.slice(0, 22)}…` : w.label}
                   </text>
-                  <text x="12" y="38" fill="#94A3B8" fontSize="10" fontFamily="monospace">
-                    L{w.layerStart}–L{w.layerEnd} ({w.allocatedLayers}L)
+                  <text x="12" y="38" fill={isStandby ? '#FBBF24' : '#94A3B8'} fontSize="10" fontFamily="monospace">
+                    {isStandby ? 'STANDBY (0L)' : `L${w.layerStart}–L${w.layerEnd} (${w.allocatedLayers}L)`}
                   </text>
                   <text x="12" y="52" fill="#38BDF8" fontSize="9" fontFamily="monospace">
                     RAM: {formatMem(w.allocatedMb)} / {formatMem(w.safeRamMb)}
@@ -518,31 +543,95 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
             );
           })}
         </div>
+
+        {plan.tierAllocations && plan.tierAllocations.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-subtle)]/60">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)] mr-1">
+              Compute Tiers:
+            </span>
+            {plan.tierAllocations.map((tier) => (
+              <span
+                key={tier.tierId}
+                className="text-[10px] font-mono px-2 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-secondary)]"
+              >
+                <span className="font-semibold text-[var(--text-primary)]">{tier.devId}</span>{' '}
+                {tier.label.replace(/^Master\s+/, '')}: {tier.layerCount}L ({tier.tensorSplitPct.toFixed(0)}%)
+                {tier.ramBoostMb > 0 ? ` · +${formatMem(tier.ramBoostMb)} Boost` : ''}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* VRAM / RAM Usage Gauges Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        {activeNodes.map((node, i) => {
+        {allCardNodes.map((node, i) => {
           const cap = node.safeRamMb + node.safeVramMb || 1;
           const used = node.allocatedMb || 0;
           const pct = Math.min(100, Math.round((used / cap) * 100));
           const overCap = used > cap + 1;
           const color = NODE_COLORS[i % NODE_COLORS.length];
 
+          const cw = connectedWorkers.find((w) => w.nodeId === node.nodeId);
+          const activeRpc = engineStatus?.activeRpcEndpoints || [];
+          const isComputing = (engineStatus?.activeTurns ?? 0) > 0;
+          const workerEndpoint = cw ? `${cw.ip}:${cw.ggmlRpcPort || cw.rpcPort}` : '';
+          const isAttachedInEngine =
+            node.role === 'Master'
+              ? Boolean(engineStatus?.running)
+              : Boolean(engineStatus?.running && workerEndpoint && activeRpc.includes(workerEndpoint));
+          const liveState =
+            node.role === 'Master'
+              ? isComputing
+                ? 'COMPUTING'
+                : engineStatus?.running
+                  ? 'READY'
+                  : 'OFFLINE'
+              : cw?.connectionStatus === 'reconnecting'
+                ? 'RECONNECTING'
+                : isAttachedInEngine
+                  ? isComputing
+                    ? 'COMPUTING'
+                    : 'ATTACHED'
+                  : engineStatus?.running && node.allocatedLayers > 0
+                    ? 'NEEDS REBALANCE'
+                    : 'STANDBY';
+          const backendLabel =
+            node.role === 'Master'
+              ? masterHardware?.gpuName
+                ? `${masterHardware.gpuName} (${masterHardware.cpuCores}C)`
+                : node.safeVramMb > 0
+                  ? `Vulkan GPU (${masterHardware?.cpuCores || 8}C)`
+                  : `Host CPU (${masterHardware?.cpuCores || 8}C)`
+              : cw?.backendType || (cw?.nativeRpcReady ? 'ARM NEON CPU' : 'Handshake Only');
+
           return (
             <div
               key={node.nodeId}
               className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] space-y-2.5"
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="w-2 h-2 rounded-full" style={{ backgroundColor: color.stroke }} />
-                  <span className="text-xs font-semibold text-[var(--text-primary)] truncate max-w-[150px]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div
+                    className={`w-2 h-2 rounded-full shrink-0 ${liveState === 'COMPUTING' ? 'animate-ping' : ''}`}
+                    style={{ backgroundColor: color.stroke }}
+                  />
+                  <span className="text-xs font-semibold text-[var(--text-primary)] truncate max-w-[140px]">
                     {node.label}
                   </span>
                 </div>
-                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--surface-2)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
-                  {node.role}
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded-md border shrink-0 ${
+                    liveState === 'COMPUTING'
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-500/40 font-bold'
+                      : liveState === 'ATTACHED' || liveState === 'READY'
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                        : liveState === 'NEEDS REBALANCE' || liveState === 'RECONNECTING'
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30'
+                          : 'bg-[var(--surface-2)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                  }`}
+                >
+                  {liveState}
                 </span>
               </div>
 
@@ -563,8 +652,45 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                 </div>
                 <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-muted)] pt-0.5">
                   <span>Allocated: {formatMem(used)}</span>
-                  <span>Cap: {formatMem(cap)}</span>
+                  <span>Safe Cap: {formatMem(cap)}</span>
                 </div>
+                {node.role === 'Master' && (masterHardware || (node.totalRamMb ?? 0) > 0) && (
+                  <div className="text-[10px] font-mono text-[var(--text-secondary)] space-y-0.5 pt-1 border-t border-[var(--border-subtle)]/60">
+                    <div>
+                      RAM: {formatMem(masterHardware?.availableRamMb ?? node.availableRamMb ?? 0)} free /{' '}
+                      {formatMem(masterHardware?.totalRamMb ?? node.totalRamMb ?? 0)} total
+                    </div>
+                    {masterHardware?.localGpus && masterHardware.localGpus.length > 0 ? (
+                      masterHardware.localGpus.map((gpu) => (
+                        <div key={gpu.devId} className="text-sky-600 dark:text-sky-400 truncate" title={gpu.name}>
+                          {gpu.devId} ({gpu.isDiscrete ? 'dGPU' : 'iGPU'}): {formatMem(gpu.freeMb)} free / {formatMem(gpu.totalMb)}
+                        </div>
+                      ))
+                    ) : (
+                      (masterHardware?.vramTotalMb ?? node.vramTotalMb ?? 0) > 0 && (
+                        <div className="text-sky-600 dark:text-sky-400">
+                          VRAM: {formatMem(masterHardware?.vramFreeMb ?? node.safeVramMb)} free /{' '}
+                          {formatMem(masterHardware?.vramTotalMb ?? node.vramTotalMb ?? 0)} total
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+                {node.role !== 'Master' && cw && (
+                  <div className="text-[10px] font-mono text-[var(--text-secondary)] space-y-0.5 pt-1 border-t border-[var(--border-subtle)]/60">
+                    <div>
+                      RAM: {formatMem(cw.availableRamMb)} free / {formatMem(cw.totalRamMb)} total
+                    </div>
+                    {(cw.swapTotalMb ?? 0) >= 512 && (
+                      <div className="text-emerald-600 dark:text-emerald-400">
+                        RAM-Boost {cw.ramBoostTier || ''}:{' '}
+                        {cw.ramBoostEnabled && (cw.ramBoostBonusMb ?? 0) > 0
+                          ? `+${formatMem(cw.ramBoostBonusMb ?? 0)} active`
+                          : `${formatMem(cw.swapFreeMb ?? 0)} swap free`}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {overCap && (
                   <div className="text-[10px] font-mono text-rose-500 dark:text-rose-400 pt-0.5">
                     Exceeds safe cap — weights will stream from disk
@@ -581,6 +707,22 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                 <div>
                   <span className="text-[var(--text-muted)] block">Sharded</span>
                   <span className="text-[var(--text-secondary)] font-medium">{node.allocatedLayers} Layers</span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">Backend</span>
+                  <span className="text-[var(--text-secondary)] font-medium truncate block" title={backendLabel}>
+                    {backendLabel}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">Load</span>
+                  <span className="text-[var(--text-secondary)] font-medium">
+                    {cw
+                      ? `${Math.round(cw.cpuUsagePct || 0)}% CPU${(cw.gpuUsagePct || 0) > 0 ? ` · ${Math.round(cw.gpuUsagePct || 0)}% GPU` : ''}`
+                      : node.role === 'Master'
+                        ? `${Math.round(masterHardware?.cpuUsagePct || 0)}% CPU${(masterHardware?.vramTotalMb ?? 0) > 0 ? ` · ${Math.round(masterHardware?.gpuUsagePct || 0)}% GPU` : ''}`
+                        : '—'}
+                  </span>
                 </div>
               </div>
             </div>

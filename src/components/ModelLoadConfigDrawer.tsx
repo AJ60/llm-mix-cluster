@@ -55,6 +55,8 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
   const [reloading, setReloading] = useState(false);
   const [reloadResult, setReloadResult] = useState<{ ok: boolean; message: string } | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -63,21 +65,28 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', onKeyDown);
     const focusTimer = window.setTimeout(() => {
-      drawerRef.current?.querySelector<HTMLElement>('button, input, select, textarea')?.focus();
+      const container = drawerRef.current;
+      if (container && !container.contains(document.activeElement)) {
+        container.querySelector<HTMLElement>('button, input, select, textarea')?.focus();
+      }
     }, 0);
     return () => {
       document.body.style.overflow = previousOverflow;
       document.removeEventListener('keydown', onKeyDown);
       window.clearTimeout(focusTimer);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
+
+  const contextOptions = CONTEXT_OPTIONS.includes(config.contextLength)
+    ? CONTEXT_OPTIONS
+    : [...CONTEXT_OPTIONS, config.contextLength].sort((a, b) => a - b);
 
   const handshakeOnlyWorkers = plan.nodes.filter(
     (n) => n.role === 'Worker' && n.rpcNativeReady === false
@@ -223,7 +232,6 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 </span>
               </div>
             )}
-          </div>
 
           {/* Context Length & KV Cache */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -238,7 +246,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 }
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 font-mono-num text-slate-900 dark:text-slate-100"
               >
-                {CONTEXT_OPTIONS.map((ctx) => (
+                {contextOptions.map((ctx) => (
                   <option key={ctx} value={ctx}>
                     {ctx.toLocaleString()} tokens
                   </option>
@@ -418,9 +426,9 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
               <span className="text-slate-600 dark:text-slate-400">UBatch (-ub)</span>
               <input
                 type="number"
-                min={64}
+                min={16}
                 max={1024}
-                step={64}
+                step={16}
                 value={config.ubatchSize ?? 256}
                 onChange={(e) => onUpdateConfig({ ubatchSize: Number(e.target.value) })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-2.5 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
@@ -447,6 +455,11 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 label: 'FlashAttention (-fa on)',
                 checked: config.enableFlashAttn,
                 onChange: (v: boolean) => onUpdateConfig({ enableFlashAttn: v }),
+              },
+              {
+                label: 'Disable Thinking (--reasoning-budget 0)',
+                checked: config.reasoningMode === 'off',
+                onChange: (v: boolean) => onUpdateConfig({ reasoningMode: v ? 'off' : 'auto' }),
               },
               {
                 label: 'Jinja Tool Calling (--jinja)',
@@ -582,7 +595,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
             </p>
           </div>
         )}
-
       </div>
+    </div>
   );
 };

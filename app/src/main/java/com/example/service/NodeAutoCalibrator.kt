@@ -313,6 +313,15 @@ object NodeAutoDiagnoser {
                     severity = DiagnosticSeverity.OK
                 )
             }
+            WorkerRunState.PROBING -> {
+                checks += DiagnosticCheck(
+                    id = "worker_state",
+                    title = "Sharing Service",
+                    statusText = "Starting sharing service...",
+                    plainEnglishTip = "Probing hardware and starting the RPC listener. This takes a moment.",
+                    severity = DiagnosticSeverity.WARNING
+                )
+            }
             WorkerRunState.THROTTLED_THERMAL -> {
                 checks += DiagnosticCheck(
                     id = "worker_state",
@@ -381,11 +390,16 @@ object NodeAutoDiagnoser {
                 fixAction = AutoFixAction.RECALIBRATE_DEVICE
             )
         } else {
+            val boostNote = if (mem.swapTotalMb >= 512L && mem.ramBoostBonusMb > 0L) {
+                " + ${mem.ramBoostTier} RAM-Boost (+${mem.ramBoostBonusMb} MB)"
+            } else {
+                ""
+            }
             checks += DiagnosticCheck(
                 id = "memory_headroom",
                 title = "Free Phone Memory",
-                statusText = "${mem.safeCapMb} MB safely reserved (${mem.availableMb} MB free)",
-                plainEnglishTip = "Plenty of free memory available. ClusterLab never uses more than half your phone's RAM.",
+                statusText = "${mem.safeCapMb} MB base (${mem.availableMb} MB free)$boostNote",
+                plainEnglishTip = "Plenty of free memory available. ClusterLab guards physical MemAvailable so background OS apps stay safe.",
                 severity = DiagnosticSeverity.OK
             )
         }

@@ -1,11 +1,25 @@
 //! Cross-platform real hardware probes (zero fake resources).
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalGpuDevice {
+    pub dev_id: String,
+    pub name: String,
+    pub is_discrete: bool,
+    pub total_mb: f64,
+    pub free_mb: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostHardwareSnapshot {
@@ -17,6 +31,8 @@ pub struct HostHardwareSnapshot {
     pub vram_total_mb: f64,
     pub vram_free_mb: f64,
     pub gpu_name: Option<String>,
+    #[serde(default)]
+    pub local_gpus: Vec<LocalGpuDevice>,
     pub cpu_cores: u32,
     pub big_cores: u32,
     pub cpu_temp_c: f64,
@@ -27,6 +43,143 @@ pub struct HostHardwareSnapshot {
     pub storage_free_mb: f64,
     pub is_raspberry_pi: bool,
     pub rpi_throttled_hex: Option<String>,
+}
+
+fn classify_discrete_gpu(name: &str, total_mb: f64, host_total_ram_mb: f64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+        || lower.contains("quadro")
+        || lower.contains("tesla")
+        || lower.contains("radeon rx")
+        || lower.contains("intel arc")
+    {
+        return true;
+    }
+    if lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon graphics")
+        || lower.contains("uhd graphics")
+        || lower.contains("iris")
+        || lower.contains("hd graphics")
+        || lower.contains("vega")
+        || lower.contains("integrated")
+        || lower.contains("apu")
+        || lower.contains("llvmpipe")
+        || lower.contains("swiftshader")
+    {
+        return false;
+    }
+    if host_total_ram_mb > 0.0 && (total_mb - host_total_ram_mb * 0.5).abs() < host_total_ram_mb * 0.12
+    {
+        return false;
+    }
+    true
+}
+
+/// Parses `llama-server --list-devices` stdout into ordered local GPU devices
+/// (discrete GPUs first, integrated GPUs second).
+pub fn parse_llama_list_devices(output: &str, host_total_ram_mb: f64) -> Vec<LocalGpuDevice> {
+    let mut devices = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        let Some((dev_part, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let dev_id = dev_part.trim();
+        let upper_id = dev_id.to_ascii_uppercase();
+        if dev_id.is_empty()
+            || dev_id.eq_ignore_ascii_case("Available devices")
+            || upper_id.starts_with("RPC")
+            || upper_id == "CPU"
+        {
+            continue;
+        }
+        let rest = rest.trim();
+        let (name, total_mb, free_mb) = if let Some(open_idx) = rest.rfind('(') {
+            if let Some(close_rel) = rest[open_idx..].rfind(')') {
+                let name = rest[..open_idx].trim().to_string();
+                let mem_str = &rest[open_idx + 1..open_idx + close_rel];
+                let mut nums = mem_str
+                    .split(',')
+                    .filter_map(|seg| {
+                        seg.split_whitespace()
+                            .find_map(|tok| tok.parse::<f64>().ok())
+                    });
+                let total = nums.next().unwrap_or(0.0);
+                let free = nums.next().unwrap_or(total);
+                (name, total, free)
+            } else {
+                (rest.to_string(), 0.0, 0.0)
+            }
+        } else {
+            (rest.to_string(), 0.0, 0.0)
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let is_discrete = classify_discrete_gpu(&name, total_mb, host_total_ram_mb);
+        devices.push(LocalGpuDevice {
+            dev_id: dev_id.to_string(),
+            name,
+            is_discrete,
+            total_mb,
+            free_mb,
+        });
+    }
+    devices.sort_by(|a, b| {
+        b.is_discrete
+            .cmp(&a.is_discrete)
+            .then_with(|| {
+                b.free_mb
+                    .partial_cmp(&a.free_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    devices
+}
+
+pub fn probe_llama_local_devices(
+    binary_path: Option<&str>,
+    host_total_ram_mb: f64,
+) -> Vec<LocalGpuDevice> {
+    let bin = binary_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("SILICA_LLAMA_SERVER_BINARY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "llama-server".to_string());
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<LocalGpuDevice>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, cached)) = guard.get(&bin) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
+    let output = Command::new(&bin)
+        .arg("--list-devices")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let parsed = match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("{}\n{}", stdout, stderr);
+            parse_llama_list_devices(&combined, host_total_ram_mb)
+        }
+        _ => Vec::new(),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(bin, (Instant::now(), parsed.clone()));
+    }
+    parsed
 }
 
 pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
@@ -52,6 +205,7 @@ pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
             vram_total_mb: 0.0,
             vram_free_mb: 0.0,
             gpu_name: None,
+            local_gpus: Vec::new(),
             cpu_cores: cores,
             big_cores: (cores / 2).max(2),
             cpu_temp_c: 45.0,

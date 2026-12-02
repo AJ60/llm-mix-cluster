@@ -116,6 +116,8 @@ fun SilicaCommandScreen(
     onSetSafeRamPercent: (Int) -> Unit,
     onSetContextLength: (Int) -> Unit,
     onSetKvQuant: (String) -> Unit,
+    onToggleRamBoost: (Boolean) -> Unit = {},
+    onToggleDualGpuCpu: (Boolean) -> Unit = {},
     onRunAutoTune: () -> Unit,
     onSetBridgeMode: (Boolean) -> Unit,
     onSaveMasterUrlAndSecret: (String, String) -> Unit,
@@ -762,6 +764,68 @@ fun SilicaCommandScreen(
                                     modifier = Modifier.testTag("kv_chip_$quant")
                                 )
                             }
+                        }
+                    }
+
+                    // RAM-Boost (Extended RAM / Swap) & Dual GPU+CPU Worker Switches
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "RAM-Boost (${tel.ramBoostTier})",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (tel.swapTotalMb >= 512L) {
+                                    if (tel.ramBoostEnabled && tel.ramBoostBonusMb > 0L) {
+                                        "+${tel.ramBoostBonusMb} MB extended swap active (${tel.swapFreeMb} MB free)"
+                                    } else {
+                                        "${tel.swapFreeMb} / ${tel.swapTotalMb} MB swap available"
+                                    }
+                                } else {
+                                    "No Extended RAM / Swap detected on device"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = tel.ramBoostEnabled,
+                            enabled = tel.swapTotalMb >= 512L,
+                            onCheckedChange = onToggleRamBoost
+                        )
+                    }
+
+                    if (tel.vulkanProbePassed && tel.hasVulkan16BitStorage) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = "Dual Worker GPU + CPU Split",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = if (tel.secondaryCpuRpcPort > 0) {
+                                        "GPU RPC + CPU RPC (: ${tel.secondaryCpuRpcPort}, ${tel.secondaryCpuSafeCapMb} MB)"
+                                    } else {
+                                        "Expose CPU alongside Vulkan0 when RAM/thermals permit"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = tel.dualGpuCpuEnabled,
+                                onCheckedChange = onToggleDualGpuCpu
+                            )
                         }
                     }
 

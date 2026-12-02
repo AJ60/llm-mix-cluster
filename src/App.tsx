@@ -143,6 +143,7 @@ export function App() {
   const [serverPlan, setServerPlan] = useState<StarClusterPlan | null>(null);
   const [tuningAdvice, setTuningAdvice] = useState<ClusterTuningAdvice | null>(null);
   const [connectedWorkers, setConnectedWorkers] = useState<ConnectedWorkerInfo[]>([]);
+  const [masterHardware, setMasterHardware] = useState<RuntimeClusterSnapshot['masterHardware']>(null);
   const [coordinatorReachable, setCoordinatorReachable] = useState(true);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
   const [serverVersion, setServerVersion] = useState<{ version: string; buildSha: string } | null>(
@@ -354,6 +355,10 @@ export function App() {
     setLoadConfigOpen(true);
   }, []);
 
+  const handleCloseLoadConfig = useCallback(() => {
+    setLoadConfigOpen(false);
+  }, []);
+
   useEffect(() => {
     const root = document.documentElement;
     const media = window.matchMedia?.('(prefers-color-scheme: dark)');
@@ -397,6 +402,7 @@ export function App() {
       if (snap.plan) setServerPlan(snap.plan as StarClusterPlan);
       if (snap.tuningAdvice) setTuningAdvice(snap.tuningAdvice);
       setConnectedWorkers(snap.connectedWorkers ?? []);
+      setMasterHardware(snap.masterHardware ?? null);
     },
     [markConfigDirty]
   );
@@ -728,9 +734,16 @@ export function App() {
     }
   }, [refreshHardware, refreshState, toast]);
 
-  const shardedWorkerCount = plan.nodes.filter(
+  const activeRpcEndpoints = engineStatus?.activeRpcEndpoints || [];
+  const plannedWorkerCount = plan.nodes.filter(
     (node) => node.role === 'Worker' && node.isConnected && (node.allocatedLayers ?? 0) > 0
   ).length;
+  const shardedWorkerCount = engineStatus?.running
+    ? connectedWorkers.filter((w) => {
+        const ep = `${w.ip}:${w.ggmlRpcPort || w.rpcPort}`;
+        return activeRpcEndpoints.includes(ep);
+      }).length
+    : plannedWorkerCount;
   const totalConnectedWorkers = connectedWorkers.length;
   const isClusterView = activeTab === 'cluster' || activeTab === 'visualizer';
 
@@ -1022,6 +1035,8 @@ export function App() {
                   plan={plan}
                   activeModel={activeModel}
                   connectedWorkers={connectedWorkers}
+                  engineStatus={engineStatus}
+                  masterHardware={masterHardware}
                   onRefresh={refreshHardware}
                   onAutoBalance={() => handleApplyAndReload(true)}
                   onStopAndFree={handleStopEngine}
@@ -1105,7 +1120,7 @@ export function App() {
         onUpdateConfig={handleUpdateConfig}
         onApplyAndReload={handleApplyAndReload}
         onResetDefaults={handleResetDefaults}
-        onClose={() => setLoadConfigOpen(false)}
+        onClose={handleCloseLoadConfig}
         onOpenModels={() => setActiveTab('models')}
       />
       <ConnectModal />

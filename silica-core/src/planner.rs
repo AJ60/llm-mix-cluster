@@ -18,8 +18,9 @@ use crate::speculative::SpeculativeMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NodeOs {
+    #[default]
     Windows,
     Linux,
     Android,
@@ -27,8 +28,9 @@ pub enum NodeOs {
     WebGPU,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LinkTransport {
+    #[default]
     Local,
     UsbC,
     UsbRndis,
@@ -45,7 +47,7 @@ pub enum ThermalState {
     EmergencyOffload,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveNodeInput {
     pub node_id: String,
     pub label: String,
@@ -74,6 +76,22 @@ pub struct LiveNodeInput {
     pub native_rpc_ready: bool,
     pub ggml_rpc_port: Option<u16>,
     pub heartbeat_age_s: u64,
+    #[serde(default)]
+    pub local_gpus: Vec<crate::hardware::LocalGpuDevice>,
+    #[serde(default)]
+    pub swap_total_mb: f64,
+    #[serde(default)]
+    pub swap_free_mb: f64,
+    #[serde(default)]
+    pub ram_boost_bonus_mb: f64,
+    #[serde(default)]
+    pub ram_boost_enabled: bool,
+    #[serde(default)]
+    pub ram_boost_tier: Option<String>,
+    #[serde(default)]
+    pub secondary_cpu_rpc_port: Option<u16>,
+    #[serde(default)]
+    pub secondary_cpu_safe_cap_mb: f64,
 }
 
 fn serialize_manual_tensor_split<S>(
@@ -161,6 +179,8 @@ pub struct ModelLoadConfig {
     pub flash_attn: bool,
     #[serde(alias = "contBatching")]
     pub cont_batching: bool,
+    #[serde(default, alias = "reasoningMode")]
+    pub reasoning_mode: Option<String>, // "auto" | "off" | "on"
     #[serde(alias = "cacheReuse")]
     pub cache_reuse: u32,
     #[serde(alias = "kvUnified")]
@@ -206,6 +226,10 @@ impl ModelLoadConfig {
         } else {
             1024
         };
+        if card.arch_mode == crate::gguf::ModelArchMode::MoE && card.file_size_mb >= 9000.0 {
+            // Large/looped MoE models on Vulkan allocate multi-GB compute pp buffers above -ub 16.
+            cfg.ubatch_size = 16;
+        }
         cfg.mmproj_path = card.mmproj_path.clone();
         cfg
     }
@@ -233,6 +257,7 @@ impl Default for ModelLoadConfig {
             draft_max_tokens: 8,
             flash_attn: true,
             cont_batching: true,
+            reasoning_mode: None,
             cache_reuse: 256,
             kv_unified: true,
             no_kv_offload: None,
@@ -269,6 +294,29 @@ pub struct PlannedNodeAllocation {
     pub handoff_count: u32,
     pub estimated_handoff_ms: f64,
     pub native_rpc_ready: bool,
+    #[serde(default)]
+    pub ram_boost_mb: f64,
+    #[serde(default)]
+    pub ram_boost_tier: Option<String>,
+    #[serde(default)]
+    pub secondary_cpu_rpc_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierAllocation {
+    pub tier_id: String,
+    pub node_id: String,
+    pub label: String,
+    pub dev_id: String,
+    pub role: String,
+    pub layer_count: u32,
+    pub layer_start: Option<u32>,
+    pub layer_end: Option<u32>,
+    pub alloc_mb: f64,
+    pub safe_cap_mb: f64,
+    pub tensor_split_pct: f64,
+    pub ram_boost_mb: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +335,10 @@ pub struct ClusterPlanOutput {
     pub tensor_split: Vec<f64>,
     pub tensor_split_csv: String,
     pub rpc_endpoints_csv: Option<String>,
+    #[serde(default)]
+    pub device_list_arg: Option<String>,
+    #[serde(default)]
+    pub tier_allocations: Vec<TierAllocation>,
     pub nodes: Vec<PlannedNodeAllocation>,
     pub cli_args: Vec<String>,
 }
@@ -323,9 +375,15 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
     let raw_ram_cap = match node.os {
         NodeOs::Android => {
             let reserve = 256.0_f64.min(node.available_ram_mb * 0.15);
-            (node.available_ram_mb - reserve)
+            let phys_cap = (node.available_ram_mb - reserve)
                 .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0)
+                .max(0.0);
+            let boost = if node.ram_boost_enabled && node.ram_boost_bonus_mb > 0.0 {
+                node.ram_boost_bonus_mb.min(6144.0)
+            } else {
+                0.0
+            };
+            phys_cap + boost
         }
         NodeOs::Windows => {
             let reserve = (node.total_ram_mb * 0.22).max(2048.0);
@@ -377,6 +435,7 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
         "-c",
         "-ngl",
         "--tensor-split",
+        "-sm",
         "--rpc",
         "--jinja",
         "-fa",
@@ -701,6 +760,12 @@ pub fn compute_cluster_plan(
                     "Handshake-only listener — native ggml RPC opcode dispatch unavailable; 0 layers assigned"
                         .to_string(),
                 );
+            } else if node.heartbeat_age_s >= 25 {
+                pruned = true;
+                prune_reason = Some(format!(
+                    "Worker reconnecting (heartbeat {}s old) — excluded from RPC until fresh",
+                    node.heartbeat_age_s
+                ));
             } else if *thermal_state == ThermalState::EmergencyOffload
                 || (*safe_cap_mb + *vram_safe_mb) < 256.0
             {
@@ -753,6 +818,16 @@ pub fn compute_cluster_plan(
             handoff_count: 0,
             estimated_handoff_ms: 0.0,
             native_rpc_ready: node.native_rpc_ready,
+            ram_boost_mb: if node.ram_boost_enabled {
+                node.ram_boost_bonus_mb.max(0.0)
+            } else {
+                0.0
+            },
+            ram_boost_tier: node.ram_boost_tier.clone(),
+            secondary_cpu_rpc_addr: node
+                .secondary_cpu_rpc_port
+                .filter(|&p| p > 0)
+                .map(|p| format!("{}:{}", node.ip, p)),
         });
     }
 
@@ -882,10 +957,22 @@ pub fn compute_cluster_plan(
     // Workers are sized against a dedicated worker budget rather than the full model
     // including the master. The master's much larger memory would otherwise dominate the
     // score denominator and leave every worker with a single layer even when it has room
-    // for several. Placement is then solved exactly with actual per-layer costs so no
-    // node receives a span larger than its safe cap (unless the whole model cannot fit,
-    // in which case only the master prefix may overflow and streams via mmap).
-    const WORKER_LAYER_BUDGET_FRACTION: f64 = 0.60;
+    // for several. When Master exposes multiple accelerators (e.g. dGPU + iGPU + CPU),
+    // balance layers dynamically across all Master tiers + Worker GPU/CPU tiers.
+    let master_local_gpus = &evaluated[master_idx].0.local_gpus;
+    let worker_tier_count: usize = worker_indices
+        .iter()
+        .map(|&idx| {
+            let n = evaluated[idx].0;
+            if n.secondary_cpu_rpc_port.is_some() { 2 } else { 1 }
+        })
+        .sum();
+    let dynamic_worker_fraction = if master_local_gpus.len() >= 2 && worker_tier_count > 0 {
+        let master_tiers = master_local_gpus.len() + 1;
+        (worker_tier_count as f64 / (master_tiers + worker_tier_count) as f64).clamp(0.35, 0.60)
+    } else {
+        0.60
+    };
     let worker_score_sum: f64 = worker_indices
         .iter()
         .filter_map(|&idx| {
@@ -896,7 +983,7 @@ pub fn compute_cluster_plan(
         })
         .sum::<f64>()
         .max(1e-6);
-    let worker_budget = ((total_layers as f64) * WORKER_LAYER_BUDGET_FRACTION).floor() as u32;
+    let worker_budget = ((total_layers as f64) * dynamic_worker_fraction).floor() as u32;
     let mut targets = vec![0u32; ordered_indices.len()];
     for (pos, &idx) in ordered_indices.iter().enumerate().skip(1) {
         let score = raw_weights
@@ -1191,6 +1278,16 @@ pub fn compute_cluster_plan(
     } else {
         profiles.iter().map(|p| p.total_weight_mb).sum::<f64>() / profiles.len() as f64
     };
+    let avg_layer_cost_mb = if profiles.is_empty() {
+        1.0
+    } else {
+        profiles
+            .iter()
+            .map(|p| p.total_weight_mb + if auto_nkvo { 0.0 } else { p.kv_cache_mb })
+            .sum::<f64>()
+            / profiles.len() as f64
+    }
+    .max(1.0);
     let low_vram_large_moe = master_vram_total > 0.0
         && master_vram_total <= 4300.0
         && card.arch_mode == ModelArchMode::MoE
@@ -1212,47 +1309,447 @@ pub fn compute_cluster_plan(
     } else {
         0
     };
-    if let Some(ref rpc_csv) = rpc_endpoints_csv {
-        cli_args.push("--rpc".to_string());
-        cli_args.push(rpc_csv.clone());
-    }
-    if tensor_split.len() > 1 {
-        cli_args.push("--tensor-split".to_string());
-        cli_args.push(tensor_split_csv.clone());
-    }
-
     let ngl = cfg
         .gpu_offload_layers
         .unwrap_or(auto_ngl)
         .min(card.block_count);
     let worker_allocated_layers: u32 = allocations.iter().skip(1).map(|a| a.layer_count).sum();
-    if ngl == 0 {
-        if let Some(ref rpc_csv) = rpc_endpoints_csv {
-            if worker_allocated_layers > 0 {
-                let rpc_devs: Vec<String> = rpc_csv
-                    .split(',')
-                    .enumerate()
-                    .map(|(i, _)| format!("RPC{}", i))
-                    .collect();
-                cli_args.push("-ngl".to_string());
-                cli_args.push(worker_allocated_layers.min(card.block_count).to_string());
-                cli_args.push("-dev".to_string());
-                cli_args.push(rpc_devs.join(","));
+
+    let master_local_gpus = &evaluated[master_idx].0.local_gpus;
+    let mut tier_allocations: Vec<TierAllocation> = Vec::new();
+    let mut final_rpc_endpoints: Vec<String> = Vec::new();
+    let mut device_list_arg: Option<String> = None;
+
+    if !master_local_gpus.is_empty() {
+        // Multi-tier distribution across Master dGPU(s) -> Master iGPU(s) -> Master CPU ->
+        // Worker GPU(s) -> Worker CPU(s).
+        let master_layers = allocations[master_idx].layer_count;
+        let master_start = allocations[master_idx].layer_start.unwrap_or(0);
+        let master_ram_after_pinned =
+            (allocations[master_idx].safe_cap_mb - card.master_pinned_overhead_mb).max(0.0);
+        let igpu_count = master_local_gpus.iter().filter(|g| !g.is_discrete).count();
+        let igpu_each_ram_cap = if igpu_count > 0 {
+            // Reserve 50% of Master's remaining physical RAM for Master CPU so iGPU and CPU
+            // never double-count system memory.
+            (master_ram_after_pinned * 0.50) / igpu_count as f64
+        } else {
+            0.0
+        };
+
+        let mut master_gpu_caps: Vec<(&crate::hardware::LocalGpuDevice, u32, f64)> =
+            Vec::with_capacity(master_local_gpus.len());
+        for dev in master_local_gpus {
+            let safe_mb = if dev.is_discrete {
+                if low_vram_large_moe && !cfg.gpu_assist {
+                    0.0
+                } else {
+                    let free = if dev.free_mb > 0.0 {
+                        dev.free_mb
+                    } else {
+                        master_vram_safe
+                    };
+                    let reserve = if evaluated[master_idx].0.os == NodeOs::Windows {
+                        (dev.total_mb * 0.12).max(512.0)
+                    } else {
+                        (dev.total_mb * 0.08).max(256.0)
+                    };
+                    let capped = (free - reserve).max(0.0);
+                    if low_vram_large_moe && cfg.gpu_assist {
+                        capped * 0.35
+                    } else {
+                        capped
+                    }
+                }
             } else {
+                let dev_free = if dev.free_mb > 0.0 {
+                    (dev.free_mb - 512.0).max(0.0)
+                } else {
+                    igpu_each_ram_cap
+                };
+                dev_free.min(igpu_each_ram_cap)
+            };
+            let max_layers = if low_vram_large_moe && cfg.gpu_assist && dev.is_discrete {
+                (safe_mb / avg_layer_cost_mb).floor().clamp(0.0, 8.0) as u32
+            } else {
+                (safe_mb / avg_layer_cost_mb).floor().max(0.0) as u32
+            };
+            master_gpu_caps.push((dev, max_layers, safe_mb));
+        }
+
+        let master_tier_count = (master_local_gpus.len() + 1) as u32;
+        let equal_master_share =
+            ((master_layers as f64) / (master_tier_count.max(1) as f64)).ceil() as u32;
+        let mut master_gpu_layers = vec![0u32; master_gpu_caps.len()];
+        let mut rem_master = master_layers;
+
+        if let Some(manual_ngl) = cfg.gpu_offload_layers {
+            let mut target_offload = manual_ngl.min(master_layers);
+            for (i, (_, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
+                let take = target_offload.min(*cap_layers);
+                master_gpu_layers[i] = take;
+                target_offload -= take;
+                rem_master = rem_master.saturating_sub(take);
+            }
+        } else {
+            // Pass 1: give discrete GPUs up to their equal share (clamped to VRAM cap).
+            for (i, (dev, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
+                if !dev.is_discrete || rem_master == 0 {
+                    continue;
+                }
+                let take = equal_master_share.min(*cap_layers).min(rem_master);
+                master_gpu_layers[i] = take;
+                rem_master -= take;
+            }
+            // Pass 2: split remaining Master layers equally between iGPU(s) and Master CPU.
+            let rem_tiers = igpu_count as u32 + 1;
+            let igpu_equal = ((rem_master as f64) / (rem_tiers.max(1) as f64)).ceil() as u32;
+            for (i, (dev, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
+                if dev.is_discrete || rem_master == 0 {
+                    continue;
+                }
+                let take = igpu_equal.min(*cap_layers).min(rem_master);
+                master_gpu_layers[i] = take;
+                rem_master -= take;
+            }
+        }
+        let master_cpu_layers = rem_master;
+
+        // Collect offload device targets in exact priority order:
+        // Master dGPU -> Master iGPU -> Worker GPU(s) -> Worker CPU(s).
+        struct OffloadTarget {
+            tier_id: String,
+            node_id: String,
+            label: String,
+            dev_id: String,
+            role: String,
+            layers: u32,
+            alloc_mb: f64,
+            safe_cap_mb: f64,
+            ram_boost_mb: f64,
+            rpc_endpoint: Option<String>,
+        }
+        let mut offload_targets: Vec<OffloadTarget> = Vec::new();
+        for (i, ((dev, _, safe_mb), &layers)) in master_gpu_caps
+            .iter()
+            .zip(master_gpu_layers.iter())
+            .enumerate()
+        {
+            if layers == 0 {
+                continue;
+            }
+            offload_targets.push(OffloadTarget {
+                tier_id: format!("master-gpu-{}", i),
+                node_id: evaluated[master_idx].0.node_id.clone(),
+                label: format!("Master {} ({})", if dev.is_discrete { "dGPU" } else { "iGPU" }, dev.name),
+                dev_id: dev.dev_id.clone(),
+                role: if dev.is_discrete { "dgpu" } else { "igpu" }.to_string(),
+                layers,
+                alloc_mb: layers as f64 * avg_layer_cost_mb,
+                safe_cap_mb: *safe_mb,
+                ram_boost_mb: 0.0,
+                rpc_endpoint: None,
+            });
+        }
+
+        let reserved_primary_eps: HashSet<String> = worker_indices
+            .iter()
+            .filter_map(|&idx| {
+                let alloc = &allocations[idx];
+                if alloc.pruned || alloc.layer_count == 0 {
+                    return None;
+                }
+                let node = evaluated[idx].0;
+                Some(
+                    alloc
+                        .rpc_addr
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port))),
+                )
+            })
+            .collect();
+        let mut seen_rpc_eps: HashSet<String> = HashSet::new();
+        let mut next_rpc_idx = 0usize;
+        for &idx in &worker_indices {
+            let alloc = &allocations[idx];
+            if alloc.pruned || alloc.layer_count == 0 {
+                continue;
+            }
+            let node = evaluated[idx].0;
+            let primary_ep = alloc
+                .rpc_addr
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port)));
+            if !seen_rpc_eps.insert(primary_ep.clone()) {
+                continue;
+            }
+            let is_gpu_worker = node.vram_total_mb > 0.0;
+            let is_loopback_worker = node.ip == "127.0.0.1" || node.ip == "::1";
+            let can_use_secondary_cpu = !is_loopback_worker
+                && alloc.layer_count >= 2
+                && is_gpu_worker
+                && alloc
+                    .secondary_cpu_rpc_addr
+                    .as_ref()
+                    .is_some_and(|cpu_ep| !reserved_primary_eps.contains(cpu_ep) && !seen_rpc_eps.contains(cpu_ep));
+            if can_use_secondary_cpu {
+                let cpu_ep = alloc.secondary_cpu_rpc_addr.clone().unwrap();
+                seen_rpc_eps.insert(cpu_ep.clone());
+                let gpu_layers = (alloc.layer_count + 1) / 2;
+                let cpu_layers = alloc.layer_count - gpu_layers;
+                let gpu_mb = gpu_layers as f64 * avg_layer_cost_mb;
+                let cpu_mb = cpu_layers as f64 * avg_layer_cost_mb;
+
+                offload_targets.push(OffloadTarget {
+                    tier_id: format!("{}-gpu", alloc.node_id),
+                    node_id: alloc.node_id.clone(),
+                    label: format!("{} (GPU)", alloc.label),
+                    dev_id: format!("RPC{}", next_rpc_idx),
+                    role: "worker_gpu".to_string(),
+                    layers: gpu_layers,
+                    alloc_mb: gpu_mb,
+                    safe_cap_mb: (alloc.safe_cap_mb + alloc.vram_safe_mb - node.secondary_cpu_safe_cap_mb).max(gpu_mb),
+                    ram_boost_mb: alloc.ram_boost_mb,
+                    rpc_endpoint: Some(primary_ep),
+                });
+                next_rpc_idx += 1;
+
+                offload_targets.push(OffloadTarget {
+                    tier_id: format!("{}-cpu", alloc.node_id),
+                    node_id: alloc.node_id.clone(),
+                    label: format!("{} (CPU)", alloc.label),
+                    dev_id: format!("RPC{}", next_rpc_idx),
+                    role: "worker_cpu".to_string(),
+                    layers: cpu_layers,
+                    alloc_mb: cpu_mb,
+                    safe_cap_mb: node.secondary_cpu_safe_cap_mb.max(cpu_mb),
+                    ram_boost_mb: 0.0,
+                    rpc_endpoint: Some(cpu_ep),
+                });
+                next_rpc_idx += 1;
+            } else {
+                offload_targets.push(OffloadTarget {
+                    tier_id: alloc.node_id.clone(),
+                    node_id: alloc.node_id.clone(),
+                    label: format!("{} ({})", alloc.label, if is_gpu_worker { "GPU" } else { "CPU" }),
+                    dev_id: format!("RPC{}", next_rpc_idx),
+                    role: if is_gpu_worker { "worker_gpu" } else { "worker_cpu" }.to_string(),
+                    layers: alloc.layer_count,
+                    alloc_mb: alloc.alloc_mb,
+                    safe_cap_mb: alloc.safe_cap_mb + alloc.vram_safe_mb,
+                    ram_boost_mb: alloc.ram_boost_mb,
+                    rpc_endpoint: Some(primary_ep),
+                });
+                next_rpc_idx += 1;
+            }
+        }
+
+        final_rpc_endpoints = offload_targets
+            .iter()
+            .filter_map(|t| t.rpc_endpoint.clone())
+            .collect();
+        let rpc_csv_final = if final_rpc_endpoints.is_empty() {
+            None
+        } else {
+            Some(final_rpc_endpoints.join(","))
+        };
+        if let Some(ref rpc_csv) = rpc_csv_final {
+            cli_args.push("--rpc".to_string());
+            cli_args.push(rpc_csv.clone());
+        }
+
+        let total_offload_layers: u32 = offload_targets.iter().map(|t| t.layers).sum();
+        if total_offload_layers > 0 && !offload_targets.is_empty() {
+            let dev_arg = offload_targets
+                .iter()
+                .map(|t| t.dev_id.clone())
+                .collect::<Vec<_>>()
+                .join(",");
+            device_list_arg = Some(dev_arg.clone());
+            cli_args.push("-dev".to_string());
+            cli_args.push(dev_arg);
+            if offload_targets.len() > 1 {
+                cli_args.push("-sm".to_string());
+                cli_args.push("layer".to_string());
+                let w_sum: f64 = offload_targets
+                    .iter()
+                    .map(|t| (t.layers as f64).max(0.1))
+                    .sum::<f64>()
+                    .max(1e-6);
+                let ts_csv = offload_targets
+                    .iter()
+                    .map(|t| format!("{:.1}", (t.layers as f64 / w_sum * 100.0).max(0.1)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                cli_args.push("--tensor-split".to_string());
+                cli_args.push(ts_csv);
+            }
+            cli_args.push("-ngl".to_string());
+            cli_args.push(total_offload_layers.min(card.block_count).to_string());
+        } else {
+            device_list_arg = Some("none".to_string());
+            cli_args.push("-ngl".to_string());
+            cli_args.push("0".to_string());
+            cli_args.push("-dev".to_string());
+            cli_args.push("none".to_string());
+        }
+
+        // Record tier_allocations across all 5 roles for telemetry & UI.
+        let total_alloc_layers = card.block_count.max(1) as f64;
+        let mut cursor_layer = master_start;
+        for t in offload_targets.iter().filter(|t| t.node_id == evaluated[master_idx].0.node_id) {
+            let end_l = cursor_layer + t.layers - 1;
+            tier_allocations.push(TierAllocation {
+                tier_id: t.tier_id.clone(),
+                node_id: t.node_id.clone(),
+                label: t.label.clone(),
+                dev_id: t.dev_id.clone(),
+                role: t.role.clone(),
+                layer_count: t.layers,
+                layer_start: Some(cursor_layer),
+                layer_end: Some(end_l),
+                alloc_mb: t.alloc_mb,
+                safe_cap_mb: t.safe_cap_mb,
+                tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round() / 10.0,
+                ram_boost_mb: 0.0,
+            });
+            cursor_layer += t.layers;
+        }
+        if master_cpu_layers > 0 {
+            let cpu_end = cursor_layer + master_cpu_layers - 1;
+            let cpu_alloc_mb = (master_cpu_layers as f64 * avg_layer_cost_mb) + card.master_pinned_overhead_mb;
+            tier_allocations.push(TierAllocation {
+                tier_id: "master-cpu".to_string(),
+                node_id: evaluated[master_idx].0.node_id.clone(),
+                label: "Master CPU".to_string(),
+                dev_id: "CPU".to_string(),
+                role: "cpu".to_string(),
+                layer_count: master_cpu_layers,
+                layer_start: Some(cursor_layer),
+                layer_end: Some(cpu_end),
+                alloc_mb: cpu_alloc_mb,
+                safe_cap_mb: allocations[master_idx].safe_cap_mb,
+                tensor_split_pct: (master_cpu_layers as f64 / total_alloc_layers * 100.0 * 10.0).round() / 10.0,
+                ram_boost_mb: 0.0,
+            });
+            cursor_layer += master_cpu_layers;
+        }
+        for t in offload_targets.iter().filter(|t| t.node_id != evaluated[master_idx].0.node_id) {
+            let end_l = cursor_layer + t.layers - 1;
+            tier_allocations.push(TierAllocation {
+                tier_id: t.tier_id.clone(),
+                node_id: t.node_id.clone(),
+                label: t.label.clone(),
+                dev_id: t.dev_id.clone(),
+                role: t.role.clone(),
+                layer_count: t.layers,
+                layer_start: Some(cursor_layer),
+                layer_end: Some(end_l),
+                alloc_mb: t.alloc_mb,
+                safe_cap_mb: t.safe_cap_mb,
+                tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round() / 10.0,
+                ram_boost_mb: t.ram_boost_mb,
+            });
+            cursor_layer += t.layers;
+        }
+    } else {
+        // Legacy path when no `--list-devices` GPUs were enumerated.
+        let cli_tensor_split_csv =
+            if ngl > 0 && rpc_endpoints_csv.is_some() && worker_allocated_layers > 0 {
+                if cfg.manual_tensor_split.is_some() {
+                    tensor_split_csv.clone()
+                } else {
+                    let weights: Vec<f64> = ordered_indices
+                        .iter()
+                        .map(|&idx| {
+                            if allocations[idx].is_master {
+                                master_vram_safe.max(1.0)
+                            } else {
+                                allocations[idx].alloc_mb.max(1.0)
+                            }
+                        })
+                        .collect();
+                    let w_sum = weights.iter().sum::<f64>().max(1e-6);
+                    weights
+                        .iter()
+                        .map(|w| format!("{:.1}", (w / w_sum * 100.0).max(0.1)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            } else {
+                tensor_split_csv.clone()
+            };
+
+        if let Some(ref rpc_csv) = rpc_endpoints_csv {
+            cli_args.push("--rpc".to_string());
+            cli_args.push(rpc_csv.clone());
+            final_rpc_endpoints = rpc_csv.split(',').map(ToOwned::to_owned).collect();
+        }
+        if tensor_split.len() > 1
+            && !(ngl == 0 && rpc_endpoints_csv.is_some() && worker_allocated_layers > 0)
+        {
+            cli_args.push("--tensor-split".to_string());
+            cli_args.push(cli_tensor_split_csv);
+        }
+
+        if ngl == 0 {
+            if let Some(ref rpc_csv) = rpc_endpoints_csv {
+                if worker_allocated_layers > 0 {
+                    let rpc_devs: Vec<String> = rpc_csv
+                        .split(',')
+                        .enumerate()
+                        .map(|(i, _)| format!("RPC{}", i))
+                        .collect();
+                    let dev_str = rpc_devs.join(",");
+                    device_list_arg = Some(dev_str.clone());
+                    cli_args.push("-ngl".to_string());
+                    cli_args.push(worker_allocated_layers.min(card.block_count).to_string());
+                    cli_args.push("-dev".to_string());
+                    cli_args.push(dev_str);
+                } else {
+                    device_list_arg = Some("none".to_string());
+                    cli_args.push("-ngl".to_string());
+                    cli_args.push("0".to_string());
+                    cli_args.push("-dev".to_string());
+                    cli_args.push("none".to_string());
+                }
+            } else {
+                device_list_arg = Some("none".to_string());
                 cli_args.push("-ngl".to_string());
                 cli_args.push("0".to_string());
                 cli_args.push("-dev".to_string());
                 cli_args.push("none".to_string());
             }
         } else {
+            let total_ngl = if rpc_endpoints_csv.is_some() {
+                (ngl + worker_allocated_layers).min(card.block_count)
+            } else {
+                ngl
+            };
             cli_args.push("-ngl".to_string());
-            cli_args.push("0".to_string());
-            cli_args.push("-dev".to_string());
-            cli_args.push("none".to_string());
+            cli_args.push(total_ngl.to_string());
         }
+    }
+    let rpc_endpoints_csv = if final_rpc_endpoints.is_empty() {
+        rpc_endpoints_csv
     } else {
-        cli_args.push("-ngl".to_string());
-        cli_args.push(ngl.to_string());
+        Some(final_rpc_endpoints.join(","))
+    };
+
+    if card.arch_mode == ModelArchMode::MoE
+        && card.file_size_mb >= 9000.0
+        && device_list_arg
+            .as_deref()
+            .unwrap_or("")
+            .contains("Vulkan")
+    {
+        if let Some(pos) = cli_args.iter().position(|a| a == "-ub") {
+            if let Some(val) = cli_args.get_mut(pos + 1) {
+                let parsed = val.parse::<u32>().unwrap_or(256);
+                if parsed > 16 {
+                    *val = "16".to_string();
+                }
+            }
+        }
     }
 
     if let Some(t) = cfg.threads {
@@ -1262,6 +1759,11 @@ pub fn compute_cluster_plan(
 
     if cfg.enable_jinja {
         cli_args.push("--jinja".to_string());
+    }
+    if cfg.reasoning_mode.as_deref() == Some("off") {
+        cli_args.push("--reasoning-budget".to_string());
+        cli_args.push("0".to_string());
+        cli_args.push("--no-reasoning-preserve".to_string());
     }
     if cfg.flash_attn {
         cli_args.push("-fa".to_string());
@@ -1319,6 +1821,8 @@ pub fn compute_cluster_plan(
         tensor_split,
         tensor_split_csv,
         rpc_endpoints_csv,
+        device_list_arg,
+        tier_allocations,
         nodes: allocations,
         cli_args,
     }
@@ -1409,6 +1913,7 @@ mod tests {
             native_rpc_ready: true,
             ggml_rpc_port: None,
             heartbeat_age_s: 0,
+            ..Default::default()
         }
     }
 
@@ -1451,6 +1956,7 @@ mod tests {
             native_rpc_ready: true,
             ggml_rpc_port: None,
             heartbeat_age_s: 3,
+            ..Default::default()
         }
     }
 
@@ -1933,5 +2439,202 @@ mod tests {
             .cli_args
             .windows(2)
             .any(|w| w[0] == "-dev" && w[1] == "none"));
+    }
+
+    #[test]
+    fn rpc_workers_with_master_vram_offload_sum_to_master_plus_workers() {
+        let card = sample_card(65, 160.0, ModelArchMode::Dense, None);
+        let worker = android_worker("samsung", 4096.0, LinkTransport::UsbC, 12.0, 25.0);
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(16384.0, 4096.0), worker],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let worker_layers: u32 = plan
+            .nodes
+            .iter()
+            .filter(|n| !n.is_master && !n.pruned)
+            .map(|n| n.layer_count)
+            .sum();
+        assert!(worker_layers > 0);
+        let ngl: u32 = plan
+            .cli_args
+            .windows(2)
+            .find(|w| w[0] == "-ngl")
+            .expect("-ngl flag")[1]
+            .parse()
+            .expect("numeric ngl");
+        assert!(ngl > worker_layers, "expected master VRAM + worker layers, got {ngl} <= {worker_layers}");
+    }
+
+    #[test]
+    fn excludes_reconnecting_worker_from_rpc_while_keeping_healthy_workers() {
+        let card = sample_card(32, 300.0, ModelArchMode::Dense, None);
+        let healthy = android_worker("healthy", 6144.0, LinkTransport::UsbC, 5.0, 30.0);
+        let mut stale = android_worker("stale", 6144.0, LinkTransport::WifiLan, 20.0, 30.0);
+        stale.heartbeat_age_s = 27;
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(8192.0, 2048.0), healthy, stale],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let stale_node = plan.nodes.iter().find(|n| n.node_id.contains("stale")).unwrap();
+        let healthy_node = plan.nodes.iter().find(|n| n.node_id.contains("healthy")).unwrap();
+        assert!(stale_node.pruned);
+        assert!(!healthy_node.pruned);
+        assert!(healthy_node.layer_count > 0);
+    }
+
+    #[test]
+    fn distributes_layers_across_master_dgpu_igpu_cpu_and_worker_gpu_cpu_with_ram_boost() {
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].dev_id, "Vulkan1");
+        assert!(parsed[0].is_discrete);
+        assert_eq!(parsed[1].dev_id, "Vulkan0");
+        assert!(!parsed[1].is_discrete);
+
+        let card = sample_card(65, 250.0, ModelArchMode::Dense, None);
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::WifiLan, 20.0, 30.0);
+        samsung.vram_total_mb = 7299.0;
+        samsung.vram_free_mb = 3600.0;
+        samsung.ggml_rpc_port = Some(51055);
+        samsung.secondary_cpu_rpc_port = Some(51057);
+        samsung.secondary_cpu_safe_cap_mb = 1200.0;
+        samsung.ram_boost_enabled = true;
+        samsung.ram_boost_bonus_mb = 1500.0;
+        samsung.ram_boost_tier = Some("+4GB".into());
+
+        let mut redmi = android_worker("redmi", 3549.0, LinkTransport::WifiLan, 25.0, 31.0);
+        redmi.ggml_rpc_port = Some(51056);
+        redmi.ram_boost_enabled = true;
+        redmi.ram_boost_bonus_mb = 900.0;
+        redmi.ram_boost_tier = Some("+2GB".into());
+
+        let plan = compute_cluster_plan(
+            &card,
+            &[master, samsung, redmi],
+            &ModelLoadConfig::default(),
+            None,
+        );
+
+        let dev_flag = plan
+            .cli_args
+            .windows(2)
+            .find(|w| w[0] == "-dev")
+            .map(|w| w[1].clone())
+            .expect("-dev flag");
+        assert!(dev_flag.starts_with("Vulkan1,Vulkan0,RPC0"), "unexpected -dev: {dev_flag}");
+        assert!(plan.cli_args.windows(2).any(|w| w[0] == "-sm" && w[1] == "layer"));
+        assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
+
+        // Master CPU must retain layers (< 65 offloaded via -ngl).
+        let ngl: u32 = plan
+            .cli_args
+            .windows(2)
+            .find(|w| w[0] == "-ngl")
+            .unwrap()[1]
+            .parse()
+            .unwrap();
+        assert!(ngl < card.block_count, "expected Master CPU remainder, got ngl={ngl}");
+
+        assert!(plan.tier_allocations.iter().any(|t| t.role == "dgpu" && t.layer_count > 0));
+        assert!(plan.tier_allocations.iter().any(|t| t.role == "igpu" && t.layer_count > 0));
+        assert!(plan.tier_allocations.iter().any(|t| t.role == "cpu" && t.layer_count > 0));
+        assert!(plan.tier_allocations.iter().any(|t| t.role == "worker_gpu" && t.layer_count > 0));
+        assert!(plan.tier_allocations.iter().any(|t| t.role == "worker_cpu" && t.layer_count > 0));
+
+        let samsung_alloc = plan.nodes.iter().find(|n| n.node_id == "samsung").unwrap();
+        assert!(!samsung_alloc.pruned);
+        assert!(samsung_alloc.ram_boost_mb >= 1499.0);
+    }
+
+    #[test]
+    fn usb_loopback_workers_never_emit_duplicate_rpc_endpoints_or_invalid_dev() {
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        let card = sample_card(32, 220.0, ModelArchMode::Dense, None);
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::UsbC, 2.0, 30.0);
+        samsung.ip = "127.0.0.1".into();
+        samsung.rpc_port = 50055;
+        samsung.ggml_rpc_port = Some(51055);
+        samsung.vram_total_mb = 7299.0;
+        samsung.secondary_cpu_rpc_port = Some(51056);
+
+        let mut redmi = android_worker("redmi", 3549.0, LinkTransport::UsbC, 2.0, 30.0);
+        redmi.ip = "127.0.0.1".into();
+        redmi.rpc_port = 50056;
+        redmi.ggml_rpc_port = Some(51056);
+
+        let plan = compute_cluster_plan(
+            &card,
+            &[master, samsung, redmi],
+            &ModelLoadConfig::default(),
+            None,
+        );
+
+        let rpc_arg = plan
+            .cli_args
+            .windows(2)
+            .find(|w| w[0] == "--rpc")
+            .expect("--rpc flag")[1]
+            .clone();
+        let rpc_list: Vec<&str> = rpc_arg.split(',').collect();
+        let unique: std::collections::HashSet<&str> = rpc_list.iter().copied().collect();
+        assert_eq!(rpc_list.len(), unique.len(), "duplicate --rpc endpoints: {rpc_arg}");
+
+        let dev_arg = plan
+            .cli_args
+            .windows(2)
+            .find(|w| w[0] == "-dev")
+            .expect("-dev flag")[1]
+            .clone();
+        let rpc_devs: Vec<&str> = dev_arg
+            .split(',')
+            .filter(|d| d.starts_with("RPC"))
+            .collect();
+        assert_eq!(
+            rpc_devs.len(),
+            rpc_list.len(),
+            "-dev RPC count ({dev_arg}) must match --rpc count ({rpc_arg})"
+        );
+    }
+
+    #[test]
+    fn large_moe_vulkan_caps_ubatch_to_16() {
+        let mut card = sample_card(24, 599.2, ModelArchMode::MoE, None);
+        card.file_size_mb = 14381.0;
+        let mut master = master_node(32768.0, 4096.0);
+        master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+            dev_id: "Vulkan0".to_string(),
+            name: "AMD Radeon(TM) Graphics".to_string(),
+            total_mb: 16302.0,
+            free_mb: 15486.0,
+            is_discrete: false,
+        }];
+        let cfg = ModelLoadConfig {
+            ubatch_size: 512,
+            ..Default::default()
+        };
+        let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        let ub = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "-ub")
+            .expect("-ub flag");
+        assert_eq!(ub[1], "16");
     }
 }

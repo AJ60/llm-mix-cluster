@@ -323,7 +323,8 @@ namespace silica {
 
 // Minimum Vulkan API version (1.2.0) and push-constant budget (256 bytes) required by
 // ggml-vulkan compute dispatch shaders on Android mobile GPUs.
-constexpr uint32_t kMinVulkanApiVersion = VK_MAKE_API_VERSION(0, 1, 2, 0);
+constexpr uint32_t kMinVulkanApiVersion = VK_MAKE_API_VERSION(0, 1, 1, 0);
+constexpr uint32_t kVulkan12ApiVersion = VK_MAKE_API_VERSION(0, 1, 2, 0);
 constexpr uint32_t kMinRequiredPushConstantsSize = 256U;
 constexpr uint32_t kMinComputeWorkGroupInvocations = 128U;
 constexpr const char* kVkKhr16BitStorageExt = "VK_KHR_16bit_storage";
@@ -503,7 +504,7 @@ inline RpcBackendConfig evaluate_vulkan_physical_device(
     if (probe.api_version < kMinVulkanApiVersion) {
         return select_neon_fallback(
             "Vulkan apiVersion " + format_vk_version(probe.api_version) +
-            " < 1.2 on " + probe.device_name +
+            " < 1.1 on " + probe.device_name +
             " -> GPU backend disabled, using ARMv8.0-A NEON multi-threaded CPU"
         );
     }
@@ -853,7 +854,7 @@ inline void apply_rpc_backend_environment(const RpcBackendConfig& cfg) {
  */
 inline std::string format_probe_report(const RpcBackendConfig& cfg) {
     std::ostringstream oss;
-    const bool vk_12_plus = cfg.vulkan_probe.api_version >= kMinVulkanApiVersion;
+    const bool vk_12_plus = cfg.vulkan_probe.api_version >= kVulkan12ApiVersion;
     const bool vk_compute_verified = cfg.vulkan_probe.has_compute_queue &&
                                      cfg.vulkan_probe.max_compute_work_group_invocations >= kMinComputeWorkGroupInvocations;
     const bool vk_16bit_verified = cfg.vulkan_probe.has_khr_16bit_storage_ext &&
@@ -1113,9 +1114,16 @@ inline bool start_ggml_rpc_server(
         // Expose the verified Vulkan GPU when the startup probe enabled it; otherwise fall
         // back to the CPU device. A single device keeps the master's per-node memory
         // accounting predictable, and mobile GPUs share system RAM anyway.
-        ggml_backend_dev_t device = gpu_backend_enabled
-            ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)
-            : nullptr;
+        ggml_backend_dev_t device = nullptr;
+        if (gpu_backend_enabled) {
+            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (device == nullptr) {
+                device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            }
+            if (device == nullptr) {
+                device = ggml_backend_dev_by_name("Vulkan0");
+            }
+        }
         if (device == nullptr) {
             device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         }
@@ -1131,10 +1139,11 @@ inline bool start_ggml_rpc_server(
         );
     }).detach();
 
+    const std::string probe_endpoint = "127.0.0.1:" + std::to_string(port);
     for (int attempt = 0; attempt < 40; ++attempt) {
         size_t free_mem = 0;
         size_t total_mem = 0;
-        ggml_backend_rpc_get_device_memory(endpoint.c_str(), 0, &free_mem, &total_mem);
+        ggml_backend_rpc_get_device_memory(probe_endpoint.c_str(), 0, &free_mem, &total_mem);
         if (total_mem > 0) {
             if (!cache_dir.empty()) {
                 const std::string marker = std::string(env_cache) + "/ggml_rpc_ready_" + std::to_string(port);
@@ -1228,7 +1237,8 @@ Java_com_example_service_NativeVulkanBridge_nativeProbePhysicalDeviceProperties(
 #if !defined(RPC_SERVER_LIBRARY_ONLY)
 int main(int argc, char** argv) {
     int32_t threads = 0; // 0 = auto-select optimal multi-threaded NEON core budget
-    bool force_cpu = false;
+    const char* env_force_cpu = std::getenv("SILICA_FORCE_CPU");
+    bool force_cpu = (env_force_cpu != nullptr && std::strcmp(env_force_cpu, "1") == 0);
     bool probe_only = false;
     std::string host = "0.0.0.0";
     int port = 50055;

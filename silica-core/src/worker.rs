@@ -237,6 +237,8 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     ggml_rpc_opcode_ready: Some(true),
                     ggml_rpc_port: None,
                     calibration_score: None,
+                    backend_type: None,
+                    ..Default::default()
                 };
 
                 let mut req = client

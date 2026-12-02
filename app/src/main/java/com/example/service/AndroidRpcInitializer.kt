@@ -22,16 +22,37 @@ object VulkanDriverStabilityStore {
     private const val PREFS_NAME = "silica_vulkan_stability_prefs"
     private const val KEY_UNSTABLE_FINGERPRINT = "unstable_driver_fingerprint"
     private const val KEY_UNSTABLE_REASON = "unstable_driver_reason"
+    private const val KEY_UNSTABLE_TIMESTAMP_MS = "unstable_driver_timestamp_ms"
+    private const val KEY_UNSTABLE_APP_UPDATE_MS = "unstable_driver_app_update_ms"
+    private const val UNSTABLE_COOLDOWN_MS = 30L * 60L * 1000L
 
     fun currentDeviceFingerprint(): String {
         return runCatching { Build.FINGERPRINT }.getOrNull()?.takeIf { it.isNotBlank() } ?: "unknown-fingerprint"
+    }
+
+    private fun currentAppUpdateTimeMs(context: Context): Long {
+        return runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        }.getOrDefault(0L)
     }
 
     fun isDriverMarkedUnstable(context: Context, fingerprint: String = currentDeviceFingerprint()): Boolean {
         return runCatching {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val saved = prefs.getString(KEY_UNSTABLE_FINGERPRINT, null)
-            !saved.isNullOrBlank() && saved == fingerprint
+            if (saved.isNullOrBlank() || saved != fingerprint) {
+                return@runCatching false
+            }
+            val currentUpdateMs = currentAppUpdateTimeMs(context)
+            val savedUpdateMs = prefs.getLong(KEY_UNSTABLE_APP_UPDATE_MS, 0L)
+            val markedAtMs = prefs.getLong(KEY_UNSTABLE_TIMESTAMP_MS, 0L)
+            val expired = markedAtMs <= 0L || (System.currentTimeMillis() - markedAtMs) > UNSTABLE_COOLDOWN_MS
+            if ((currentUpdateMs > 0L && savedUpdateMs != currentUpdateMs) || expired) {
+                clearDriverUnstable(context)
+                return@runCatching false
+            }
+            true
         }.getOrDefault(false)
     }
 
@@ -42,6 +63,8 @@ object VulkanDriverStabilityStore {
                 .edit()
                 .putString(KEY_UNSTABLE_FINGERPRINT, fingerprint)
                 .putString(KEY_UNSTABLE_REASON, reason.take(160))
+                .putLong(KEY_UNSTABLE_TIMESTAMP_MS, System.currentTimeMillis())
+                .putLong(KEY_UNSTABLE_APP_UPDATE_MS, currentAppUpdateTimeMs(context))
                 .apply()
         }
     }
@@ -53,6 +76,8 @@ object VulkanDriverStabilityStore {
                 .edit()
                 .remove(KEY_UNSTABLE_FINGERPRINT)
                 .remove(KEY_UNSTABLE_REASON)
+                .remove(KEY_UNSTABLE_TIMESTAMP_MS)
+                .remove(KEY_UNSTABLE_APP_UPDATE_MS)
                 .apply()
         }
     }
@@ -546,11 +571,11 @@ object VulkanComputeProber {
             )
         }
 
-        if (vulkanVersionCode in 1 until VULKAN_VERSION_1_2) {
+        if (vulkanVersionCode in 1 until VULKAN_VERSION_1_1) {
             return reject(
-                reason = "Vulkan $versionLabel < 1.2 (Vulkan 1.2+ & VK_KHR_16bit_storage required) -> forced ARM NEON CPU path (${elapsedMs}ms)",
+                reason = "Vulkan $versionLabel < 1.1 (Vulkan 1.1+ & VK_KHR_16bit_storage required) -> forced ARM NEON CPU path (${elapsedMs}ms)",
                 hasCompute = true,
-                deviceName = "Vulkan $versionLabel (< 1.2)"
+                deviceName = "Vulkan $versionLabel (< 1.1)"
             )
         }
 
@@ -607,14 +632,14 @@ object VulkanComputeProber {
             }
         }
 
-        // PhysicalDeviceProperties gate 0: explicit Vulkan 1.2+ and compute queue support (VK_QUEUE_COMPUTE_BIT)
+        // PhysicalDeviceProperties gate 0: explicit Vulkan 1.1+ and compute queue support (VK_QUEUE_COMPUTE_BIT)
         val nativeApiCode = parsedProps.vulkanApiVersionCode
-        if (nativeApiCode != null && nativeApiCode in 1 until VULKAN_VERSION_1_2) {
+        if (nativeApiCode != null && nativeApiCode in 1 until VULKAN_VERSION_1_1) {
             val nativeApiLabel = formatVulkanVersion(nativeApiCode)
             return reject(
-                reason = "Native Vulkan probe reported API $nativeApiLabel < 1.2 on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
+                reason = "Native Vulkan probe reported API $nativeApiLabel < 1.1 on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
                 hasCompute = true,
-                deviceName = "$detectedDeviceName (Vulkan $nativeApiLabel < 1.2)",
+                deviceName = "$detectedDeviceName (Vulkan $nativeApiLabel < 1.1)",
                 apiVersion = nativeApiLabel,
                 armv80Fallback = true
             )
@@ -624,9 +649,9 @@ object VulkanComputeProber {
             vulkanVersionCode > 0 -> vulkanVersionCode
             else -> 0
         }
-        if (requireExplicit16BitVerification && effectiveApiCode < VULKAN_VERSION_1_2) {
+        if (requireExplicit16BitVerification && effectiveApiCode < VULKAN_VERSION_1_1) {
             return reject(
-                reason = "Vulkan 1.2+ API version not explicitly confirmed on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
+                reason = "Vulkan 1.1+ API version not explicitly confirmed on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
                 hasCompute = true,
                 deviceName = "$detectedDeviceName (Vulkan Version Unverified)",
                 apiVersion = if (effectiveApiCode > 0) formatVulkanVersion(effectiveApiCode) else "Unknown",

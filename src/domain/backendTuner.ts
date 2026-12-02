@@ -100,7 +100,7 @@ export function createDefaultBackendTuningConfig(
     forceNoMmap: null, // auto (>=1.15x pool margin)
     threads: null,
     batchSize: model.architecture === 'Ternary' || model.sizeMb >= 10000 ? 512 : 1024,
-    ubatchSize: 256,
+    ubatchSize: model.architecture === 'MoE' && model.sizeMb >= 9000 ? 16 : 256,
     enableJinja: true,
     mmprojPath: model.mmprojPath ?? '',
   };

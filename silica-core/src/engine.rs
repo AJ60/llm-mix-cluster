@@ -394,9 +394,21 @@ impl EngineSupervisor {
         if !args.iter().any(|a| a == "--rpc") {
             return None;
         }
-        let had_rpc_dev = args
+        let local_devs: Vec<String> = args
             .windows(2)
-            .any(|w| w[0] == "-dev" && w[1].contains("RPC"));
+            .find(|w| w[0] == "-dev")
+            .map(|w| {
+                w[1].split(',')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty() && !d.starts_with("RPC") && *d != "none")
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let had_rpc_only_dev = args
+            .windows(2)
+            .any(|w| w[0] == "-dev" && w[1].contains("RPC"))
+            && local_devs.is_empty();
         let mut out = Vec::with_capacity(args.len());
         let mut iter = args.iter().cloned().peekable();
         while let Some(arg) = iter.next() {
@@ -405,20 +417,45 @@ impl EngineSupervisor {
                     let _ = iter.next();
                 }
                 "--tensor-split" | "-ts" => {
+                    if let Some(raw_ts) = iter.next() {
+                        if local_devs.len() > 1 {
+                            let kept: Vec<f64> = raw_ts
+                                .split(',')
+                                .take(local_devs.len())
+                                .filter_map(|v| v.trim().parse::<f64>().ok())
+                                .collect();
+                            let sum: f64 = kept.iter().sum();
+                            if kept.len() == local_devs.len() && sum > 0.0 {
+                                out.push(arg);
+                                out.push(
+                                    kept.iter()
+                                        .map(|w| format!("{:.1}", (w / sum * 100.0).max(0.1)))
+                                        .collect::<Vec<_>>()
+                                        .join(","),
+                                );
+                            }
+                        }
+                    }
+                }
+                "-sm" if local_devs.len() <= 1 => {
                     let _ = iter.next();
                 }
-                "-ngl" if had_rpc_dev => {
+                "-ngl" if had_rpc_only_dev => {
                     out.push(arg);
                     if iter.peek().is_some() {
                         out.push("0".to_string());
                         let _ = iter.next();
                     }
                 }
-                "-dev" if had_rpc_dev => {
+                "-dev" => {
                     out.push(arg);
                     if iter.peek().is_some() {
-                        out.push("none".to_string());
                         let _ = iter.next();
+                        if !local_devs.is_empty() {
+                            out.push(local_devs.join(","));
+                        } else {
+                            out.push("none".to_string());
+                        }
                     }
                 }
                 _ => out.push(arg),
@@ -436,12 +473,36 @@ impl EngineSupervisor {
             || (lower.contains("rpc") && lower.contains("peer closed"))
     }
 
+    fn vulkan_ubatch_retry_args(args: &[String]) -> Option<Vec<String>> {
+        let uses_vulkan = args
+            .windows(2)
+            .any(|w| w[0] == "-dev" && w[1].contains("Vulkan"));
+        if !uses_vulkan {
+            return None;
+        }
+        let mut retry = args.to_vec();
+        if let Some(pos) = retry.iter().position(|a| a == "-ub") {
+            if let Some(val) = retry.get_mut(pos + 1) {
+                let parsed = val.parse::<u32>().unwrap_or(256);
+                if parsed > 16 {
+                    *val = "16".to_string();
+                    return Some(retry);
+                }
+            }
+            return None;
+        }
+        retry.push("-ub".to_string());
+        retry.push("16".to_string());
+        Some(retry)
+    }
+
     fn is_vram_oom(log: &str) -> bool {
         let lower = log.to_ascii_lowercase();
         log.contains("ErrorOutOfDeviceMemory")
             || lower.contains("out of device memory")
             || lower.contains("failed to allocate vulkan")
             || lower.contains("failed to allocate compute buffers")
+            || lower.contains("failed to allocate compute pp buffers")
             || lower.contains("cuda error: out of memory")
             || lower.contains("cudamalloc failed")
     }
@@ -758,6 +819,25 @@ impl EngineSupervisor {
                     drop(st);
 
                     if Self::is_vram_oom(&tail) {
+                        if let Some(retry_args) = Self::vulkan_ubatch_retry_args(&cli_args) {
+                            let _ = self.events_tx.send(
+                                "Vulkan compute buffer OOM - retrying with -ub 16 (preserving GPU + RPC offload)"
+                                    .to_string(),
+                            );
+                            return Box::pin(self.hot_reload_impl(
+                                binary,
+                                retry_args,
+                                model_name.clone(),
+                                has_mmproj,
+                                drain_grace,
+                                allow_safe_retry,
+                                allow_master_only,
+                            ))
+                            .await
+                            .map_err(|e| {
+                                format!("Vulkan -ub 16 retry failed: {}", e)
+                            });
+                        }
                         if let Some(retry_args) = Self::cpu_only_retry_args(&cli_args) {
                             let _ = self.events_tx.send(
                                 "GPU VRAM exhausted - retrying with CPU-only inference".to_string(),
@@ -1035,6 +1115,31 @@ mod tests {
             "CUDA error: out of memory at ggml-cuda.cu"
         ));
         assert!(EngineSupervisor::is_vram_oom("cudaMalloc failed"));
+        assert!(EngineSupervisor::is_vram_oom(
+            "failed to initialize the context: failed to allocate compute pp buffers"
+        ));
         assert!(!EngineSupervisor::is_vram_oom("model loaded successfully"));
+    }
+
+    #[test]
+    fn vulkan_ubatch_retry_args_caps_large_ubatch_preserving_rpc() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "-ub",
+            "256",
+            "--rpc",
+            "127.0.0.1:51055",
+            "-dev",
+            "Vulkan0,RPC0",
+            "--tensor-split",
+            "60.0,40.0",
+        ]);
+        let retried = EngineSupervisor::vulkan_ubatch_retry_args(&args)
+            .expect("should clamp -ub > 16 on Vulkan OOM");
+        assert!(retried.windows(2).any(|w| w[0] == "-ub" && w[1] == "16"));
+        assert!(retried.windows(2).any(|w| w[0] == "--rpc" && w[1] == "127.0.0.1:51055"));
+        assert!(retried.windows(2).any(|w| w[0] == "-dev" && w[1] == "Vulkan0,RPC0"));
+        assert!(EngineSupervisor::vulkan_ubatch_retry_args(&retried).is_none());
     }
 }

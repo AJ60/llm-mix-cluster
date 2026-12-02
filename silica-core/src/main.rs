@@ -92,6 +92,7 @@ struct AppState {
     reload_active_job: Arc<RwLock<Option<String>>>,
     reload_job_seq: Arc<AtomicU64>,
     assignment_epoch: Arc<AtomicU64>,
+    baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
     port: u16,
 }
 
@@ -319,6 +320,7 @@ async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
         "availableRamMb": hw.available_ram_mb,
         "vramMb": hw.vram_total_mb,
         "gpuName": hw.gpu_name,
+        "localGpus": hw.local_gpus,
         "cpuModel": hw.arch,
         "cores": hw.cpu_cores,
         "bigCores": hw.big_cores,
@@ -735,6 +737,14 @@ async fn perform_reload(
         native_rpc_ready: true,
         ggml_rpc_port: None,
         heartbeat_age_s: 0,
+        local_gpus: {
+            let mut gpus = hw.local_gpus.clone();
+            if gpus.is_empty() && !cfg.binary_path.as_deref().unwrap_or("").trim().is_empty() {
+                gpus = crate::hardware::probe_llama_local_devices(cfg.binary_path.as_deref(), hw.total_ram_mb);
+            }
+            gpus
+        },
+        ..Default::default()
     }];
     nodes.extend(state.registry.active_verified_workers().await);
 
@@ -764,6 +774,23 @@ async fn perform_reload(
     report_reload_progress(&state, None, "planning", 45, "Layer placement planned").await;
     report_reload_progress(&state, None, "spawning", 65, "Starting llama-server").await;
 
+    let rpc_worker_count = plan
+        .cli_args
+        .windows(2)
+        .find(|w| w[0] == "--rpc")
+        .map(|w| w[1].split(',').filter(|s| !s.trim().is_empty()).count() as u64)
+        .unwrap_or(0);
+    let has_wifi_rpc = plan
+        .nodes
+        .iter()
+        .any(|n| !n.is_master && !n.pruned && n.layer_count > 0 && matches!(n.transport, planner::LinkTransport::WifiLan));
+    let startup_timeout = if rpc_worker_count > 0 {
+        let per_worker = if has_wifi_rpc { 90 } else { 30 };
+        let base = if has_wifi_rpc { 60 } else { 30 };
+        Duration::from_secs((base + per_worker * rpc_worker_count).clamp(45, 360))
+    } else {
+        Duration::from_secs(30)
+    };
     match state
         .engine
         .hot_reload_llama_server(
@@ -771,7 +798,7 @@ async fn perform_reload(
             plan.cli_args.clone(),
             card.name.clone(),
             card.mmproj_path.is_some(),
-            Duration::from_secs(15),
+            startup_timeout,
         )
         .await
     {
@@ -1209,6 +1236,14 @@ fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
 
 async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
     let hw = cached_hardware(state).await;
+    let eng_running = state.engine.status().await.running;
+    let effective_vram_free_mb = if !eng_running {
+        *state.baseline_master_vram_free_mb.write().await = Some(hw.vram_free_mb);
+        hw.vram_free_mb
+    } else {
+        let base = *state.baseline_master_vram_free_mb.read().await;
+        base.unwrap_or(hw.vram_free_mb).max(hw.vram_free_mb)
+    };
     let master_os = match hw.os_name.as_str() {
         "windows" => NodeOs::Windows,
         _ => NodeOs::Linux,
@@ -1224,7 +1259,7 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         total_ram_mb: hw.total_ram_mb,
         available_ram_mb: hw.available_ram_mb,
         vram_total_mb: hw.vram_total_mb,
-        vram_free_mb: hw.vram_free_mb,
+        vram_free_mb: effective_vram_free_mb,
         mem_bw_gbps: measured_mem_bw_gbps(),
         big_cores: hw.big_cores,
         rtt_p95_ms: 0.2,
@@ -1241,6 +1276,16 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         native_rpc_ready: true,
         ggml_rpc_port: None,
         heartbeat_age_s: 0,
+        local_gpus: {
+            let mut gpus = hw.local_gpus.clone();
+            for gpu in &mut gpus {
+                if gpu.is_discrete && effective_vram_free_mb > gpu.free_mb {
+                    gpu.free_mb = effective_vram_free_mb;
+                }
+            }
+            gpus
+        },
+        ..Default::default()
     }];
     let mut seen_nodes = std::collections::HashSet::new();
     let mut seen_endpoints = std::collections::HashSet::new();
@@ -1365,6 +1410,9 @@ fn plan_to_ui(
                 "placementScore": n.placement_score,
                 "handoffCount": n.handoff_count,
                 "estimatedHandoffMs": n.estimated_handoff_ms,
+                "ramBoostMb": n.ram_boost_mb,
+                "ramBoostTier": n.ram_boost_tier,
+                "secondaryCpuRpcAddr": n.secondary_cpu_rpc_addr,
             })
         })
         .collect::<Vec<_>>();
@@ -1430,6 +1478,8 @@ fn plan_to_ui(
         "mmapStreaming": plan.mmap_streaming,
         "autoNkvo": plan.auto_nkvo,
         "masterMmprojPath": plan.master_mmproj_path,
+        "deviceListArg": plan.device_list_arg,
+        "tierAllocations": plan.tier_allocations,
         "cliArgs": plan.cli_args,
     })
 }
@@ -1618,10 +1668,36 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
     }
     // Always report live workers even when no model is loaded, so the UI can
     // distinguish "master sees no workers" from "no plan yet".
+    let worker_meta_map: std::collections::HashMap<String, Option<String>> = state
+        .registry
+        .active_verified_workers_with_meta()
+        .await
+        .into_iter()
+        .map(|(n, bt)| (n.node_id, bt))
+        .collect();
+    let active_rpc_endpoints: Vec<String> = eng
+        .cli_args
+        .windows(2)
+        .find(|w| w[0] == "--rpc")
+        .map(|w| {
+            w[1].split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let connected_workers: Vec<serde_json::Value> = nodes
         .iter()
         .filter(|node| !node.is_master)
         .map(|node| {
+            let backend_type = worker_meta_map
+                .get(&node.node_id)
+                .and_then(|v| v.clone());
+            let connection_status = if node.heartbeat_age_s < discovery::WORKER_RECONNECTING_SECS {
+                "online"
+            } else {
+                "reconnecting"
+            };
             serde_json::json!({
                 "nodeId": node.node_id,
                 "label": node.label,
@@ -1634,6 +1710,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
                 "osType": format!("{:?}", node.os).to_lowercase(),
                 "ip": node.ip,
                 "rpcPort": node.rpc_port,
+                "ggmlRpcPort": node.ggml_rpc_port,
                 "linkType": format!("{:?}", node.transport),
                 "totalRamMb": node.total_ram_mb,
                 "availableRamMb": node.available_ram_mb,
@@ -1644,16 +1721,43 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
                 "bandwidthMbps": node.bandwidth_mbps,
                 "rttMs": node.rtt_p95_ms,
                 "pktLossPct": node.pkt_loss_pct,
+                "cpuUsagePct": node.cpu_usage_pct,
+                "gpuUsagePct": node.gpu_usage_pct,
+                "backendType": backend_type,
+                "connectionStatus": connection_status,
                 "handshakeVerified": node.handshake_verified,
                 "nativeRpcReady": node.native_rpc_ready,
                 "heartbeatAgeS": node.heartbeat_age_s,
+                "swapTotalMb": node.swap_total_mb,
+                "swapFreeMb": node.swap_free_mb,
+                "ramBoostBonusMb": node.ram_boost_bonus_mb,
+                "ramBoostEnabled": node.ram_boost_enabled,
+                "ramBoostTier": node.ram_boost_tier,
+                "secondaryCpuRpcPort": node.secondary_cpu_rpc_port,
+                "secondaryCpuSafeCapMb": node.secondary_cpu_safe_cap_mb,
             })
         })
         .collect();
+    let hw = cached_hardware(state).await;
     let snapshot = serde_json::json!({
         "activeModel": card.as_ref().map(model_card_to_preset),
         "clusterMode": cluster_mode,
         "tuningConfig": cfg,
+        "masterHardware": {
+            "hostname": hw.hostname,
+            "gpuName": hw.gpu_name,
+            "localGpus": hw.local_gpus,
+            "cpuCores": hw.cpu_cores,
+            "bigCores": hw.big_cores,
+            "totalRamMb": hw.total_ram_mb,
+            "availableRamMb": hw.available_ram_mb,
+            "vramTotalMb": hw.vram_total_mb,
+            "vramFreeMb": hw.vram_free_mb,
+            "cpuUsagePct": hw.cpu_usage_pct,
+            "gpuUsagePct": hw.gpu_usage_pct,
+            "cpuTempC": hw.cpu_temp_c,
+            "gpuTempC": hw.gpu_temp_c,
+        },
         "engineStatus": {
             "running": eng.running,
             "draining": eng.draining,
@@ -1664,6 +1768,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             "lastEvent": eng.last_event,
             "stderrTail": eng.stderr_tail,
             "cliArgs": eng.cli_args,
+            "activeRpcEndpoints": active_rpc_endpoints,
         },
         "upstreamBaseUrl": eng.upstream_url,
         "learnedProfile": learned_profile,
@@ -2478,7 +2583,13 @@ fn pairing_payload(port: u16) -> String {
 }
 
 async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let payload = pairing_payload(state.port);
+    let mut payload = pairing_payload(state.port);
+    if let Some(ref tok) = state.api_token {
+        if !tok.is_empty() {
+            payload.push_str("&apiToken=");
+            payload.push_str(tok);
+        }
+    }
     let crc = crc8(payload.as_bytes());
     let mut matrix = vec![vec![false; 21]; 21];
     for (i, b) in payload.bytes().enumerate().take(21 * 21) {
@@ -2774,6 +2885,7 @@ async fn main() {
         reload_active_job: Arc::new(RwLock::new(None)),
         reload_job_seq: Arc::new(AtomicU64::new(1)),
         assignment_epoch: Arc::new(AtomicU64::new(1)),
+        baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
         port,
     };
 

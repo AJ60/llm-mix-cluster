@@ -484,6 +484,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [agentToolsEnabled, setAgentToolsEnabled] = useState<boolean>(defaultAgentToolsEnabled);
+  const [thinkingMode, setThinkingMode] = useState<'auto' | 'off' | 'on'>('auto');
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [liveMetrics, setLiveMetrics] = useState<{
@@ -794,6 +795,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           messages: payloadMessages,
           stream: true,
           temperature: 0.2,
+          ...(thinkingMode === 'off'
+            ? { chat_template_kwargs: { enable_thinking: false }, reasoning_budget: 0 }
+            : thinkingMode === 'on'
+              ? { chat_template_kwargs: { enable_thinking: true } }
+              : {}),
           ...(agentToolsEnabled ? { tools: AGENT_TOOLS_SPEC, tool_choice: 'auto' } : {}),
         }),
         signal: controller.signal,
@@ -1395,18 +1401,39 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           )}
 
           <div className="flex items-center justify-between text-xs text-[var(--chat-muted)] px-1">
-            <button
-              type="button"
-              onClick={() => setAgentToolsEnabled((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
-                agentToolsEnabled
-                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                  : 'border-slate-800 bg-slate-900 text-[var(--chat-muted)] hover:text-slate-300'
-              }`}
-            >
-              <Globe className="w-3 h-3" />
-              <span>Agent Tools: {agentToolsEnabled ? 'ON' : 'OFF'}</span>
-            </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setAgentToolsEnabled((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
+                  agentToolsEnabled
+                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                    : 'border-slate-800 bg-slate-900 text-[var(--chat-muted)] hover:text-slate-300'
+                }`}
+              >
+                <Globe className="w-3 h-3" />
+                <span>Agent Tools: {agentToolsEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setThinkingMode((m) => (m === 'auto' ? 'off' : m === 'off' ? 'on' : 'auto'))
+                }
+                title="Cycle Thinking mode: Auto (model default), Off (fast direct answer), On (force reasoning)"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
+                  thinkingMode === 'off'
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                    : thinkingMode === 'on'
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                      : 'border-slate-800 bg-slate-900 text-[var(--chat-muted)] hover:text-slate-300'
+                }`}
+              >
+                <span>
+                  Thinking: {thinkingMode === 'auto' ? 'Auto' : thinkingMode === 'off' ? 'Off (Fast)' : 'On'}
+                </span>
+              </button>
+            </div>
 
             <span className="text-[11px] text-[var(--chat-muted)] hidden sm:inline">
               Shift + Enter for new line

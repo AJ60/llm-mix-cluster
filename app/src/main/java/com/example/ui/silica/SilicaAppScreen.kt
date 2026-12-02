@@ -249,8 +249,8 @@ fun SilicaAppScreen(
     if (uiState.showAddPeerDialog) {
         AddManualPeerDialog(
             onDismiss = { viewModel.closeAddPeerDialog() },
-            onAddPeer = { label, addr, isMaster ->
-                viewModel.addManualPeer(label, addr, isMaster)
+            onAddPeer = { label, addr, isMaster, apiToken ->
+                viewModel.addManualPeer(label, addr, isMaster, apiToken)
             }
         )
     }
@@ -403,6 +403,8 @@ private fun SilicaTabBody(
                 onSetSafeRamPercent = viewModel::setSafeRamPercent,
                 onSetContextLength = viewModel::setContextLength,
                 onSetKvQuant = viewModel::setKvCacheQuant,
+                onToggleRamBoost = viewModel::setRamBoostEnabled,
+                onToggleDualGpuCpu = viewModel::setDualGpuCpuEnabled,
                 onRunAutoTune = viewModel::runAutoTune,
                 onSetBridgeMode = viewModel::setBridgeMode,
                 onSaveMasterUrlAndSecret = { url, secret ->
