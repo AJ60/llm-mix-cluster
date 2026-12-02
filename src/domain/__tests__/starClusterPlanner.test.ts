@@ -613,4 +613,123 @@ describe('starClusterPlanner', () => {
     assert.ok(advice48.workerConfigs['android-over-48'].recommendedThreads <= 2);
     assert.ok(advice48.items.some((i) => i.id === 'adaptive-load-cap-android-over-48' && i.severity === 'critical'));
   });
+
+  it('shards 70B and 120B models across Master + Linux + 10 Android workers with 4-tier hardware fallback and 2.4 GHz rescue', () => {
+    const model120b = GGUF_MODEL_PRESETS.find((m) => m.id === 'flagship-120b-iq2')!;
+    assert.ok(model120b, 'flagship-120b-iq2 preset must exist');
+
+    const legacyMaster: StarClusterNode = {
+      nodeId: 'master-legacy-4gb',
+      label: 'Master PC (GTX 1050 Ti 4GB Legacy)',
+      role: 'Master',
+      platform: 'Desktop',
+      osType: 'windows',
+      ip: '127.0.0.1',
+      backendDriver: 'Vulkan 1.3 (GTX 1050 Ti)',
+      linkType: 'Local',
+      totalRamMb: 16384,
+      availableRamMb: 11000,
+      vramTotalMb: 4096,
+      vramFreeMb: 3600,
+      memBwGbps: 112,
+      computeTflops: 2.1,
+      physicalCores: 6,
+      rttMs: 0.1,
+      pktLossPct: 0,
+      bandwidthMbps: 100000,
+      tempC: 46,
+      isConnected: true,
+    };
+
+    const linuxWorker1: StarClusterNode = {
+      nodeId: 'linux-tb4',
+      label: 'Linux Workstation (RTX 4060 Ti 16G)',
+      role: 'Worker',
+      platform: 'Desktop',
+      osType: 'linux',
+      ip: '192.168.10.20',
+      rpcPort: 50052,
+      backendDriver: 'CUDA 12.6 RPC',
+      linkType: 'Thunderbolt 4 / USB4',
+      totalRamMb: 32768,
+      availableRamMb: 24000,
+      vramTotalMb: 16384,
+      vramFreeMb: 14500,
+      memBwGbps: 288,
+      computeTflops: 22.0,
+      physicalCores: 12,
+      rttMs: 0.3,
+      pktLossPct: 0,
+      bandwidthMbps: 18500,
+      tempC: 49,
+      isConnected: true,
+      rpcNativeReady: true,
+    };
+
+    const androidNodes: StarClusterNode[] = Array.from({ length: 10 }, (_, idx) => {
+      const is24Ghz = idx >= 8;
+      const isNeonFallback = idx % 3 === 1 || is24Ghz;
+      return {
+        nodeId: `android-node-${idx + 1}`,
+        label: `Android Node #${idx + 1}`,
+        role: 'Worker',
+        platform: 'Android',
+        osType: 'android',
+        ip: idx < 4 ? '127.0.0.1' : `192.168.10.${101 + idx}`,
+        rpcPort: 50055 + idx,
+        backendDriver: isNeonFallback
+          ? 'ARMv8.2-A NEON+ASIMDDP CPU (Mali-G78 VK 1.1)'
+          : 'Vulkan 1.3 FP16 (Adreno 750)',
+        linkType:
+          idx < 2
+            ? 'USB-C 3.2 SuperSpeed'
+            : idx < 4
+              ? 'Ethernet 1G Switch'
+              : idx < 8
+                ? 'Wi-Fi 5GHz'
+                : 'Wi-Fi 2.4GHz Rescue',
+        totalRamMb: 12288,
+        availableRamMb: 9000,
+        vramTotalMb: 0,
+        vramFreeMb: 0,
+        memBwGbps: isNeonFallback ? 42 : 68,
+        computeTflops: isNeonFallback ? 1.5 : 3.1,
+        physicalCores: 6,
+        rttMs: is24Ghz ? 15.0 : idx < 4 ? 0.9 : 3.8,
+        pktLossPct: is24Ghz ? 0.5 : 0,
+        bandwidthMbps: is24Ghz ? 52 : idx < 4 ? 1800 : 420,
+        tempC: 35.5,
+        isConnected: true,
+        rpcNativeReady: true,
+      };
+    });
+
+    const cfg120 = createDefaultBackendTuningConfig(model120b);
+    const plan120 = planStarCluster([legacyMaster, linuxWorker1, ...androidNodes], model120b, undefined, cfg120);
+
+    // Master PC alone cannot fit 120B (34.6 GB), but the multi-node cluster fits 100%
+    assert.equal(plan120.masterCanFitSolo, false);
+    assert.ok((plan120.masterOnlyCoveragePct ?? 0) < 45, 'Single PC should cover <45% of 120B model');
+    assert.equal(plan120.coveragePct, 100, 'Multi-node cluster must achieve 100% coverage of 120B model');
+
+    // Verify 4-tier hardware acceleration classification
+    const plannedMaster = plan120.nodes.find((n) => n.role === 'Master')!;
+    assert.equal(plannedMaster.accelerationProfile?.tier, 'legacy_gpu_safe');
+    assert.equal(plan120.autoNkvo, true);
+
+    const plannedLinux = plan120.nodes.find((n) => n.nodeId === 'linux-tb4')!;
+    assert.equal(plannedLinux.accelerationProfile?.tier, 'cuda_rocm_dgpu');
+    assert.ok(plannedLinux.allocatedLayers > 0);
+
+    // Verify both Vulkan FP16 and ARM NEON CPU fallback Android workers receive layers
+    const activeAndroid = plan120.nodes.filter((n) => n.osType === 'android' && n.allocatedLayers > 0);
+    assert.ok(activeAndroid.length >= 4, 'Multiple Android nodes must actively hold 120B layers');
+    assert.ok(activeAndroid.some((n) => n.accelerationProfile?.tier === 'vulkan_fp16'));
+    assert.ok(activeAndroid.some((n) => n.accelerationProfile?.tier === 'cpu_neon_avx_fallback'));
+
+    // Verify contiguous layer coverage across all 88 layers of 120B
+    const totalAssigned = plan120.nodes.reduce((s, n) => s + n.allocatedLayers, 0);
+    assert.equal(totalAssigned, model120b.layers);
+  });
 });
+

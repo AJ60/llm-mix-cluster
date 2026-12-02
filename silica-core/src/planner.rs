@@ -32,10 +32,16 @@ pub enum NodeOs {
 pub enum LinkTransport {
     #[default]
     Local,
+    Thunderbolt4,
+    Ethernet10G,
+    Ethernet25G,
+    Ethernet1G,
+    UsbC32,
     UsbC,
     UsbRndis,
-    Ethernet25G,
+    Wifi5G,
     WifiLan,
+    Wifi24G,
     WebGPU,
 }
 
@@ -696,7 +702,14 @@ pub fn compute_cluster_plan(
                 && (n.is_master
                     || matches!(
                         n.transport,
-                        LinkTransport::UsbC | LinkTransport::UsbRndis | LinkTransport::Ethernet25G
+                        LinkTransport::Thunderbolt4
+                            | LinkTransport::Ethernet10G
+                            | LinkTransport::Ethernet25G
+                            | LinkTransport::Ethernet1G
+                            | LinkTransport::UsbC32
+                            | LinkTransport::UsbC
+                            | LinkTransport::UsbRndis
+                            | LinkTransport::Wifi5G
                     ))
         })
         .map(|(_, ram, vram, _)| ram + vram)
@@ -773,12 +786,13 @@ pub fn compute_cluster_plan(
                 prune_reason = Some("Thermal offload or insufficient safe RAM cap".to_string());
             } else if fast_tier_fits
                 && (node.os == NodeOs::EdgeArm
-                    || (node.transport == LinkTransport::WifiLan
+                    || matches!(node.transport, LinkTransport::Wifi24G)
+                    || (matches!(node.transport, LinkTransport::WifiLan | LinkTransport::Wifi5G)
                         && (node.rtt_p95_ms > 40.0 || node.pkt_loss_pct > 1.5)))
             {
                 pruned = true;
                 prune_reason = Some(format!(
-                    "Pruned slow/lossy link (p95 {:.1}ms, loss {:.1}%) — Master+USB already fits model",
+                    "Pruned slow/lossy link (p95 {:.1}ms, loss {:.1}%) — Master+Wired/5GHz already fits model",
                     node.rtt_p95_ms, node.pkt_loss_pct
                 ));
             }
@@ -967,7 +981,15 @@ pub fn compute_cluster_plan(
             if n.secondary_cpu_rpc_port.is_some() { 2 } else { 1 }
         })
         .sum();
-    let dynamic_worker_fraction = if master_local_gpus.len() >= 2 && worker_tier_count > 0 {
+    let master_cap_mb = caps.first().copied().unwrap_or(1.0).max(1.0);
+    let master_overflow_ratio = if total_model_need_mb > master_cap_mb {
+        ((total_model_need_mb - master_cap_mb * 0.85) / total_model_need_mb.max(1.0)).clamp(0.60, 0.92)
+    } else {
+        0.60
+    };
+    let dynamic_worker_fraction = if total_model_need_mb > master_cap_mb && worker_tier_count > 0 {
+        master_overflow_ratio
+    } else if master_local_gpus.len() >= 2 && worker_tier_count > 0 {
         let master_tiers = master_local_gpus.len() + 1;
         (worker_tier_count as f64 / (master_tiers + worker_tier_count) as f64).clamp(0.35, 0.60)
     } else {

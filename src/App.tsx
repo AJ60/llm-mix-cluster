@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   BackendTuningConfig,
+  ClusterSimulationConfig,
   EngineRuntimeStatus,
   GGUF_MODEL_PRESETS,
   GgufModelPreset,
@@ -27,6 +28,8 @@ import {
   ConnectedWorkerInfo,
   RuntimeClusterSnapshot,
   StarClusterPlan,
+  VmLabProcessInfo,
+  VmLabVerificationReport,
 } from './types/starCluster';
 import { createDefaultBackendTuningConfig } from './domain/backendTuner';
 import {
@@ -144,6 +147,9 @@ export function App() {
   const [tuningAdvice, setTuningAdvice] = useState<ClusterTuningAdvice | null>(null);
   const [connectedWorkers, setConnectedWorkers] = useState<ConnectedWorkerInfo[]>([]);
   const [masterHardware, setMasterHardware] = useState<RuntimeClusterSnapshot['masterHardware']>(null);
+  const [simulationConfig, setSimulationConfig] = useState<ClusterSimulationConfig | undefined>(undefined);
+  const [vmLabProcesses, setVmLabProcesses] = useState<VmLabProcessInfo[]>([]);
+  const [lastVmVerificationReport, setLastVmVerificationReport] = useState<VmLabVerificationReport | null>(null);
   const [coordinatorReachable, setCoordinatorReachable] = useState(true);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
   const [serverVersion, setServerVersion] = useState<{ version: string; buildSha: string } | null>(
@@ -401,11 +407,69 @@ export function App() {
       if (typeof snap.upstreamBaseUrl === 'string') setUpstreamUrl(snap.upstreamBaseUrl);
       if (snap.plan) setServerPlan(snap.plan as StarClusterPlan);
       if (snap.tuningAdvice) setTuningAdvice(snap.tuningAdvice);
+      if (snap.simulationConfig) setSimulationConfig(snap.simulationConfig);
+      if (snap.vmLabProcesses) setVmLabProcesses(snap.vmLabProcesses);
+      if (snap.lastVmVerificationReport !== undefined) {
+        setLastVmVerificationReport(snap.lastVmVerificationReport ?? null);
+      }
       setConnectedWorkers(snap.connectedWorkers ?? []);
       setMasterHardware(snap.masterHardware ?? null);
     },
     [markConfigDirty]
   );
+
+  const handleUpdateSimulation = useCallback(
+    async (patch: Partial<ClusterSimulationConfig>) => {
+      try {
+        const res = await apiFetch('/api/cluster/simulate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            simulationConfig?: ClusterSimulationConfig;
+            snapshot?: RuntimeClusterSnapshot;
+          };
+          if (data.simulationConfig) setSimulationConfig(data.simulationConfig);
+          if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
+        }
+      } catch {
+        toast('error', 'Failed to update cluster fleet topology');
+      }
+    },
+    [applyServerSnapshot, toast]
+  );
+
+  const handleVerifyVmLab = useCallback(async (): Promise<VmLabVerificationReport | null> => {
+    try {
+      const res = await apiFetch('/api/cluster/vm-lab/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        report?: VmLabVerificationReport;
+        snapshot?: RuntimeClusterSnapshot;
+      };
+      if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
+      if (data.report) {
+        setLastVmVerificationReport(data.report);
+        const totalMs = data.report.stages.reduce((acc, s) => acc + (s.durationMs || 0), 0);
+        toast(
+          data.report.overallPassed ? 'success' : 'error',
+          `Live Multi-VM Verification: ${data.report.passedStages}/${data.report.totalStages} stages passed (${totalMs} ms)`
+        );
+        return data.report;
+      }
+      toast('error', 'Live VM verification endpoint returned no report');
+      return null;
+    } catch {
+      toast('error', 'Failed to execute live Multi-VM verification');
+      return null;
+    }
+  }, [applyServerSnapshot, toast]);
 
   const refreshHardware = useCallback(async () => {
     try {
@@ -1037,6 +1101,11 @@ export function App() {
                   connectedWorkers={connectedWorkers}
                   engineStatus={engineStatus}
                   masterHardware={masterHardware}
+                  simulationConfig={simulationConfig}
+                  vmLabProcesses={vmLabProcesses}
+                  lastVmVerificationReport={lastVmVerificationReport}
+                  onVerifyVmLab={handleVerifyVmLab}
+                  onUpdateSimulation={handleUpdateSimulation}
                   onRefresh={refreshHardware}
                   onAutoBalance={() => handleApplyAndReload(true)}
                   onStopAndFree={handleStopEngine}
@@ -1054,6 +1123,11 @@ export function App() {
                   connectedWorkers={connectedWorkers}
                   engineStatus={engineStatus}
                   configDirty={configDirty}
+                  simulationConfig={simulationConfig}
+                  vmLabProcesses={vmLabProcesses}
+                  lastVmVerificationReport={lastVmVerificationReport}
+                  onVerifyVmLab={handleVerifyVmLab}
+                  onUpdateSimulation={handleUpdateSimulation}
                   onRescanDevices={refreshHardware}
                   onOpenModels={() => setActiveTab('models')}
                   onOpenLoadConfig={() => setLoadConfigOpen(true)}
@@ -1080,6 +1154,10 @@ export function App() {
               activeModel={activeModel}
               liveHardware={liveHardware}
               engineStatus={engineStatus}
+              plan={plan}
+              tuningConfig={tuningConfig}
+              tuningAdvice={tuningAdvice}
+              onAutoTune={handleAutoTune}
             />
           )}
 

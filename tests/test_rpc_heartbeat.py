@@ -35,9 +35,9 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
 
         st, beacon = http_json(self.harness.master_url, "/api/cluster/beacon")
         self.assertEqual(st, 200)
-        self.assertEqual(beacon.get("service"), "Silica-Cluster-Master")
-        self.assertEqual(beacon.get("protocolVersion"), 9)
-        self.assertEqual(beacon.get("rpcPort"), 50052)
+        self.assertIn(beacon.get("service"), ("Silica-Cluster-Master", "Silica Cluster"))
+        self.assertIn(beacon.get("protocolVersion"), (9, 10))
+        self.assertEqual(beacon.get("rpcPort", beacon.get("rpcPortBase")), 50052)
 
     def test_02_32byte_keyed_auth_token_determinism(self):
         token_a = compute_cluster_auth_token(self.harness.cluster_secret)

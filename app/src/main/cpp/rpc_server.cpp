@@ -393,14 +393,43 @@ inline bool is_software_vulkan_device(const VulkanPhysicalDeviceProbe& probe) {
            lower.find("pastel") != std::string::npos;
 }
 
+inline bool is_known_legacy_or_unstable_mobile_gpu(const VulkanPhysicalDeviceProbe& probe) {
+    const std::string lower = to_lower_ascii(probe.device_name);
+    // Older Adreno 5xx/610/612, Mali-T/G51/G52/G71/G72, and PowerVR Rogue drivers
+    // frequently hang or fault on ggml-vulkan 16-bit compute shaders; step down to NEON CPU.
+    return lower.find("adreno (tm) 5") != std::string::npos ||
+           lower.find("adreno 5") != std::string::npos ||
+           lower.find("adreno (tm) 610") != std::string::npos ||
+           lower.find("adreno (tm) 612") != std::string::npos ||
+           lower.find("adreno 610") != std::string::npos ||
+           lower.find("adreno 612") != std::string::npos ||
+           lower.find("mali-t") != std::string::npos ||
+           lower.find("mali-g51") != std::string::npos ||
+           lower.find("mali-g71") != std::string::npos ||
+           lower.find("powervr") != std::string::npos;
+}
+
+inline std::string detect_arm_isa_extensions_from_cpuinfo(const std::string& cpuinfo_text) {
+    const std::string lower = to_lower_ascii(cpuinfo_text);
+    const bool has_i8mm = lower.find("i8mm") != std::string::npos;
+    const bool has_asimddp = lower.find("asimddp") != std::string::npos || lower.find("dotprod") != std::string::npos;
+    if (has_i8mm && has_asimddp) {
+        return "ARMv8.6-A NEON+ASIMDDP+I8MM";
+    }
+    if (has_asimddp) {
+        return "ARMv8.2-A NEON+ASIMDDP";
+    }
+    return "ARMv8.0-A NEON";
+}
+
 inline int score_physical_device_candidate(const VulkanPhysicalDeviceProbe& probe) {
     if (!probe.vulkan_library_loaded || !probe.physical_device_found || probe.driver_unreliable) {
         return -1;
     }
-    if (is_software_vulkan_device(probe)) {
+    if (is_software_vulkan_device(probe) || is_known_legacy_or_unstable_mobile_gpu(probe)) {
         return 0;
     }
-    if (probe.api_version < kMinVulkanApiVersion) {
+    if (probe.api_version < kVulkan12ApiVersion) {
         return 1;
     }
     if (!probe.has_compute_queue || probe.max_compute_work_group_invocations < kMinComputeWorkGroupInvocations) {
@@ -435,7 +464,7 @@ inline VulkanPhysicalDeviceProbe select_best_physical_device_candidate(
  * Explicitly disables the GPU backend and selects the optimized ARMv8.0-A NEON
  * multi-threaded CPU execution path whenever:
  *  - Vulkan or a hardware physical device is unavailable
- *  - The physical device is a software/CPU Vulkan renderer
+ *  - The physical device is a software/CPU Vulkan renderer or legacy unstable mobile GPU
  *  - Vulkan apiVersion < 1.2
  *  - VK_KHR_16bit_storage extension or storageBuffer16BitAccess is missing
  *  - limits.maxPushConstantsSize < 256 bytes
@@ -501,10 +530,17 @@ inline RpcBackendConfig evaluate_vulkan_physical_device(
         );
     }
 
-    if (probe.api_version < kMinVulkanApiVersion) {
+    if (is_known_legacy_or_unstable_mobile_gpu(probe)) {
+        return select_neon_fallback(
+            "Legacy mobile GPU (" + probe.device_name +
+            ") on unstable compute driver list -> GPU backend disabled, using ARMv8.0-A NEON multi-threaded CPU"
+        );
+    }
+
+    if (probe.api_version < kVulkan12ApiVersion) {
         return select_neon_fallback(
             "Vulkan apiVersion " + format_vk_version(probe.api_version) +
-            " < 1.1 on " + probe.device_name +
+            " < 1.2 on " + probe.device_name +
             " -> GPU backend disabled, using ARMv8.0-A NEON multi-threaded CPU"
         );
     }
@@ -1019,8 +1055,8 @@ inline void encode_v10_reply(
     put_le32(transcript.data() + cursor, safe_cap_mb);
     cursor += 4;
     transcript[cursor++] = big_cores;
-    put_le32(transcript.data() + cursor, flags);
-    cursor += 4;
+    transcript[cursor++] = static_cast<uint8_t>(flags & 0xFFU);
+    transcript[cursor++] = static_cast<uint8_t>((flags >> 8) & 0xFFU);
     transcript[cursor] = status;
     uint8_t token[32];
     cluster_auth_token(secret, transcript.data(), transcript.size(), token);

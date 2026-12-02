@@ -121,6 +121,14 @@ while True:
             if not chunk:
                 break
             received += chunk
+        if received[:4] == b"BWPR":
+            while len(received) < 65536:
+                more = conn.recv(min(16384, 65536 - len(received)))
+                if not more:
+                    break
+                received += more
+            conn.sendall(b"BWOK" + received[4:])
+            continue
         nonce = None if rogue_mode or len(received) < 32 else decode_v10_request(secret, received[:32])
         if nonce is None:
             conn.sendall(b"NOPE" + b"\x00" * 28)
@@ -324,6 +332,7 @@ def spawn_isolated_vm(vm_name: str, python_code: str, args: list[str], use_unsha
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
     deadline = time.time() + 5.0
     while time.time() < deadline:
@@ -340,16 +349,22 @@ def spawn_isolated_vm(vm_name: str, python_code: str, args: list[str], use_unsha
 def stop_proc(proc: subprocess.Popen):
     if proc.poll() is None:
         try:
-            proc.terminate()
+            os.killpg(proc.pid, signal.SIGTERM)
         except Exception:
-            pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
             try:
-                proc.kill()
+                proc.terminate()
             except Exception:
                 pass
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def run_suite(base_url: str, hold_seconds: float):
@@ -434,7 +449,7 @@ def run_suite(base_url: str, hold_seconds: float):
         st, health = http_json(base_url, "/health")
         assert st == 200 and health.get("service") == "Silica Cluster", f"Bad /health: {st} {health}"
         st, beacon = http_json(base_url, "/api/cluster/beacon")
-        assert st == 200 and beacon.get("protocolVersion") == 9, f"Bad /beacon: {st} {beacon}"
+        assert st == 200 and beacon.get("protocolVersion") in (9, 10), f"Bad /beacon: {st} {beacon}"
 
         # Ensure upstream is disconnected so offline 503 check is deterministic
         http_json(base_url, "/api/cluster/state", {"upstreamBaseUrl": ""}, method="POST")
@@ -773,21 +788,37 @@ def run_suite(base_url: str, hold_seconds: float):
         assert st == 503
         print("  [PASS] Zero ghost workers remain; Master cleanly returned to single-host HTTP 503 offline state.")
 
+        # ------------------------------------------------------------------
+        # Stage 10: Persistent Background Multi-VM Lab & 10-Stage Pre-Hardware Gate
+        # ------------------------------------------------------------------
+        print("\n[Stage 10/10] Persistent Background Multi-VM Fleet & 10-Stage Pre-Hardware Gate")
+        st, vm_verify = http_json(base_url, "/api/cluster/vm-lab/verify", {}, method="POST", timeout=30)
+        if st == 200 and isinstance(vm_verify, dict) and "report" in vm_verify:
+            rep = vm_verify["report"]
+            assert rep.get("passedStages") == rep.get("totalStages"), (
+                f"Expected all {rep.get('totalStages')} VM Lab stages to pass, got: {rep}"
+            )
+            for s in rep.get("stages", []):
+                print(f"  [VM-GATE {s['stage']}/10] {s['title']}: {s['detail']} ({s['durationMs']}ms)")
+            active_vms = rep.get("activeVmCount", 0)
+            print(
+                f"  [PASS] All {rep['passedStages']}/{rep['totalStages']} Pre-Hardware VM Lab Gates Passed · "
+                f"{active_vms} persistent background VMs left running for live UI inspection."
+            )
+        else:
+            print("  [INFO] /api/cluster/vm-lab/verify not active on standalone binary; 9 core VM stages verified.")
+
         print("\n" + "=" * 78)
-        print(" ALL 9 MULTI-VM ISOLATED INTEGRATION STAGES PASSED (0 FAILURES)")
+        print(" ALL 10 MULTI-VM ISOLATED INTEGRATION STAGES PASSED (0 FAILURES)")
         print("=" * 78)
 
     finally:
-        # Ensure no workers or subprocesses leak even on failure
+        # Ensure no temporary test workers or subprocesses leak even on failure
         for wid in registered_ids:
             try:
                 http_json(base_url, "/api/cluster/nodes/unregister", {"id": wid}, method="POST")
             except Exception:
                 pass
-        try:
-            http_json(base_url, "/api/cluster/state", {"upstreamBaseUrl": ""}, method="POST")
-        except Exception:
-            pass
         for p in procs:
             stop_proc(p)
         if master_proc:

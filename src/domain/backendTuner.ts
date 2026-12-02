@@ -4,6 +4,7 @@ import {
   ContextLengthOption,
   GgufModelPreset,
   KvCacheQuantOption,
+  NodeAccelerationProfile,
   PlannedStarNode,
   StarClusterPlan,
   TunedOsBackendProfile,
@@ -66,6 +67,138 @@ export function isNativeTernaryQuant(quant?: string): boolean {
   return /^(TQ1|TQ2|BITNET)/i.test((quant || '').trim());
 }
 
+export function isImportanceMatrixQuant(quant?: string): boolean {
+  return /^(IQ1|IQ2|IQ3|IQ4)/i.test((quant || '').trim());
+}
+
+export function isLegacyDesktopGpuName(gpuName?: string, vramTotalMb = 0): boolean {
+  const lower = (gpuName || '').toLowerCase();
+  if (
+    /gtx\s*(7\d\d|8\d\d|9\d\d|10\d\d|1650)|quadro\s*(k|m|p)\d+|mx\s*[12345]\d\d|rx\s*(4\d\d|5\d\d)|vega|radeon\s*r[579]|uhd\s*graphics|hd\s*graphics|iris\s*(plus|xe|pro)|gt\s*\d+/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+  return vramTotalMb > 0 && vramTotalMb <= 4300;
+}
+
+export function classifyNodeAccelerationProfile(node: {
+  platform: string;
+  osType: string;
+  backendDriver: string;
+  vramTotalMb?: number;
+  vramFreeMb: number;
+  vulkanSupported?: boolean;
+}): NodeAccelerationProfile {
+  const vramTotal = node.vramTotalMb ?? node.vramFreeMb ?? 0;
+  const driver = node.backendDriver || '';
+  const lower = driver.toLowerCase();
+
+  if (node.platform === 'Android') {
+    const forceCpu = /fallback|neon|cpu/i.test(driver) || node.vulkanSupported === false;
+    const isVulkan12Ok =
+      !forceCpu &&
+      (node.vulkanSupported === true || /vulkan\s*1\.[23]/i.test(driver));
+    if (isVulkan12Ok) {
+      return {
+        tier: 'vulkan_fp16',
+        tierBadge: 'Vulkan 1.2+ Mobile FP16',
+        badgeLabel: 'Vulkan 1.2+ Mobile FP16',
+        activeBackend: driver.includes('Vulkan') ? driver : 'Vulkan 1.3 FP16 GPU',
+        gpuProbed: true,
+        gpuEligible: true,
+        isLegacyGpu: false,
+        fallbackActive: false,
+        fallbackReason: 'Verified Vulkan >= 1.2 + VK_KHR_16bit_storage + 256B PushConstants',
+        isaExtensions: ['ARMv8.2-A NEON', 'ASIMDDP', 'FP16'],
+        recommendedUbatch: 128,
+        forceNkvo: false,
+      };
+    }
+    const hasDotProd = /dotprod|asimddp|v8\.2|v8\.6|g78|619|740/i.test(lower);
+    const hasI8mm = /i8mm|v8\.6|gen\s*[23]/i.test(lower);
+    const isa = [
+      'ARMv8.0-A NEON',
+      ...(hasDotProd ? ['ASIMDDP'] : []),
+      ...(hasI8mm ? ['i8mm'] : []),
+    ];
+    return {
+      tier: 'cpu_neon_avx_fallback',
+      tierBadge: 'ARM NEON CPU Fallback',
+      badgeLabel: 'ARM NEON CPU Fallback',
+      activeBackend: hasI8mm
+        ? 'ARMv8.6 NEON + i8mm (CPU Fallback)'
+        : hasDotProd
+          ? 'ARMv8.2 NEON + ASIMDDP (CPU Fallback)'
+          : 'ARMv8.0-A NEON (CPU Fallback)',
+      gpuProbed: true,
+      gpuEligible: false,
+      isLegacyGpu: true,
+      fallbackActive: true,
+      fallbackReason:
+        'Mobile GPU lacks Vulkan 1.2 / VK_KHR_16bit_storage -> GPU disabled, pinned to ARM NEON big cores',
+      isaExtensions: isa,
+      recommendedUbatch: 64,
+      forceNkvo: true,
+    };
+  }
+
+  const hasGpu = vramTotal > 0 && !/^cpu/i.test(lower);
+  if (!hasGpu) {
+    return {
+      tier: 'cpu_neon_avx_fallback',
+      tierBadge: 'CPU AVX2 / OpenBLAS',
+      badgeLabel: 'CPU AVX2 / OpenBLAS',
+      activeBackend: node.osType === 'windows' ? 'CPU AVX2' : 'CPU OpenBLAS / AVX2',
+      gpuProbed: false,
+      gpuEligible: false,
+      isLegacyGpu: false,
+      fallbackActive: true,
+      fallbackReason: 'No discrete/supported GPU detected -> multi-threaded AVX2 CPU execution',
+      isaExtensions: ['AVX2', 'FMA', 'F16C'],
+      recommendedUbatch: 128,
+      forceNkvo: true,
+    };
+  }
+
+  if (isLegacyDesktopGpuName(driver, vramTotal)) {
+    return {
+      tier: 'legacy_gpu_safe',
+      tierBadge: 'Legacy GPU Safe Mode',
+      badgeLabel: 'Legacy GPU Safe Mode',
+      activeBackend: driver.includes('Safe') ? driver : `${driver} (Legacy Safe · -nkvo)`,
+      gpuProbed: true,
+      gpuEligible: true,
+      isLegacyGpu: true,
+      fallbackActive: true,
+      fallbackReason: `Legacy/Low-VRAM GPU (${vramTotal} MB) -> 15% WDDM reserve, -nkvo CPU KV offload, ubatch=128 to prevent TDR reset`,
+      isaExtensions: ['CUDA / Vulkan Legacy', 'AVX2'],
+      recommendedUbatch: 128,
+      forceNkvo: true,
+    };
+  }
+
+  const isCudaOrRocm = /cuda|rocm|rtx|radeon\s*rx\s*[6789]\d\d\d|a100|h100|l40/i.test(lower);
+  const badge = isCudaOrRocm ? 'CUDA / ROCm dGPU' : 'Vulkan 1.3 FP16';
+  return {
+    tier: isCudaOrRocm ? 'cuda_rocm_dgpu' : 'vulkan_fp16',
+    tierBadge: badge,
+    badgeLabel: badge,
+    activeBackend: driver,
+    gpuProbed: true,
+    gpuEligible: true,
+    isLegacyGpu: false,
+    fallbackActive: false,
+    fallbackReason: 'Full FP16 hardware acceleration with FlashAttention enabled',
+    isaExtensions: isCudaOrRocm
+      ? ['CUDA 12.6 / TensorCore', 'AVX2']
+      : ['Vulkan 1.3 FP16', 'AVX2'],
+    recommendedUbatch: 256,
+    forceNkvo: false,
+  };
+}
+
 export function createDefaultBackendTuningConfig(
   model: GgufModelPreset
 ): BackendTuningConfig {
@@ -100,7 +233,12 @@ export function createDefaultBackendTuningConfig(
     forceNoMmap: null, // auto (>=1.15x pool margin)
     threads: null,
     batchSize: model.architecture === 'Ternary' || model.sizeMb >= 10000 ? 512 : 1024,
-    ubatchSize: model.architecture === 'MoE' && model.sizeMb >= 9000 ? 16 : 256,
+    ubatchSize:
+      model.architecture === 'MoE' && model.sizeMb >= 9000
+        ? 16
+        : model.totalParamsB >= 65
+          ? 128
+          : 256,
     enableJinja: true,
     mmprojPath: model.mmprojPath ?? '',
   };

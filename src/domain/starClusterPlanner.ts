@@ -18,8 +18,11 @@ import {
 } from '../types/starCluster';
 import { buildNonUniformLayerProfiles } from '../data/localModelsScanner';
 import {
+  classifyNodeAccelerationProfile,
   createDefaultBackendTuningConfig,
   estimateKvCacheMb,
+  isImportanceMatrixQuant,
+  isLegacyDesktopGpuName,
   isNativeTernaryQuant,
 } from './backendTuner';
 
@@ -40,12 +43,42 @@ export function computeDesktopSafeCap(availMb: number, reserveMb = 1024): number
   return Math.max(512, availMb - Math.max(256, reserveMb));
 }
 
-export function computeVramSafeCap(rawFreeVramMb: number, isWindows = false): number {
+export function computeVramSafeCap(rawFreeVramMb: number, isWindows = false, isLegacyGpu = false): number {
   if (rawFreeVramMb <= 0) return 0;
-  const reserve = isWindows
-    ? Math.max(512, Math.floor(rawFreeVramMb * 0.12))
-    : Math.max(256, Math.floor(rawFreeVramMb * 0.08));
+  const reserveRatio = isLegacyGpu ? 0.15 : isWindows ? 0.12 : 0.08;
+  const reserveFloor = isLegacyGpu ? 512 : isWindows ? 512 : 256;
+  const reserve = Math.max(reserveFloor, Math.floor(rawFreeVramMb * reserveRatio));
   return Math.max(0, rawFreeVramMb - reserve);
+}
+
+export function getTransportPriorityRank(linkType: StarClusterNode['linkType']): number {
+  switch (linkType) {
+    case 'Local':
+      return 0;
+    case 'Thunderbolt 4 / USB4':
+      return 1;
+    case 'Ethernet 10G':
+      return 2;
+    case 'Ethernet 2.5G':
+      return 3;
+    case 'Ethernet 1G Switch':
+      return 4;
+    case 'USB-C 3.2 SuperSpeed':
+      return 5;
+    case 'USB-C Tunnel':
+    case 'USB RNDIS':
+      return 6;
+    case 'Wi-Fi Direct P2P':
+    case 'Wi-Fi 5GHz':
+      return 7;
+    case 'Wi-Fi LAN':
+      return 8;
+    case 'Wi-Fi 2.4GHz':
+      return 9;
+    case 'WebGPU Browser':
+    default:
+      return 10;
+  }
 }
 
 export function scoreClusterNode(node: StarClusterNode, emaMultiplier = 1.0): number {
@@ -53,15 +86,23 @@ export function scoreClusterNode(node: StarClusterNode, emaMultiplier = 1.0): nu
   const linkBonus =
     node.linkType === 'Local'
       ? 1.4
-      : node.linkType === 'USB-C Tunnel' || node.linkType === 'USB RNDIS'
-        ? 1.18
-        : node.linkType === 'Ethernet 2.5G'
-          ? 1.14
-          : node.linkType === 'Wi-Fi Direct P2P'
-            ? 1.04
-            : node.linkType === 'Wi-Fi LAN'
-              ? 0.88
-              : 0.82; // WebGPU Browser
+      : node.linkType === 'Thunderbolt 4 / USB4'
+        ? 1.32
+        : node.linkType === 'Ethernet 10G'
+          ? 1.24
+          : node.linkType === 'USB-C 3.2 SuperSpeed' ||
+              node.linkType === 'USB-C Tunnel' ||
+              node.linkType === 'USB RNDIS'
+            ? 1.18
+            : node.linkType === 'Ethernet 2.5G' || node.linkType === 'Ethernet 1G Switch'
+              ? 1.14
+              : node.linkType === 'Wi-Fi Direct P2P' || node.linkType === 'Wi-Fi 5GHz'
+                ? 1.04
+                : node.linkType === 'Wi-Fi LAN'
+                  ? 0.88
+                  : node.linkType === 'Wi-Fi 2.4GHz'
+                    ? 0.64
+                    : 0.82; // WebGPU Browser
   const num =
     (0.7 * node.memBwGbps + 10.0 * node.computeTflops) * vramBonus * linkBonus * emaMultiplier;
   const den = 1.0 + 0.15 * Math.max(0.1, node.rttMs) + 2.0 * node.pktLossPct;
@@ -511,13 +552,16 @@ export function planStarCluster(
   const isTernaryArch = model.architecture === 'Ternary';
   const isNativeTernary = isNativeTernaryQuant(model.quant);
 
+  const isIMatrix = isImportanceMatrixQuant(model.quant);
+  const masterIsLegacyGpu = isLegacyDesktopGpuName(masterNodeRaw?.backendDriver, masterVramTotal);
+
   // When KV cache is quantized (e.g. q8_0 / q4_0) and fits cleanly inside GPU VRAM alongside Attention
   // tensors (<= 25% of VRAM or <= 768 MB), keeping KV on GPU yields ~50-65% faster tok/s (15.3 vs 9.2 tok/s
   // measured on 4 GB RTX 3050) without spilling to WDDM Shared Memory. Only force -nkvo for unquantized f16
   // KV caches, native TQ1/TQ2 without FlashAttn on <= 4 GB GPUs, or huge contexts (>= 8192) on <= 4 GB GPUs.
   const kvNeedsCpuOffload =
     masterVramTotal > 0 &&
-    masterVramTotal <= 4300 &&
+    (masterVramTotal <= 4300 || masterIsLegacyGpu) &&
     (effectiveConfig.kvCacheQuant === 'f16' ||
       effectiveConfig.contextLength >= 8192 ||
       (isNativeTernary && totalKvCacheMb > 384) ||
@@ -528,11 +572,31 @@ export function planStarCluster(
       ? effectiveConfig.noKvOffload
       : kvNeedsCpuOffload || Boolean(learned?.learnedKvOffload && (learned?.oomEvents ?? 0) > 0);
 
+  // Count 2.4 GHz Wi-Fi nodes to model half-duplex CSMA/CA airtime contention (1 + 0.35 * (N_24 - 1))
+  const wifi24ConnectedCount = rawNodes.filter(
+    (n) => n.isConnected && n.linkType === 'Wi-Fi 2.4GHz'
+  ).length;
+  const wifi24CollisionMultiplier =
+    wifi24ConnectedCount > 1 ? Number((1 + 0.35 * (wifi24ConnectedCount - 1)).toFixed(2)) : 1.0;
+
   const evaluated: PlannedStarNode[] = rawNodes.map((n) => {
+    const accelProfile =
+      n.accelerationProfile ??
+      classifyNodeAccelerationProfile({
+        platform: n.platform,
+        osType: n.osType,
+        backendDriver: n.backendDriver,
+        vramTotalMb: n.vramTotalMb,
+        vramFreeMb: n.vramFreeMb,
+        vulkanSupported: n.vulkanSupported,
+      });
+
+    const tierCapPct =
+      n.totalRamMb <= 2048 ? 40 : n.totalRamMb <= 3072 ? 42 : n.totalRamMb <= 4300 ? 45 : 50;
     const strictAndroidCap = computeAndroidSafeCap(
       n.totalRamMb,
       n.availableRamMb,
-      n.totalRamMb <= 2048 ? 40 : 50,
+      tierCapPct,
       n.totalRamMb <= 2048 ? 256 : 512
     );
     const safeRamMb =
@@ -543,17 +607,30 @@ export function planStarCluster(
         : n.platform === 'WebGPU'
           ? Math.max(256, Math.min(8192, n.safeRamMb ?? Math.floor(n.availableRamMb * 0.75)))
           : computeDesktopSafeCap(n.availableRamMb, n.platform === 'Edge ARM' ? 512 : 1024);
-    const safeVramMb = computeVramSafeCap(n.vramFreeMb, n.osType === 'windows');
-    const thermalStatus = evaluateNodeThermal(n, limits);
+    const safeVramMb = computeVramSafeCap(
+      n.vramFreeMb,
+      n.osType === 'windows',
+      accelProfile.isLegacyGpu
+    );
+    const effectiveRttMs =
+      n.linkType === 'Wi-Fi 2.4GHz'
+        ? Number((n.rttMs * wifi24CollisionMultiplier).toFixed(1))
+        : n.rttMs;
+    const nodeWithRtt: StarClusterNode = {
+      ...n,
+      rttMs: effectiveRttMs,
+      accelerationProfile: accelProfile,
+    };
+    const thermalStatus = evaluateNodeThermal(nodeWithRtt, limits);
     const baseCap = safeRamMb + safeVramMb;
     const effScale =
       n.role === 'Master' && thermalStatus.capacityScale === 0 ? 0.5 : thermalStatus.capacityScale;
     const effectiveCapMb = n.isConnected ? Math.floor(baseCap * effScale) : 0;
     const emaMult = learned?.nodeEfficiency?.[n.nodeId] ?? 1.0;
-    const score = effectiveCapMb > 0 ? scoreClusterNode(n, emaMult) : 0;
+    const score = effectiveCapMb > 0 ? scoreClusterNode(nodeWithRtt, emaMult) : 0;
 
     return {
-      ...n,
+      ...nodeWithRtt,
       safeRamMb,
       safeVramMb,
       effectiveCapMb,
@@ -579,10 +656,25 @@ export function planStarCluster(
     };
   });
 
-  // Sort Master first so layer 0 + embedding/lm_head/mmproj are always Master-pinned.
-  evaluated.sort((a, b) => (a.role === 'Master' ? -1 : b.role === 'Master' ? 1 : b.score - a.score));
+  // Sort Master first, then order workers monotonically by transport priority tier and score
+  // so contiguous layer ranges minimize slow wireless boundary handoffs.
+  evaluated.sort((a, b) => {
+    if (a.role === 'Master') return -1;
+    if (b.role === 'Master') return 1;
+    const rankDiff = getTransportPriorityRank(a.linkType) - getTransportPriorityRank(b.linkType);
+    if (rankDiff !== 0 && Math.abs(a.score - b.score) < 25) {
+      return rankDiff;
+    }
+    return b.score - a.score;
+  });
 
-  const neededMb = Math.round(model.sizeMb + totalKvCacheMb + (effectiveMmproj ? model.mmprojSizeMb ?? 512 : 0));
+  const imatrixScratchMb = isIMatrix && model.totalParamsB >= 50 ? Math.round(model.sizeMb * 0.04) : 0;
+  const neededMb = Math.round(
+    model.sizeMb +
+      imatrixScratchMb +
+      totalKvCacheMb +
+      (effectiveMmproj ? model.mmprojSizeMb ?? 512 : 0)
+  );
 
   const manualParts = (effectiveConfig.manualTensorSplit ?? '')
     .split(',')
@@ -590,18 +682,35 @@ export function planStarCluster(
     .filter((v) => Number.isFinite(v) && v > 0);
   const hasManualSplit = manualParts.length > 1;
 
-  // Evaluate fast-tier pool (Master + USB/Ethernet) to prune slow/lossy Wi-Fi or Edge ARM SBCs.
+  // Evaluate wired fast-tier pool (Master + Thunderbolt + Ethernet + USB-C)
   const fastTierPoolMb = evaluated
     .filter(
       (n) =>
         n.effectiveCapMb > 0 &&
         (n.role === 'Master' ||
+          n.linkType === 'Thunderbolt 4 / USB4' ||
+          n.linkType === 'Ethernet 10G' ||
+          n.linkType === 'Ethernet 2.5G' ||
+          n.linkType === 'Ethernet 1G Switch' ||
+          n.linkType === 'USB-C 3.2 SuperSpeed' ||
           n.linkType === 'USB-C Tunnel' ||
-          n.linkType === 'USB RNDIS' ||
-          n.linkType === 'Ethernet 2.5G')
+          n.linkType === 'USB RNDIS')
     )
     .reduce((acc, n) => acc + n.effectiveCapMb, 0);
   const fastTierFits = fastTierPoolMb >= neededMb * 1.05;
+
+  // Evaluate wired + 5 GHz Wi-Fi pool to determine whether 2.4 GHz Rescue Nodes are required
+  const wiredAnd5GhzPoolMb = evaluated
+    .filter(
+      (n) =>
+        n.effectiveCapMb > 0 &&
+        !n.linkType.includes('2.4GHz') &&
+        n.thermalStatus.state !== 'EMERGENCY_OFFLOAD' &&
+        n.rpcNativeReady !== false
+    )
+    .reduce((acc, n) => acc + n.effectiveCapMb, 0);
+  const needs24GhzRescue = wiredAnd5GhzPoolMb < neededMb;
+  let wifi24GhzRescueActive = false;
 
   const active: PlannedStarNode[] = [];
   for (const node of evaluated) {
@@ -622,16 +731,26 @@ export function planStarCluster(
         node.statusNote = node.pruneReason;
         continue;
       }
+      if (!hasManualSplit && node.linkType.includes('2.4GHz') && !needs24GhzRescue) {
+        node.pruned = true;
+        node.pruneReason = `Standby 2.4 GHz Rescue Node (Wired + 5 GHz pool fits model without 2.4 GHz airtime contention · ${node.rttMs.toFixed(1)}ms)`;
+        node.statusNote = node.pruneReason;
+        continue;
+      }
       if (
         !hasManualSplit &&
         fastTierFits &&
         (node.platform === 'Edge ARM' ||
-          (node.linkType === 'Wi-Fi LAN' && (node.rttMs > 200 || node.pktLossPct > 1.5)))
+          ((node.linkType === 'Wi-Fi LAN' || node.linkType === 'Wi-Fi 5GHz' || node.linkType.includes('2.4GHz')) &&
+            (node.rttMs > 200 || node.pktLossPct > 1.5)))
       ) {
         node.pruned = true;
         node.pruneReason = `Pruned slow/lossy link (p95 ${node.rttMs.toFixed(1)}ms, ${node.pktLossPct}% loss)`;
         node.statusNote = node.pruneReason;
         continue;
+      }
+      if (node.linkType.includes('2.4GHz')) {
+        wifi24GhzRescueActive = true;
       }
     }
     if (node.effectiveCapMb > 0) {
@@ -664,6 +783,13 @@ export function planStarCluster(
   const master = active.find((n) => n.role === 'Master') ?? active[0];
   const workers = active.filter((n) => n.nodeId !== master?.nodeId && !n.pruned);
 
+  const masterOnlySafePoolMb = master?.effectiveCapMb ?? 0;
+  const masterOnlyCoveragePct = Math.min(
+    100,
+    Math.round((masterOnlySafePoolMb / Math.max(1, neededMb)) * 100)
+  );
+  const masterCanHoldSolo = masterOnlySafePoolMb >= neededMb * 1.08;
+
   if (master && workers.length === 0) {
     // Single node: Master takes 100% of layers
     master.allocatedLayers = totalLayers;
@@ -679,29 +805,43 @@ export function planStarCluster(
     master.kvCacheMb = sumKvMb;
   } else if (master && workers.length > 0) {
     // Multi-node star cluster: strictly contiguous, mutually exclusive layer partitioning
+    // supporting 1..10 Android workers + Linux workers and 70B-120B overflow sharding.
     const masterPinned = Math.min(masterOverheadMb, master.effectiveCapMb);
-    const mbPerLayer = model.sizeMb / totalLayers;
+    const mbPerLayer = (model.sizeMb + totalKvCacheMb) / totalLayers;
     const totalScore = active.reduce((acc, n) => acc + n.score, 0) || 1;
     const workerLayerMap = new Map<string, number>();
     let totalWorkerLayers = 0;
 
     const msum = manualParts.reduce((a, b) => a + b, 0);
-    // Only offload heavy layers onto passive-cooled Android CPU-only workers when Master's safe pool
-    // cannot comfortably hold a large/MoE model (or when explicitly requested via manual tensor split).
-    // Offloading full MoE blocks over RPC to a mobile ARM CPU while Master has 100% RAM headroom
-    // drops throughput ~10-15x (1 tok/s) and triggers sustained 91% CPU / ADPF thermal throttling.
     const masterSafePoolTotal = master.effectiveCapMb;
-    const masterCanHoldSolo = masterSafePoolTotal >= neededMb * 1.08;
+    // How many layers Master can safely hold inside its own RAM + VRAM after pinned token_embd/lm_head
+    const masterMaxSafeLayers = Math.max(
+      1,
+      Math.floor(Math.max(0, (masterSafePoolTotal - masterPinned) * 0.92) / Math.max(1, mbPerLayer))
+    );
+    const isLargeOverflowModel = !masterCanHoldSolo && (model.totalParamsB >= 45 || workers.length >= 3);
     const deficitMb = Math.max(0, Math.round(neededMb - masterSafePoolTotal * 0.92));
-    let remainingDeficitLayers = Math.ceil(deficitMb / Math.max(1, mbPerLayer));
+    let remainingDeficitLayers = Math.max(
+      totalLayers - masterMaxSafeLayers,
+      Math.ceil(deficitMb / Math.max(1, mbPerLayer))
+    );
 
-    // Reserve ~180 MB per worker for RPC compute buffers inside safeRamMb
+    const workerCapLayersMap = new Map<string, number>();
+    let totalWorkerCapLayers = 0;
+    for (const w of workers) {
+      // Reserve 160 MB on Android / 220 MB on Linux for RPC tensor scratch buffers
+      const rpcScratchReserve = w.platform === 'Android' ? 160 : 220;
+      const capL = Math.max(
+        0,
+        Math.floor(Math.max(0, w.effectiveCapMb - rpcScratchReserve) / Math.max(1, mbPerLayer))
+      );
+      workerCapLayersMap.set(w.nodeId, capL);
+      totalWorkerCapLayers += capL;
+    }
+
     let workerIdx = 0;
     for (const w of workers) {
-      const maxCapLayers = Math.max(
-        0,
-        Math.floor(Math.max(0, w.effectiveCapMb - 180) / Math.max(1, mbPerLayer))
-      );
+      const maxCapLayers = workerCapLayersMap.get(w.nodeId) ?? 0;
       const isPassiveAndroidCpuOnly = w.platform === 'Android' && w.safeVramMb <= 0;
       const scoreShare = w.score / totalScore;
       const manualShare =
@@ -710,7 +850,7 @@ export function planStarCluster(
             ? (manualParts[workerIdx + 1] ?? 0) / msum
             : workerIdx < manualParts.length - 1
               ? (manualParts[workerIdx + 1] ?? 0) / msum
-              : (manualParts.slice(1).reduce((a, b) => a + b, 0) / Math.max(1, workers.length * msum))
+              : manualParts.slice(1).reduce((a, b) => a + b, 0) / Math.max(1, workers.length * msum)
           : null;
 
       let targetLayers: number;
@@ -719,27 +859,49 @@ export function planStarCluster(
           maxCapLayers >= 1
             ? Math.max(1, Math.min(maxCapLayers, Math.round(totalLayers * manualShare)))
             : 0;
-      } else if (
-        isPassiveAndroidCpuOnly &&
-        masterCanHoldSolo &&
-        isMoeExpertOffload
-      ) {
-        // For sparse MoE expert offload when Master fits solo, keep passive CPU-only Android on 1 lightweight
-        // boundary layer over fast links so the phone participates without MoE expert RPC stall.
-        const isUsb = w.linkType === 'USB-C Tunnel' || w.linkType === 'USB RNDIS';
+      } else if (isPassiveAndroidCpuOnly && masterCanHoldSolo && isMoeExpertOffload) {
+        const isUsb =
+          w.linkType === 'USB-C Tunnel' ||
+          w.linkType === 'USB RNDIS' ||
+          w.linkType === 'USB-C 3.2 SuperSpeed';
         const fastLink = isUsb || (w.rttMs <= 60 && w.pktLossPct < 1.5);
         targetLayers = fastLink && maxCapLayers >= 1 ? 1 : 0;
-        w.statusNote = targetLayers > 0
-          ? 'Active Shard (1L balanced MoE edge compute)'
-          : 'Standby (Master fits MoE · slow Wi-Fi link)';
+        w.statusNote =
+          targetLayers > 0
+            ? 'Active Shard (1L balanced MoE edge compute)'
+            : 'Standby (Master fits MoE · slow Wi-Fi link)';
+      } else if (isLargeOverflowModel && totalWorkerCapLayers > 0) {
+        // 70B–120B Capacity-Proportional Overflow Sharding across 1..10 Android + Linux workers:
+        // Distribute the overflow layers (totalLayers - masterMaxSafeLayers, up to 92% of the model)
+        // proportionally to each worker's safe memory capacity and link speed.
+        const minOverflowTarget = Math.max(
+          Math.floor(totalLayers * 0.55),
+          totalLayers - masterMaxSafeLayers
+        );
+        const capShare = maxCapLayers / Math.max(1, totalWorkerCapLayers);
+        const rawOverflowShare = Math.round(minOverflowTarget * capShare);
+        const minHopLayers = maxCapLayers >= 2 ? 2 : maxCapLayers;
+        targetLayers = Math.max(minHopLayers, Math.min(maxCapLayers, rawOverflowShare));
+        if (w.linkType.includes('2.4GHz') && targetLayers > 0) {
+          w.statusNote = `2.4 GHz Rescue Shard (${targetLayers}L pooled for ${model.totalParamsB}B fit · ubatch=64)`;
+        } else if (w.accelerationProfile?.fallbackActive && targetLayers > 0) {
+          w.statusNote = `Fallback Shard (${targetLayers}L · ${w.accelerationProfile.tierBadge})`;
+        } else if (targetLayers > 0) {
+          w.statusNote = `Active Overflow Shard (${targetLayers}L · ${w.linkType})`;
+        }
       } else {
-        const isUsb = w.linkType === 'USB-C Tunnel' || w.linkType === 'USB RNDIS';
-        const fastLink = isUsb || (w.rttMs <= 60 && w.pktLossPct < 1.5);
+        const isUsbOrWired =
+          w.linkType === 'Thunderbolt 4 / USB4' ||
+          w.linkType === 'Ethernet 10G' ||
+          w.linkType === 'Ethernet 2.5G' ||
+          w.linkType === 'Ethernet 1G Switch' ||
+          w.linkType === 'USB-C 3.2 SuperSpeed' ||
+          w.linkType === 'USB-C Tunnel' ||
+          w.linkType === 'USB RNDIS';
+        const fastLink = isUsbOrWired || (w.rttMs <= 60 && w.pktLossPct < 1.5);
         const thermalScale = w.thermalStatus.capacityScale;
-        // Scale Android worker utilization dynamically based on thermal headroom so cool phones
-        // contribute real compute (55-75% CPU / Vulkan GPU) instead of idling at 0-1 layers.
         const baseUtilFraction = isPassiveAndroidCpuOnly
-          ? isUsb
+          ? isUsbOrWired
             ? 0.55
             : fastLink
               ? 0.42
@@ -753,10 +915,7 @@ export function planStarCluster(
             ? 3
             : 1
           : 2;
-        const capDrivenTarget = Math.max(
-          minActiveLayers,
-          Math.floor(maxCapLayers * utilFraction)
-        );
+        const capDrivenTarget = Math.max(minActiveLayers, Math.floor(maxCapLayers * utilFraction));
         const maxSharePct = isPassiveAndroidCpuOnly ? 0.35 : 0.45;
         const maxAutoShareLayers = Math.max(
           minActiveLayers,
@@ -785,6 +944,24 @@ export function planStarCluster(
       workerLayerMap.set(w.nodeId, allocated);
       totalWorkerLayers += allocated;
       workerIdx++;
+    }
+
+    // Second pass for 70B-120B overflow: if Master still exceeds masterMaxSafeLayers and workers have spare capacity,
+    // top up workers in transport-priority order until Master fits its safe cap or workers hit 100% of safe cap.
+    if (isLargeOverflowModel && totalLayers - totalWorkerLayers > masterMaxSafeLayers) {
+      let masterExcess = totalLayers - totalWorkerLayers - masterMaxSafeLayers;
+      for (const w of workers) {
+        if (masterExcess <= 0) break;
+        const cur = workerLayerMap.get(w.nodeId) ?? 0;
+        const maxCap = workerCapLayersMap.get(w.nodeId) ?? 0;
+        const room = Math.max(0, maxCap - cur);
+        if (room > 0) {
+          const add = Math.min(room, masterExcess);
+          workerLayerMap.set(w.nodeId, cur + add);
+          totalWorkerLayers += add;
+          masterExcess -= add;
+        }
+      }
     }
 
     // Master must retain at least layer 0 + embedding
@@ -1055,11 +1232,36 @@ export function planStarCluster(
   const effectiveCtv = useFlashAttn ? effectiveConfig.kvCacheQuant : 'f16';
 
   const defaultBatch =
-    isTernaryArch || (masterVramTotal > 0 && masterVramTotal <= 4300 && model.sizeMb >= 8000)
+    isTernaryArch ||
+    masterIsLegacyGpu ||
+    (masterVramTotal > 0 && masterVramTotal <= 4300 && model.sizeMb >= 8000)
       ? 512
       : 1024;
   const effectiveBatch = learned?.recommendedBatch ?? effectiveConfig.batchSize ?? defaultBatch;
-  const effectiveUbatch = learned?.recommendedUbatch ?? effectiveConfig.ubatchSize ?? 256;
+  const rawUbatch =
+    learned?.recommendedUbatch ??
+    effectiveConfig.ubatchSize ??
+    (wifi24GhzRescueActive ? 64 : masterIsLegacyGpu || model.totalParamsB >= 65 ? 128 : 256);
+  const effectiveUbatch = wifi24GhzRescueActive
+    ? Math.min(rawUbatch, 64)
+    : masterIsLegacyGpu
+      ? Math.min(rawUbatch, 128)
+      : rawUbatch;
+
+  const activeAndroidCount = activeWorkers.filter((w) => w.platform === 'Android').length;
+  const activeLinuxWorkerCount = activeWorkers.filter((w) => w.platform !== 'Android').length;
+
+  // Estimate per-token activation handoff latency across the contiguous pipeline
+  const activationBytesKb = Math.max(8, Math.round(((model.embeddingLength ?? 4096) * 2) / 1024));
+  let totalHandoffMs = 0;
+  for (const w of activeWorkers) {
+    const bwMbps = Math.max(10, w.bandwidthMbps ?? 240);
+    const txMs = (activationBytesKb * 8) / (bwMbps * 1000) * 1000;
+    const hopMs = Number((w.rttMs * 0.55 + txMs + w.pktLossPct * 1.4).toFixed(2));
+    w.handoffCount = 1;
+    w.estimatedHandoffMs = hopMs;
+    totalHandoffMs += hopMs;
+  }
 
   const cliArgs: string[] = [
     '-m',
@@ -1118,7 +1320,16 @@ export function planStarCluster(
     totalVramPoolMb,
     neededMb,
     kvCacheTotalMb: totalKvCacheMb,
+    effectiveContext: effectiveConfig.contextLength,
+    estimatedHandoffMs: Number(totalHandoffMs.toFixed(2)),
     coveragePct,
+    masterOnlySafePoolMb,
+    masterOnlyCoveragePct,
+    masterCanFitSolo: masterCanHoldSolo,
+    activeAndroidCount,
+    activeLinuxWorkerCount,
+    wifi24GhzRescueActive,
+    recommendedUbatchSize: effectiveUbatch,
     overallThermalState,
     estimatedClusterTokPerSec: Number(Math.max(1.2, bottleneckTok).toFixed(1)),
     activeParamsPerTokenB: model.activeParamsB,

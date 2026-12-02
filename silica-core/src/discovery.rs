@@ -237,9 +237,15 @@ impl WorkerRegistry {
             LinkTransport::WebGPU
         } else {
             match req.link_type.to_ascii_lowercase().as_str() {
+                s if s.contains("thunderbolt") || s.contains("usb4") => LinkTransport::Thunderbolt4,
+                s if s.contains("10g") => LinkTransport::Ethernet10G,
+                s if s.contains("2.5g") => LinkTransport::Ethernet25G,
+                s if s.contains("1g") || s.contains("switch") || s.contains("eth") => LinkTransport::Ethernet1G,
                 s if s.contains("usb") && s.contains("rndis") => LinkTransport::UsbRndis,
+                s if s.contains("usb") && (s.contains("3.2") || s.contains("superspeed")) => LinkTransport::UsbC32,
                 s if s.contains("usb") => LinkTransport::UsbC,
-                s if s.contains("eth") => LinkTransport::Ethernet25G,
+                s if s.contains("2.4") => LinkTransport::Wifi24G,
+                s if s.contains("5g") || s.contains("direct") => LinkTransport::Wifi5G,
                 _ => LinkTransport::WifiLan,
             }
         };
@@ -298,8 +304,14 @@ impl WorkerRegistry {
                 link.bandwidth_mbps
             } else {
                 req.link_bandwidth_mbps.unwrap_or(match transport {
+                    LinkTransport::Thunderbolt4 => 20000.0,
+                    LinkTransport::Ethernet10G => 9400.0,
+                    LinkTransport::Ethernet25G => 2350.0,
+                    LinkTransport::Ethernet1G => 940.0,
+                    LinkTransport::UsbC32 => 3200.0,
                     LinkTransport::UsbC | LinkTransport::UsbRndis => 480.0,
-                    LinkTransport::Ethernet25G => 2500.0,
+                    LinkTransport::Wifi5G => 420.0,
+                    LinkTransport::Wifi24G => 55.0,
                     _ => 220.0,
                 })
             },

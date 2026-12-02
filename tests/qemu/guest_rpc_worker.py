@@ -155,14 +155,22 @@ def main():
     parser.add_argument("--platform", default="Linux")
     parser.add_argument("--os-type", default="linux")
     parser.add_argument("--link-type", default="Ethernet 2.5G")
+    parser.add_argument("--backend-driver", default="")
+    parser.add_argument("--vulkan-supported", type=int, default=-1)
     parser.add_argument("--master-url", default="")
     parser.add_argument("--secret", default="clusterd-default-hmac-key")
     parser.add_argument("--heartbeat-sec", type=float, default=6.0)
     parser.add_argument("--total-ram-mb", type=int, default=8192)
     parser.add_argument("--available-ram-mb", type=int, default=5600)
     parser.add_argument("--vram-mb", type=int, default=0)
+    parser.add_argument("--mem-bw-gbps", type=float, default=64.0)
+    parser.add_argument("--compute-tflops", type=float, default=2.4)
     parser.add_argument("--big-cores", type=int, default=4)
     parser.add_argument("--temp-c", type=float, default=40.0)
+    parser.add_argument("--rtt-ms", type=float, default=1.2)
+    parser.add_argument("--pkt-loss-pct", type=float, default=0.0)
+    parser.add_argument("--bandwidth-mbps", type=float, default=940.0)
+    parser.add_argument("--flags", type=int, default=-1)
     parser.add_argument("--rogue", action="store_true")
     args = parser.parse_args()
 
@@ -185,17 +193,27 @@ def main():
         args.temp_c = float(kv.get("temp", args.temp_c))
         args.rogue = kv.get("rogue", "0") == "1"
 
+    is_android = args.platform.lower() == "android" or args.os_type.lower() == "android"
+    cap_pct = 0.55 if args.total_ram_mb >= 12288 else (0.52 if args.total_ram_mb >= 8192 else 0.50)
     safe_cap_mb = (
-        int(min(args.total_ram_mb * 0.5, args.available_ram_mb * 0.8))
-        if args.platform.lower() == "android"
+        int(min(args.total_ram_mb * cap_pct, max(512, args.available_ram_mb - 1280)))
+        if is_android
         else max(512, int(args.available_ram_mb * 0.82))
     )
-    flags = (1 << 6) | (1 << 1) if args.platform.lower() == "android" else (1 << 5)
+    if args.flags >= 0:
+        flags = args.flags
+    else:
+        vk_ok = args.vulkan_supported == 1 or (args.vulkan_supported == -1 and "vulkan 1.3" in args.backend_driver.lower())
+        flags = ((1 << 6) | (1 << 1) | ((1 << 0) if vk_ok else 0)) if is_android else ((1 << 5) | ((1 << 0) if args.vram_mb > 0 else 0))
 
     stop_event = threading.Event()
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     srv.bind((args.bind, args.rpc_port))
     srv.listen(32)
     srv.settimeout(0.5)
@@ -217,14 +235,20 @@ def main():
             "ip": args.ip,
             "rpcPort": args.rpc_port,
             "linkType": args.link_type,
+            "backendDriver": args.backend_driver,
+            "vulkanSupported": None if args.vulkan_supported < 0 else bool(args.vulkan_supported),
             "totalRamMb": args.total_ram_mb,
             "availableRamMb": args.available_ram_mb,
             "vramMb": args.vram_mb,
+            "memBwGbps": args.mem_bw_gbps,
+            "computeTflops": args.compute_tflops,
             "bigCores": args.big_cores,
             "tempC": args.temp_c,
-            "cpuUsagePct": 12,
-            "gpuUsagePct": 8 if args.vram_mb > 0 else 0,
-            "computeTflops": 2.2,
+            "rttMs": args.rtt_ms,
+            "pktLossPct": args.pkt_loss_pct,
+            "linkBandwidthMbps": args.bandwidth_mbps,
+            "cpuUsagePct": 16,
+            "gpuUsagePct": 28 if (args.vram_mb > 0 or args.vulkan_supported == 1) else 0,
             "storageTotalMb": shutil.disk_usage("/").total / (1024 * 1024),
             "storageFreeMb": shutil.disk_usage("/").free / (1024 * 1024),
         }
@@ -235,8 +259,7 @@ def main():
             print(f"[WORKER:{args.id}] heartbeat error: {exc}", flush=True)
 
     def heartbeat_loop():
-        # Brief initial pause so TCP socket is accepting before Master probes back
-        time.sleep(0.2)
+        time.sleep(0.15)
         while not stop_event.is_set():
             send_heartbeat()
             stop_event.wait(args.heartbeat_sec)
@@ -245,7 +268,7 @@ def main():
     if args.master_url and args.heartbeat_sec > 0 and not args.rogue:
         hb_thread.start()
 
-    print(f"READY {args.bind}:{args.rpc_port} id={args.id} rogue={int(args.rogue)}", flush=True)
+    print(f"READY {args.bind}:{args.rpc_port} id={args.id} pid={os.getpid()} rogue={int(args.rogue)}", flush=True)
 
     try:
         while not stop_event.is_set():
@@ -256,18 +279,19 @@ def main():
             except OSError:
                 break
             try:
-                conn.settimeout(2.0)
-                received = b""
-                while len(received) < 32:
-                    chunk = conn.recv(32 - len(received))
-                    if not chunk:
-                        break
-                    received += chunk
+                conn.settimeout(2.5)
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                received = recv_exact(conn, 32)
                 nonce = None if args.rogue or len(received) < 32 else decode_v10_request(args.secret, received[:32])
                 if nonce is None:
                     conn.sendall(b"NOPE" + b"\x00" * 28)
                 else:
-                    status = 2 if args.temp_c >= 48.0 else (1 if args.temp_c >= 43.0 else 0)
+                    crit_c = 48.0 if is_android else 88.0
+                    warn_c = 43.0 if is_android else 75.0
+                    status = 2 if args.temp_c >= crit_c else (1 if args.temp_c >= warn_c else 0)
                     conn.sendall(encode_v10_reply(args.secret, nonce, safe_cap_mb, args.big_cores, flags, status))
                     header = recv_exact(conn, 8)
                     if len(header) == 8 and header[0:4] == b"BWPR":

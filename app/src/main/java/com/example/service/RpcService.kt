@@ -1808,12 +1808,14 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
 
                 val snap = _telemetry.value
+                val v10Flags = FLAG_PLATFORM_ANDROID or
+                    (if (snap.activeBackend.label.contains("Vulkan", ignoreCase = true)) FLAG_VULKAN_FP16 else 0)
                 val response = buildV10Reply(
                     secret = clusterSecret,
                     nonce = nonce,
                     cap = snap.safeCapMb.toInt(),
                     cores = snap.bigCoreCount,
-                    flags = if (snap.activeBackend.label.contains("Vulkan", ignoreCase = true)) FLAG_VULKAN_FP16 else 0,
+                    flags = v10Flags,
                     status = if (snap.shouldShedLayers) 2 else if (snap.thermalThrottleThreads > 0) 1 else 0
                 )
                 output.write(response)
@@ -2379,7 +2381,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             try {
                 if (conn.responseCode in 200..299) {
                     val json = org.json.JSONObject(conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() })
-                    "127.0.0.1:${json.optInt("port", 3000)}" to json.optString("secret", "")
+                    "127.0.0.1:${json.optInt("masterPort", json.optInt("port", 3000))}" to json.optString("secret", "")
                 } else null
             } finally {
                 conn.disconnect()
@@ -2399,7 +2401,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                 if (conn.responseCode in 200..299) {
                     val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                     val json = org.json.JSONObject(text)
-                    val port = json.optInt("port", 3000)
+                    val port = json.optInt("masterPort", json.optInt("port", 3000))
                     val host = normalized.substringBefore(":")
                     "$host:$port" to json.optString("secret", "")
                 } else null
@@ -2437,7 +2439,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             if (conn.responseCode in 200..299) {
                                 val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                                 val json = org.json.JSONObject(text)
-                                val port = json.optInt("port", 3000)
+                                val port = json.optInt("masterPort", json.optInt("port", 3000))
                                 val secret = json.optString("secret", "")
                                 "$host:$port" to secret
                             } else null

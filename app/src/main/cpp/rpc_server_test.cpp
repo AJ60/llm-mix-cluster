@@ -275,6 +275,33 @@ int main() {
         assert(report.find("rpc_backend_driver_reliable=0") != std::string::npos);
     }
 
+    // 10. Legacy mobile GPU (e.g. Adreno 612 on Redmi Note 7 Pro or Mali-T880) steps down to ARMv8.0-A NEON CPU
+    {
+        VulkanPhysicalDeviceProbe legacy_adreno;
+        legacy_adreno.vulkan_library_loaded = true;
+        legacy_adreno.physical_device_found = true;
+        legacy_adreno.device_name = "Adreno (TM) 612";
+        legacy_adreno.api_version = VK_MAKE_API_VERSION(0, 1, 2, 0);
+        legacy_adreno.device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        legacy_adreno.max_push_constants_size = 256;
+        legacy_adreno.max_compute_work_group_invocations = 512;
+        legacy_adreno.has_compute_queue = true;
+        legacy_adreno.has_khr_16bit_storage_ext = true;
+        legacy_adreno.storage_buffer_16bit_access = true;
+
+        const RpcBackendConfig cfg = evaluate_vulkan_physical_device(legacy_adreno, 4, false);
+        assert(!cfg.gpu_backend_enabled);
+        assert(cfg.mode == RpcBackendMode::ARMV8_0_NEON_CPU);
+        assert(cfg.device_arg == "CPU");
+        assert(cfg.cpu_isa_target == "ARMv8.0-A NEON");
+        assert(cfg.reason.find("Legacy mobile GPU") != std::string::npos);
+
+        assert(detect_arm_isa_extensions_from_cpuinfo("Features : fp asimd evtstrm aes pmull sha1 sha2 crc32") == "ARMv8.0-A NEON");
+        assert(detect_arm_isa_extensions_from_cpuinfo("Features : fp asimd asimddp crc32") == "ARMv8.2-A NEON+ASIMDDP");
+        assert(detect_arm_isa_extensions_from_cpuinfo("Features : fp asimd asimddp i8mm sve") == "ARMv8.6-A NEON+ASIMDDP+I8MM");
+    }
+
+    // 11. GGUF_PROBE_V10 request & reply cross-language golden vectors + thermal status MAC
     {
         const uint8_t nonce[8] = {7, 7, 7, 7, 7, 7, 7, 7};
         uint8_t request[32];
@@ -288,8 +315,108 @@ int main() {
         uint8_t wrong[32];
         encode_v10_request("wrong-secret", nonce, wrong);
         assert(std::memcmp(request + 12, wrong + 12, 20) != 0);
+
+        uint8_t reply[32];
+        encode_v10_reply("clusterd-default-hmac-key", nonce, 4096, 8, 64, 0, reply);
+        char reply_hex[65];
+        for (int i = 0; i < 32; ++i) {
+            std::snprintf(reply_hex + i * 2, 3, "%02x", reply[i]);
+        }
+        assert(std::string(reply_hex) == "474755460a00000007070707070707074986b99623526de70010000000400008");
+
+        // Non-zero thermal status (1 = throttle, 2 = shed_layers), flags, big_cores, and safe_cap_mb encoding
+        uint8_t reply_throttle[32];
+        uint8_t reply_shed[32];
+        uint8_t reply_vulkan[32];
+        uint8_t reply_cores[32];
+        uint8_t reply_cap[32];
+        encode_v10_reply("clusterd-default-hmac-key", nonce, 4096, 8, 64, 1, reply_throttle);
+        encode_v10_reply("clusterd-default-hmac-key", nonce, 4096, 8, 64, 2, reply_shed);
+        encode_v10_reply("clusterd-default-hmac-key", nonce, 4096, 8, 65, 0, reply_vulkan);
+        encode_v10_reply("clusterd-default-hmac-key", nonce, 4096, 4, 64, 0, reply_cores);
+        encode_v10_reply("clusterd-default-hmac-key", nonce, 3072, 8, 64, 0, reply_cap);
+        assert(reply_throttle[28] == 1);
+        assert(reply_shed[28] == 2);
+        assert(reply_vulkan[29] == 65);
+        assert(reply_cores[31] == 4);
+        assert(std::memcmp(reply + 16, reply_cores + 16, 8) != 0);
+        assert(std::memcmp(reply + 16, reply_cap + 16, 8) != 0);
+
+        // Verify status byte is included in the MAC transcript (tested with secret length where status hits lane 3)
+        uint8_t custom_ok[32];
+        uint8_t custom_shed[32];
+        encode_v10_reply("silica-android-secret!", nonce, 4096, 8, 64, 0, custom_ok);
+        encode_v10_reply("silica-android-secret!", nonce, 4096, 8, 64, 2, custom_shed);
+        assert(std::memcmp(custom_ok + 16, custom_shed + 16, 8) != 0);
     }
 
-    std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties & ARMv8.0-A NEON tests passed!" << std::endl;
+    // 12. Live loopback TCP socket test of serve_v10_client (32-byte v10 handshake + 64KB BWPR/BWOK echo)
+#if defined(__linux__) || defined(__ANDROID__)
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        assert(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0; // ephemeral loopback port
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        assert(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t len = sizeof(addr);
+        assert(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        assert(listen(srv, 4) == 0);
+
+        const std::string secret = "clusterd-default-hmac-key";
+        std::thread server_thread([srv, secret]() {
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            int client = accept(srv, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (client >= 0) {
+                serve_v10_client(client, secret, 4096, 8, 64, 0);
+                close(client);
+            }
+            close(srv);
+        });
+
+        int cli = socket(AF_INET, SOCK_STREAM, 0);
+        assert(cli >= 0);
+        assert(connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        const uint8_t nonce[8] = {7, 7, 7, 7, 7, 7, 7, 7};
+        uint8_t req[32];
+        encode_v10_request(secret, nonce, req);
+        assert(write_all(cli, req, sizeof(req)));
+
+        uint8_t rep[32];
+        assert(read_exact(cli, rep, sizeof(rep)));
+        char rep_hex[65];
+        for (int i = 0; i < 32; ++i) {
+            std::snprintf(rep_hex + i * 2, 3, "%02x", rep[i]);
+        }
+        assert(std::string(rep_hex) == "474755460a00000007070707070707074986b99623526de70010000000400008");
+
+        const uint32_t bw_size = 65536;
+        uint8_t bw_hdr[8];
+        std::memcpy(bw_hdr, "BWPR", 4);
+        put_le32(bw_hdr + 4, bw_size);
+        std::vector<uint8_t> bw_payload(bw_size);
+        for (uint32_t i = 0; i < bw_size; ++i) bw_payload[i] = static_cast<uint8_t>((i * 31U) & 0xFFU);
+        assert(write_all(cli, bw_hdr, sizeof(bw_hdr)));
+        assert(write_all(cli, bw_payload.data(), bw_payload.size()));
+
+        uint8_t echo_hdr[8];
+        assert(read_exact(cli, echo_hdr, sizeof(echo_hdr)));
+        assert(std::memcmp(echo_hdr, "BWOK", 4) == 0);
+        assert(get_le32(echo_hdr + 4) == bw_size);
+        std::vector<uint8_t> echo_payload(bw_size);
+        assert(read_exact(cli, echo_payload.data(), echo_payload.size()));
+        assert(echo_payload == bw_payload);
+
+        close(cli);
+        server_thread.join();
+    }
+#endif
+
+    std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10 handshake & BWPR socket tests passed!" << std::endl;
     return 0;
 }

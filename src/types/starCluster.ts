@@ -42,35 +42,141 @@ export interface ConnectedDeviceInfo {
   workerStatus?: 'Running' | 'Not Installed' | 'Stopped' | 'Offline';
 }
 
+export type ClusterLinkType =
+  | 'Local'
+  | 'Thunderbolt 4 / USB4'
+  | 'Ethernet 10G'
+  | 'Ethernet 2.5G'
+  | 'Ethernet 1G Switch'
+  | 'USB-C 3.2 SuperSpeed'
+  | 'USB-C Tunnel'
+  | 'USB RNDIS'
+  | 'Wi-Fi Direct P2P'
+  | 'Wi-Fi 5GHz'
+  | 'Wi-Fi LAN'
+  | 'Wi-Fi 2.4GHz'
+  | 'Wi-Fi 2.4GHz Rescue'
+  | 'WebGPU Browser';
+
+export type NodeAccelerationTier =
+  | 'cuda_rocm_dgpu'
+  | 'vulkan_fp16'
+  | 'legacy_gpu_safe'
+  | 'cpu_neon_avx_fallback';
+
+export interface NodeAccelerationProfile {
+  tier: NodeAccelerationTier;
+  tierBadge: string;
+  badgeLabel?: string;
+  activeBackend: string;
+  gpuProbed: boolean;
+  gpuEligible: boolean;
+  isLegacyGpu: boolean;
+  fallbackActive: boolean;
+  fallbackReason: string;
+  isaExtensions: string[];
+  recommendedUbatch: number;
+  forceNkvo: boolean;
+}
+
+export interface ClusterSimulationConfig {
+  enabled: boolean;
+  scenarioId:
+    | 'live_host'
+    | '3vm_baseline_android_linux'
+    | 'flagship_70b_6android_1linux'
+    | 'extreme_120b_10android_2linux'
+    | 'legacy_4gb_rescue'
+    | 'crowded_24ghz_stress'
+    | 'custom';
+  androidCount: number; // 0..10 Android workers
+  linuxWorkerCount: number; // 0..3 Linux workers
+  transportMix:
+    | 'auto_mixed'
+    | 'wired_switch_usb'
+    | 'thunderbolt_ethernet_usb'
+    | 'wifi_5ghz_mesh'
+    | 'crowded_24ghz_rescue'
+    | 'wifi_24ghz_rescue';
+  masterGpuProfile: 'auto' | 'cuda_12gb' | 'legacy_pascal_4gb' | 'igpu_2gb' | 'cpu_only';
+  androidGpuPolicy: 'auto_vulkan_or_neon' | 'force_neon_cpu' | 'force_cpu_neon';
+  simulatedTempOffsetC: number;
+  liveVmSupervisorActive?: boolean;
+}
+
+export interface VmLabProcessInfo {
+  id: string;
+  label: string;
+  role: 'LinuxWorker' | 'AndroidWorker' | 'UpstreamEngine' | 'RogueSpoof';
+  platform: 'Linux' | 'Android';
+  ip: string;
+  port: number;
+  pid: number | null;
+  isolationMode: 'linux_namespace_unshare' | 'os_subprocess';
+  linkType: ClusterLinkType;
+  handshakeVerified: boolean;
+  measuredRttMs: number;
+  measuredBwMbps: number;
+  backendDriver: string;
+  status: 'RUNNING' | 'STOPPED' | 'REJECTED_502';
+}
+
+export interface VmVerificationStageResult {
+  stage: number;
+  title: string;
+  status: 'PASS' | 'FAIL';
+  durationMs: number;
+  detail: string;
+  metrics?: Record<string, string | number>;
+}
+
+export interface VmLabVerificationReport {
+  timestamp: string;
+  overallPassed: boolean;
+  passedStages: number;
+  totalStages: number;
+  isolationMode: string;
+  activeVmCount: number;
+  stages: VmVerificationStageResult[];
+}
+
 export interface NodeNetworkAudit {
   nodeId: string;
   label: string;
-  role: 'Master' | 'Worker';
   ip: string;
-  linkType: 'Local' | 'USB-C Tunnel' | 'USB RNDIS' | 'Ethernet 2.5G' | 'Wi-Fi Direct P2P' | 'Wi-Fi LAN' | 'WebGPU Browser';
-  rttMs: number;
+  rpcPort: number;
+  linkType: ClusterLinkType;
+  transportPriorityRank: number;
+  rttP50Ms: number;
+  rttP95Ms: number;
+  jitterMs: number;
   bandwidthMbps: number;
-  packetLossPct: number;
-  status: 'Optimal' | 'Degraded' | 'Offline';
-  portsReachable: {
-    master3000?: boolean;
-    rpc50052?: boolean;
-    upstream8080?: boolean;
-  };
+  pktLossPct: number;
+  airtimeCollisionPenaltyPct: number;
+  estimatedHandoffMs: number;
+  tcpNodelayActive: boolean;
+  keepAliveIntervalSec: number;
+  linkGrade:
+    | 'EXCELLENT_USB_ETH'
+    | 'GOOD_WIFI_5G'
+    | 'DEGRADED_WIFI_24G'
+    | 'CRITICAL_HIGH_LOSS';
+  recommendation: string;
 }
 
 export interface ClusterNetworkAuditReport {
-  timestamp: string;
-  hostIp: string;
-  hostHostname: string;
-  activeTransport: string;
+  overallGrade: 'OPTIMAL' | 'GOOD' | 'DEGRADED' | 'CRITICAL';
+  bottleneckNodeId: string | null;
+  estimatedPipelineLatencyPenaltyPct: number;
+  totalHandoffLatencyMsPerToken: number;
+  wifi24GhzNodeCount: number;
+  airtimeCollisionMultiplier: number;
+  recommendedUbatchSize: number;
   nodes: NodeNetworkAudit[];
-  summary: {
+  recommendations: string[];
+  summary?: {
     totalNodes: number;
-    healthyNodes: number;
     clusterRating: string;
-    avgRttMs: number;
-    bottleneckNode?: string | null;
   };
 }
 
@@ -106,7 +212,10 @@ export type ModelPresetId =
   | 'moe-30b'
   | 'ternary-27b'
   | 'dense-32b'
+  | 'dense-70b-iq2'
+  | 'coder-72b-iq3'
   | 'dense-70b'
+  | 'flagship-120b-iq2'
   | 'custom-hf';
 
 export type ContextLengthOption = 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144;
@@ -253,6 +362,50 @@ export const GGUF_MODEL_PRESETS: GgufModelPreset[] = [
     vocabHash: '84c710f29a5e6b31',
   },
   {
+    id: 'dense-70b-iq2',
+    name: 'Llama-3.3-70B-Instruct (IQ2_XXS)',
+    quant: 'IQ2_XXS',
+    architecture: 'Dense',
+    sizeMb: 19200,
+    layers: 80,
+    totalParamsB: 70.6,
+    activeParamsB: 70.6,
+    contextLengthDefault: 8192,
+    maxContextLength: 131072,
+    hfRepo: 'bartowski/Llama-3.3-70B-Instruct-GGUF',
+    hfUrl: 'https://huggingface.co/bartowski/Llama-3.3-70B-Instruct-GGUF',
+    summary: '19.2 GB · 80 layers · 2.06 bpw I-Matrix quant · Fits across 16 GB PC + 3–6 Android/Linux nodes',
+    tags: ['dense', '70b', 'multi-node', 'imatrix'],
+    hasChatTemplate: true,
+    headCount: 64,
+    headCountKv: 8,
+    embeddingLength: 8192,
+    vocabSize: 128256,
+    vocabHash: '3e80b2917f01c41a',
+  },
+  {
+    id: 'coder-72b-iq3',
+    name: 'Qwen2.5-72B-Instruct (IQ3_XS)',
+    quant: 'IQ3_XS',
+    architecture: 'Dense',
+    sizeMb: 29800,
+    layers: 80,
+    totalParamsB: 72.7,
+    activeParamsB: 72.7,
+    contextLengthDefault: 16384,
+    maxContextLength: 131072,
+    hfRepo: 'Qwen/Qwen2.5-72B-Instruct-GGUF',
+    hfUrl: 'https://huggingface.co/Qwen/Qwen2.5-72B-Instruct-GGUF',
+    summary: '29.8 GB · 80 layers · 3.3 bpw coding & reasoning flagship · Span PC + Linux + 4–8 Android nodes',
+    tags: ['coding', '72b', 'multi-node', 'tools'],
+    hasChatTemplate: true,
+    headCount: 64,
+    headCountKv: 8,
+    embeddingLength: 8192,
+    vocabSize: 152064,
+    vocabHash: '84c710f29a5e6b31',
+  },
+  {
     id: 'dense-70b',
     name: 'Llama-3.3-70B-Instruct',
     quant: 'Q4_K_M',
@@ -273,6 +426,28 @@ export const GGUF_MODEL_PRESETS: GgufModelPreset[] = [
     embeddingLength: 8192,
     vocabSize: 128256,
     vocabHash: '3e80b2917f01c41a',
+  },
+  {
+    id: 'flagship-120b-iq2',
+    name: 'Qwen3-120B-Instruct (IQ2_XXS)',
+    quant: 'IQ2_XXS',
+    architecture: 'Dense',
+    sizeMb: 34600,
+    layers: 88,
+    totalParamsB: 120.4,
+    activeParamsB: 120.4,
+    contextLengthDefault: 8192,
+    maxContextLength: 131072,
+    hfRepo: 'Qwen/Qwen3-120B-Instruct-GGUF',
+    hfUrl: 'https://huggingface.co/Qwen/Qwen3-120B-Instruct-GGUF',
+    summary: '34.6 GB · 88 layers · Ultra-scale 120B model impossible on single PC; pools 6–10 Android + Linux nodes',
+    tags: ['120b', 'flagship', 'multi-node', 'imatrix'],
+    hasChatTemplate: true,
+    headCount: 96,
+    headCountKv: 8,
+    embeddingLength: 8192,
+    vocabSize: 152064,
+    vocabHash: '84c710f29a5e6b31',
   },
 ];
 
@@ -321,8 +496,9 @@ export interface StarClusterNode {
   osType: NodeOsType;
   ip: string;
   rpcPort?: number;
+  ggmlRpcPort?: number;
   backendDriver: string;
-  linkType: 'Local' | 'USB-C Tunnel' | 'USB RNDIS' | 'Ethernet 2.5G' | 'Wi-Fi Direct P2P' | 'Wi-Fi LAN' | 'WebGPU Browser';
+  linkType: ClusterLinkType;
   totalRamMb: number;
   availableRamMb: number;
   safeRamMb?: number;
@@ -333,6 +509,7 @@ export interface StarClusterNode {
   computeTflops: number;
   physicalCores: number;
   rttMs: number;
+  jitterMs?: number;
   pktLossPct: number;
   bandwidthMbps?: number;
   tempC: number;
@@ -342,7 +519,12 @@ export interface StarClusterNode {
   storageFreeMb?: number;
   handshakeVerified?: boolean;
   rpcNativeReady?: boolean;
+  vulkanSupported?: boolean;
+  accelerationProfile?: NodeAccelerationProfile;
+  transportPriorityRank?: number;
   heartbeatAgeS?: number;
+  vmPid?: number | null;
+  vmIsolationMode?: string;
   isConnected: boolean;
   statusNote?: string;
 }
@@ -404,6 +586,13 @@ export interface StarClusterPlan {
   effectiveContext?: number;
   estimatedHandoffMs?: number;
   coveragePct: number;
+  masterOnlySafePoolMb?: number;
+  masterOnlyCoveragePct?: number;
+  masterCanFitSolo?: boolean;
+  activeAndroidCount?: number;
+  activeLinuxWorkerCount?: number;
+  wifi24GhzRescueActive?: boolean;
+  recommendedUbatchSize?: number;
   overallThermalState: ThermalState;
   estimatedClusterTokPerSec: number;
   activeParamsPerTokenB: number;
@@ -604,6 +793,9 @@ export interface RuntimeClusterSnapshot {
   learnedProfile?: LearnedEmaProfile | null;
   tuningAdvice?: ClusterTuningAdvice | null;
   connectedWorkers?: ConnectedWorkerInfo[];
+  simulationConfig?: ClusterSimulationConfig;
+  vmLabProcesses?: VmLabProcessInfo[];
+  lastVmVerificationReport?: VmLabVerificationReport | null;
   updatedAt?: string;
 }
 

@@ -214,6 +214,32 @@ export function analyzeClusterTuning(
     }
   }
 
+  // 4b. 2.4 GHz Capacity Rescue micro-batch clamp (-ub 64)
+  if (plan.wifi24GhzRescueActive && (config.ubatchSize ?? 256) > 64) {
+    penalty += 12;
+    const patch: Partial<BackendTuningConfig> = { ubatchSize: 64, batchSize: Math.min(config.batchSize ?? 512, 512) };
+    Object.assign(autoTunePatch, patch);
+    items.push({
+      id: 'clamp-ubatch-24ghz',
+      severity: 'warning',
+      title: 'Clamp Micro-Batch (-ub 64) for 2.4 GHz Capacity Rescue Link',
+      detail: '2.4 GHz half-duplex Wi-Fi experiences CSMA/CA airtime jitter on large tensor bursts. Clamping -ub to 64 keeps RPC activation frames small.',
+      impact: 'Prevents TCP head-of-line stalls across 2.4 GHz workers',
+      patch,
+    });
+  }
+
+  // 4c. 70B–120B Multi-Node Overflow Sharding Insight (PC Alone vs. Cluster Fit)
+  if (plan.masterCanFitSolo === false && (plan.coveragePct ?? 100) > (plan.masterOnlyCoveragePct ?? 100)) {
+    items.push({
+      id: 'cluster-overflow-70b-120b',
+      severity: 'optimal',
+      title: `Multi-Node Overflow Sharding Active: PC Alone ${plan.masterOnlyCoveragePct}% → Cluster ${plan.coveragePct}%`,
+      detail: `Master PC alone holds ${((plan.masterOnlySafePoolMb ?? 0) / 1024).toFixed(1)} GB safe memory (${plan.masterOnlyCoveragePct}% of ${model.name}). Sharding across ${plan.activeLinuxWorkerCount ?? 0} Linux + ${plan.activeAndroidCount ?? 0} Android workers expands pool to ${(plan.totalSafePoolMb / 1024).toFixed(1)} GB.`,
+      impact: `Unlocks ${model.totalParamsB}B model execution beyond single-PC memory limits`,
+    });
+  }
+
   // 5. Per-worker auto-configuration with temperature metric ingestion & Adaptive Load Factor (>40°C concurrency cap)
   let clusterAdaptiveLoadFactor = 1.0;
   for (const w of workers) {
