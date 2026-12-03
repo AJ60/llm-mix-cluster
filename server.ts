@@ -18,6 +18,7 @@ import {
   GGUF_MODEL_PRESETS,
   GgufModelPreset,
   LiveHardwareProbe,
+  LocalGpuDeviceInfo,
   MasterHardwareSummary,
   NodeNetworkAudit,
   RuntimeClusterSnapshot,
@@ -76,16 +77,18 @@ const availableModels: GgufModelPreset[] = [...GGUF_MODEL_PRESETS];
 const reloadJobs = new Map<string, ReloadJobRecord>();
 const chatSessions = new Map<string, ChatSessionRecord>();
 
+const SIM_DEFAULT_ENABLED = process.env.SILICA_SIMULATION_MODE === '1';
+
 let simulationConfig: ClusterSimulationConfig = {
-  enabled: true,
-  scenarioId: 'flagship_70b_6android_1linux',
-  androidCount: 6,
-  linuxWorkerCount: 1,
+  enabled: SIM_DEFAULT_ENABLED,
+  scenarioId: SIM_DEFAULT_ENABLED ? 'flagship_70b_6android_1linux' : 'live_host',
+  androidCount: SIM_DEFAULT_ENABLED ? 6 : 0,
+  linuxWorkerCount: SIM_DEFAULT_ENABLED ? 1 : 0,
   transportMix: 'auto_mixed',
   masterGpuProfile: 'cuda_12gb',
   androidGpuPolicy: 'auto_vulkan_or_neon',
   simulatedTempOffsetC: 0,
-  liveVmSupervisorActive: true,
+  liveVmSupervisorActive: SIM_DEFAULT_ENABLED,
 };
 
 interface SupervisedVmProcess {
@@ -280,6 +283,21 @@ function probeSingleV10AndBwpr(
     });
 
     sock.on('error', (err) => {
+      if (!settled && stage === 'bwpr') {
+        // BWPR is strictly optional (matches Rust probe_worker_link_quality):
+        // workers that close right after the 32-byte v10 reply trigger ECONNRESET/EPIPE
+        // on the BWPR write and must still succeed with transport-derived bandwidth.
+        finish({
+          ok: true,
+          safeCapMb: decodedCap,
+          bigCores: decodedCores,
+          flags: decodedFlags,
+          status: decodedStatus,
+          rttMs: Number(v10RttMs.toFixed(2)),
+          bwMbps: 0,
+        });
+        return;
+      }
       finish({
         ok: false,
         safeCapMb: 0,
@@ -360,6 +378,77 @@ function getPrimaryIp(): string {
   return '127.0.0.1';
 }
 
+interface RealGpuProbeResult {
+  gpus: LocalGpuDeviceInfo[];
+  gpuName?: string;
+  vramMb: number;
+  gpuTempC: number;
+  gpuUsagePct: number;
+}
+
+let cachedRealGpuProbe: { at: number; result: RealGpuProbeResult } | null = null;
+
+function probeRealNvidiaGpu(): RealGpuProbeResult {
+  const now = Date.now();
+  if (cachedRealGpuProbe && now - cachedRealGpuProbe.at < 10_000) {
+    return cachedRealGpuProbe.result;
+  }
+  const empty: RealGpuProbeResult = { gpus: [], vramMb: 0, gpuTempC: 0, gpuUsagePct: 0 };
+  try {
+    const res = spawnSync(
+      'nvidia-smi',
+      [
+        '--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu',
+        '--format=csv,noheader,nounits',
+      ],
+      { encoding: 'utf8', timeout: 1500, windowsHide: true }
+    );
+    if (res.status === 0 && res.stdout) {
+      const lines = res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const gpus: LocalGpuDeviceInfo[] = [];
+      let primaryTemp = 0;
+      let primaryUtil = 0;
+      lines.forEach((line, idx) => {
+        const parts = line.split(',').map((p) => p.trim());
+        const name = parts[0] || `NVIDIA GPU ${idx}`;
+        const totalMb = Math.max(0, Math.round(Number(parts[1]) || 0));
+        const freeMb = Math.max(0, Math.round(Number(parts[2]) || 0));
+        if (idx === 0) {
+          primaryTemp = Math.max(0, Math.round(Number(parts[3]) || 0));
+          primaryUtil = Math.max(0, Math.min(100, Math.round(Number(parts[4]) || 0)));
+        }
+        if (totalMb > 0) {
+          gpus.push({
+            devId: `CUDA${idx}`,
+            name,
+            isDiscrete: true,
+            totalMb,
+            freeMb: freeMb > 0 ? freeMb : Math.round(totalMb * 0.9),
+          });
+        }
+      });
+      if (gpus.length > 0) {
+        const result: RealGpuProbeResult = {
+          gpus,
+          gpuName: gpus[0].name,
+          vramMb: gpus[0].totalMb,
+          gpuTempC: primaryTemp,
+          gpuUsagePct: primaryUtil,
+        };
+        cachedRealGpuProbe = { at: now, result };
+        return result;
+      }
+    }
+  } catch {
+    // nvidia-smi unavailable on this host
+  }
+  cachedRealGpuProbe = { at: now, result: empty };
+  return empty;
+}
+
 function probeHostHardware(): LiveHardwareProbe {
   const totalRamMb = Math.max(1024, Math.round(os.totalmem() / (1024 * 1024)));
   const availableRamMb = Math.max(512, Math.round(os.freemem() / (1024 * 1024)));
@@ -374,20 +463,34 @@ function probeHostHardware(): LiveHardwareProbe {
 
   let gpuName: string | undefined;
   let vramMb = 0;
+  let gpuTempC = 0;
+  let gpuUsagePct = 0;
   if (simulationConfig.enabled) {
     if (simulationConfig.masterGpuProfile === 'cuda_12gb') {
       gpuName = 'NVIDIA GeForce RTX 3060 (12 GB CUDA 12.6)';
       vramMb = 12288;
+      gpuTempC = 54;
+      gpuUsagePct = 34;
     } else if (simulationConfig.masterGpuProfile === 'legacy_pascal_4gb') {
       gpuName = 'NVIDIA GeForce GTX 1050 Ti (4 GB Legacy Pascal)';
       vramMb = 4096;
+      gpuTempC = 52;
+      gpuUsagePct = 28;
     } else if (simulationConfig.masterGpuProfile === 'igpu_2gb') {
       gpuName = 'AMD Radeon Vega 8 / Intel Iris Xe iGPU (2 GB Shared)';
       vramMb = 2048;
+      gpuTempC = 48;
+      gpuUsagePct = 22;
     } else if (simulationConfig.masterGpuProfile === 'cpu_only') {
       gpuName = undefined;
       vramMb = 0;
     }
+  } else {
+    const realGpu = probeRealNvidiaGpu();
+    gpuName = realGpu.gpuName;
+    vramMb = realGpu.vramMb;
+    gpuTempC = realGpu.gpuTempC;
+    gpuUsagePct = realGpu.gpuUsagePct;
   }
 
   return {
@@ -404,8 +507,8 @@ function probeHostHardware(): LiveHardwareProbe {
     bigCores: simulationConfig.enabled ? Math.max(4, Math.ceil(cores / 2)) : Math.max(1, Math.ceil(cores / 2)),
     cpuTempC: 42 + (simulationConfig.enabled ? Math.round(simulationConfig.simulatedTempOffsetC * 0.5) : 0),
     cpuUsagePct: Math.min(100, Math.round((os.loadavg()[0] / cores) * 100)),
-    gpuUsagePct: vramMb > 0 ? 34 : 0,
-    gpuTempC: vramMb > 0 ? 54 : 0,
+    gpuUsagePct,
+    gpuTempC,
     connectedDevices: [],
     host: {
       total_ram_mb: totalRamMb,
@@ -415,33 +518,33 @@ function probeHostHardware(): LiveHardwareProbe {
 }
 
 function buildMasterHardwareSummary(hw: LiveHardwareProbe): MasterHardwareSummary {
+  const realGpus = !simulationConfig.enabled ? probeRealNvidiaGpu().gpus : [];
+  const localGpus: LocalGpuDeviceInfo[] =
+    realGpus.length > 0
+      ? realGpus
+      : hw.gpuName
+        ? [
+            {
+              devId: hw.gpuName.toLowerCase().includes('nvidia') ? 'CUDA0' : 'Vulkan0',
+              name: hw.gpuName,
+              isDiscrete: !hw.gpuName.toLowerCase().includes('igpu'),
+              totalMb: hw.vramMb,
+              freeMb: Math.round(hw.vramMb * 0.9),
+            },
+          ]
+        : [];
+  const primaryVramFreeMb =
+    localGpus.length > 0 ? localGpus[0].freeMb : Math.round(hw.vramMb * 0.9);
   return {
     hostname: hw.hostname || os.hostname(),
     gpuName: hw.gpuName ?? null,
-    localGpus: hw.gpuName
-      ? [
-          {
-            index: 0,
-            name: hw.gpuName,
-            vendor: hw.gpuName.toLowerCase().includes('nvidia')
-              ? 'NVIDIA'
-              : hw.gpuName.toLowerCase().includes('amd')
-                ? 'AMD'
-                : 'Intel',
-            backend: hw.gpuName.toLowerCase().includes('nvidia') ? 'CUDA' : 'Vulkan',
-            devId: hw.gpuName.toLowerCase().includes('nvidia') ? 'CUDA0' : 'Vulkan0',
-            isDiscrete: !hw.gpuName.toLowerCase().includes('igpu'),
-            vramTotalMb: hw.vramMb,
-            vramFreeMb: Math.round(hw.vramMb * 0.9),
-          },
-        ]
-      : [],
+    localGpus,
     cpuCores: hw.cores,
     bigCores: hw.bigCores ?? Math.max(1, Math.ceil(hw.cores / 2)),
     totalRamMb: hw.totalRamMb,
     availableRamMb: hw.availableRamMb,
     vramTotalMb: hw.vramMb,
-    vramFreeMb: Math.round(hw.vramMb * 0.9),
+    vramFreeMb: primaryVramFreeMb,
     cpuUsagePct: hw.cpuUsagePct ?? 12,
     gpuUsagePct: hw.gpuUsagePct ?? 0,
     cpuTempC: hw.cpuTempC ?? 42,
@@ -827,7 +930,6 @@ function buildSimulatedClusterNodes(
     const nodeId = `linux-worker-${i + 1}`;
     const sup = supervisedVms.get(nodeId);
     const safeRamMb = Math.round(tpl.availRamMb * 0.8);
-    const safeVramMb = Math.round(tpl.vramFreeMb * 0.88);
     const accel = classifyNodeAccelerationProfile({
       platform: 'Desktop',
       osType: 'linux',
@@ -1818,7 +1920,7 @@ async function scanGgufDirectory(dirInput: string): Promise<{ directory: string;
         const buf = Buffer.alloc(Math.min(stat.size, 131072));
         await fh.read(buf, 0, buf.length, 0);
         await fh.close();
-        models.push(parseLocalGgufModel(entry.name, stat.size, new Uint8Array(buf), fullPath));
+        models.push(parseLocalGgufModel(fullPath, stat.size, new Uint8Array(buf)));
       } catch {
         // skip unreadable files
       }
@@ -2107,22 +2209,24 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
 
-  // Boot the persistent background Multi-VM fleet on startup
-  reconcilePersistentVmFleet()
-    .then((vms) => {
-      if (!upstreamBaseUrl && supervisedVms.has('vm-upstream-llama')) {
-        upstreamBaseUrl = 'http://127.0.30.99:18080';
-        engineStatus.running = true;
-        engineStatus.upstreamUrl = upstreamBaseUrl;
-        engineStatus.serverType = 'llama-server';
-      }
-      console.log(
-        `[silica-vm-lab] Booted ${vms.length} persistent background VM processes (Linux + Android + Upstream + Rogue guard)`
-      );
-    })
-    .catch((err) => {
-      console.warn('[silica-vm-lab] Initial VM boot warning:', err);
-    });
+  // Boot persistent background Multi-VM fleet only when simulation mode is explicitly opted in
+  if (simulationConfig.enabled) {
+    reconcilePersistentVmFleet()
+      .then((vms) => {
+        if (!upstreamBaseUrl && supervisedVms.has('vm-upstream-llama')) {
+          upstreamBaseUrl = 'http://127.0.30.99:18080';
+          engineStatus.running = true;
+          engineStatus.upstreamUrl = upstreamBaseUrl;
+          engineStatus.serverType = 'llama-server';
+        }
+        console.log(
+          `[silica-vm-lab] Booted ${vms.length} persistent background VM processes (Linux + Android + Upstream + Rogue guard)`
+        );
+      })
+      .catch((err) => {
+        console.warn('[silica-vm-lab] Initial VM boot warning:', err);
+      });
+  }
 
   app.get('/health', (_req, res) => {
     res.json({
@@ -2462,13 +2566,47 @@ async function startServer() {
     res.json({ models: availableModels });
   });
 
-  app.post('/api/models/activate', checkBearerAuth, (req, res) => {
-    let model = req.body?.model as GgufModelPreset | undefined;
-    const modelId = String(req.body?.modelId || '').trim();
+  app.post('/api/models/activate', checkBearerAuth, async (req, res) => {
+    const rawModel = req.body?.model;
+    let model: GgufModelPreset | undefined =
+      typeof rawModel === 'object' &&
+      rawModel !== null &&
+      typeof rawModel.id === 'string' &&
+      typeof rawModel.layers === 'number' &&
+      typeof rawModel.sizeMb === 'number'
+        ? (rawModel as GgufModelPreset)
+        : undefined;
+    const modelId = String(
+      req.body?.modelId ||
+        (typeof rawModel === 'object' && rawModel !== null ? rawModel.id : '') ||
+        ''
+    ).trim();
     if (!model && modelId) {
       model =
         availableModels.find((m) => m.id === modelId) ??
         GGUF_MODEL_PRESETS.find((m) => m.id === modelId);
+    }
+    if (!model) {
+      const candidatePath = String(
+        req.body?.path ||
+          req.body?.filePath ||
+          req.body?.modelPath ||
+          (typeof rawModel === 'string' ? rawModel : '') ||
+          ''
+      ).trim();
+      if (candidatePath) {
+        try {
+          const resolved = path.resolve(candidatePath);
+          const stat = await fs.stat(resolved);
+          const fh = await fs.open(resolved, 'r');
+          const buf = Buffer.alloc(Math.min(stat.size, 131072));
+          await fh.read(buf, 0, buf.length, 0);
+          await fh.close();
+          model = parseLocalGgufModel(resolved, stat.size, new Uint8Array(buf));
+        } catch {
+          // fall through to 400
+        }
+      }
     }
     if (!model || !model.id) {
       return res.status(400).json({ ok: false, error: 'Missing model or modelId payload' });
@@ -2515,7 +2653,7 @@ async function startServer() {
       if (buf.subarray(0, 4).toString('ascii') !== 'GGUF') {
         return res.status(400).json({ ok: false, error: 'Invalid GGUF magic header.' });
       }
-      const model = parseLocalGgufModel(path.basename(resolved), stat.size, new Uint8Array(buf), resolved);
+      const model = parseLocalGgufModel(resolved, stat.size, new Uint8Array(buf));
 
       // Auto-pair companion mmproj file in same directory if present
       if (!model.mmprojPath) {
@@ -2664,10 +2802,9 @@ async function startServer() {
         await dfh.read(dbuf, 0, dbuf.length, 0);
         await dfh.close();
         const draftCard = parseLocalGgufModel(
-          path.basename(draftResolved),
+          draftResolved,
           draftStat.size,
-          new Uint8Array(dbuf),
-          draftResolved
+          new Uint8Array(dbuf)
         );
         if (
           targetModel.vocabHash &&
@@ -2733,8 +2870,11 @@ async function startServer() {
     });
   });
 
+  const paramId = (raw: string | string[] | undefined): string =>
+    Array.isArray(raw) ? (raw[0] ?? '') : (raw ?? '');
+
   app.get('/api/engine/jobs/:id', checkBearerAuth, (req, res) => {
-    const job = reloadJobs.get(req.params.id);
+    const job = reloadJobs.get(paramId(req.params.id));
     if (!job) return res.status(404).json({ error: 'Job not found' });
     return res.json({ job });
   });
@@ -2793,13 +2933,13 @@ async function startServer() {
   });
 
   app.get('/api/chat/sessions/:id', checkBearerAuth, (req, res) => {
-    const record = chatSessions.get(req.params.id);
+    const record = chatSessions.get(paramId(req.params.id));
     if (!record) return res.status(404).json({ error: 'Chat session not found' });
     return res.json({ session: { ...summarizeSession(record), messages: record.messages } });
   });
 
   app.put('/api/chat/sessions/:id', checkBearerAuth, (req, res) => {
-    const record = chatSessions.get(req.params.id);
+    const record = chatSessions.get(paramId(req.params.id));
     if (!record) return res.status(404).json({ error: 'Chat session not found' });
     if (typeof req.body?.title === 'string') record.title = req.body.title;
     if (Array.isArray(req.body?.messages)) record.messages = req.body.messages as ChatTurn[];
@@ -2808,7 +2948,7 @@ async function startServer() {
   });
 
   app.delete('/api/chat/sessions/:id', checkBearerAuth, (req, res) => {
-    const removed = chatSessions.delete(req.params.id);
+    const removed = chatSessions.delete(paramId(req.params.id));
     res.json({ removed });
   });
 
@@ -2899,8 +3039,11 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/v1/')) {
+        return next();
+      }
+      return res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 

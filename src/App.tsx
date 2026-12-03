@@ -152,9 +152,12 @@ export function App() {
   const [lastVmVerificationReport, setLastVmVerificationReport] = useState<VmLabVerificationReport | null>(null);
   const [coordinatorReachable, setCoordinatorReachable] = useState(true);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
-  const [serverVersion, setServerVersion] = useState<{ version: string; buildSha: string } | null>(
-    null
-  );
+  const [serverVersion, setServerVersion] = useState<{
+    version: string;
+    buildSha: string;
+    runtime?: string;
+  } | null>(null);
+  const isRustProductionRuntime = serverVersion?.runtime === 'rust-clusterd';
   const [configDirty, setConfigDirty] = useState<boolean>(false);
   const configDirtyRef = useRef<boolean>(false);
   const hasHydratedConfigRef = useRef<boolean>(false);
@@ -377,7 +380,9 @@ export function App() {
   useEffect(() => {
     apiFetch('/api/version')
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('version unavailable'))))
-      .then((data: { version: string; buildSha: string }) => setServerVersion(data))
+      .then((data: { version: string; buildSha: string; runtime?: string }) =>
+        setServerVersion(data)
+      )
       .catch(() => undefined);
   }, []);
 
@@ -1101,11 +1106,13 @@ export function App() {
                   connectedWorkers={connectedWorkers}
                   engineStatus={engineStatus}
                   masterHardware={masterHardware}
-                  simulationConfig={simulationConfig}
-                  vmLabProcesses={vmLabProcesses}
-                  lastVmVerificationReport={lastVmVerificationReport}
-                  onVerifyVmLab={handleVerifyVmLab}
-                  onUpdateSimulation={handleUpdateSimulation}
+                  simulationConfig={isRustProductionRuntime ? undefined : simulationConfig}
+                  vmLabProcesses={isRustProductionRuntime ? [] : vmLabProcesses}
+                  lastVmVerificationReport={
+                    isRustProductionRuntime ? null : lastVmVerificationReport
+                  }
+                  onVerifyVmLab={isRustProductionRuntime ? undefined : handleVerifyVmLab}
+                  onUpdateSimulation={isRustProductionRuntime ? undefined : handleUpdateSimulation}
                   onRefresh={refreshHardware}
                   onAutoBalance={() => handleApplyAndReload(true)}
                   onStopAndFree={handleStopEngine}
@@ -1123,11 +1130,13 @@ export function App() {
                   connectedWorkers={connectedWorkers}
                   engineStatus={engineStatus}
                   configDirty={configDirty}
-                  simulationConfig={simulationConfig}
-                  vmLabProcesses={vmLabProcesses}
-                  lastVmVerificationReport={lastVmVerificationReport}
-                  onVerifyVmLab={handleVerifyVmLab}
-                  onUpdateSimulation={handleUpdateSimulation}
+                  simulationConfig={isRustProductionRuntime ? undefined : simulationConfig}
+                  vmLabProcesses={isRustProductionRuntime ? [] : vmLabProcesses}
+                  lastVmVerificationReport={
+                    isRustProductionRuntime ? null : lastVmVerificationReport
+                  }
+                  onVerifyVmLab={isRustProductionRuntime ? undefined : handleVerifyVmLab}
+                  onUpdateSimulation={isRustProductionRuntime ? undefined : handleUpdateSimulation}
                   onRescanDevices={refreshHardware}
                   onOpenModels={() => setActiveTab('models')}
                   onOpenLoadConfig={() => setLoadConfigOpen(true)}

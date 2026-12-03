@@ -201,8 +201,10 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn beacon_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
+        "ok": true,
         "service": "Silica-Cluster-Master",
         "port": state.port,
+        "masterPort": state.port,
         "rpcPort": 50052,
         "protocolVersion": 9,
         "handshakeVersion": 10,
@@ -630,7 +632,10 @@ async fn reload_model_handler(
         )
         .await;
         reload_event(&background_state, phase, pct, &message);
-        *background_state.reload_active_job.write().await = None;
+        let mut active = background_state.reload_active_job.write().await;
+        if active.as_deref() == Some(background_job_id.as_str()) {
+            *active = None;
+        }
     });
 
     Json(serde_json::json!({ "ok": true, "jobId": id, "status": "running" })).into_response()
@@ -740,7 +745,10 @@ async fn perform_reload(
         local_gpus: {
             let mut gpus = hw.local_gpus.clone();
             if gpus.is_empty() && !cfg.binary_path.as_deref().unwrap_or("").trim().is_empty() {
-                gpus = crate::hardware::probe_llama_local_devices(cfg.binary_path.as_deref(), hw.total_ram_mb);
+                gpus = crate::hardware::probe_llama_local_devices(
+                    cfg.binary_path.as_deref(),
+                    hw.total_ram_mb,
+                );
             }
             gpus
         },
@@ -780,10 +788,12 @@ async fn perform_reload(
         .find(|w| w[0] == "--rpc")
         .map(|w| w[1].split(',').filter(|s| !s.trim().is_empty()).count() as u64)
         .unwrap_or(0);
-    let has_wifi_rpc = plan
-        .nodes
-        .iter()
-        .any(|n| !n.is_master && !n.pruned && n.layer_count > 0 && matches!(n.transport, planner::LinkTransport::WifiLan));
+    let has_wifi_rpc = plan.nodes.iter().any(|n| {
+        !n.is_master
+            && !n.pruned
+            && n.layer_count > 0
+            && matches!(n.transport, planner::LinkTransport::WifiLan)
+    });
     let startup_timeout = if rpc_worker_count > 0 {
         let per_worker = if has_wifi_rpc { 90 } else { 30 };
         let base = if has_wifi_rpc { 60 } else { 30 };
@@ -858,7 +868,11 @@ async fn get_settings_handler() -> impl IntoResponse {
 async fn put_settings_handler(Json(body): Json<serde_json::Value>) -> impl IntoResponse {
     let value = body.get("settings").cloned().unwrap_or(body);
     match settings_store::save_settings(&value) {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "path": settings_store::settings_path().to_string_lossy() })).into_response(),
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "path": settings_store::settings_path().to_string_lossy()
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e })),
@@ -1951,6 +1965,17 @@ async fn models_activate_handler(
 async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.engine.stop().await {
         Ok(status) => {
+            if let Some(active_id) = state.reload_active_job.write().await.take() {
+                set_reload_job(
+                    &state,
+                    &active_id,
+                    "error",
+                    100,
+                    "stopped",
+                    "Reload cancelled by engine stop",
+                )
+                .await;
+            }
             invalidate_snapshot_cache(&state).await;
             (
                 StatusCode::OK,
@@ -2954,6 +2979,7 @@ async fn main() {
             post(failover_config_handler),
         )
         .route("/api/cluster/network/audit", get(network_audit_handler))
+        .route("/api/cluster/network-audit", get(network_audit_handler))
         .route(
             "/api/cluster/tuning/advice",
             get(tuning_advice_handler).post(tuning_advice_handler),

@@ -978,12 +978,17 @@ pub fn compute_cluster_plan(
         .iter()
         .map(|&idx| {
             let n = evaluated[idx].0;
-            if n.secondary_cpu_rpc_port.is_some() { 2 } else { 1 }
+            if n.secondary_cpu_rpc_port.is_some() {
+                2
+            } else {
+                1
+            }
         })
         .sum();
     let master_cap_mb = caps.first().copied().unwrap_or(1.0).max(1.0);
     let master_overflow_ratio = if total_model_need_mb > master_cap_mb {
-        ((total_model_need_mb - master_cap_mb * 0.85) / total_model_need_mb.max(1.0)).clamp(0.60, 0.92)
+        ((total_model_need_mb - master_cap_mb * 0.85) / total_model_need_mb.max(1.0))
+            .clamp(0.60, 0.92)
     } else {
         0.60
     };
@@ -1462,7 +1467,11 @@ pub fn compute_cluster_plan(
             offload_targets.push(OffloadTarget {
                 tier_id: format!("master-gpu-{}", i),
                 node_id: evaluated[master_idx].0.node_id.clone(),
-                label: format!("Master {} ({})", if dev.is_discrete { "dGPU" } else { "iGPU" }, dev.name),
+                label: format!(
+                    "Master {} ({})",
+                    if dev.is_discrete { "dGPU" } else { "iGPU" },
+                    dev.name
+                ),
                 dev_id: dev.dev_id.clone(),
                 role: if dev.is_discrete { "dgpu" } else { "igpu" }.to_string(),
                 layers,
@@ -1481,12 +1490,9 @@ pub fn compute_cluster_plan(
                     return None;
                 }
                 let node = evaluated[idx].0;
-                Some(
-                    alloc
-                        .rpc_addr
-                        .clone()
-                        .unwrap_or_else(|| format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port))),
-                )
+                Some(alloc.rpc_addr.clone().unwrap_or_else(|| {
+                    format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port))
+                }))
             })
             .collect();
         let mut seen_rpc_eps: HashSet<String> = HashSet::new();
@@ -1497,10 +1503,9 @@ pub fn compute_cluster_plan(
                 continue;
             }
             let node = evaluated[idx].0;
-            let primary_ep = alloc
-                .rpc_addr
-                .clone()
-                .unwrap_or_else(|| format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port)));
+            let primary_ep = alloc.rpc_addr.clone().unwrap_or_else(|| {
+                format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port))
+            });
             if !seen_rpc_eps.insert(primary_ep.clone()) {
                 continue;
             }
@@ -1509,10 +1514,9 @@ pub fn compute_cluster_plan(
             let can_use_secondary_cpu = !is_loopback_worker
                 && alloc.layer_count >= 2
                 && is_gpu_worker
-                && alloc
-                    .secondary_cpu_rpc_addr
-                    .as_ref()
-                    .is_some_and(|cpu_ep| !reserved_primary_eps.contains(cpu_ep) && !seen_rpc_eps.contains(cpu_ep));
+                && alloc.secondary_cpu_rpc_addr.as_ref().is_some_and(|cpu_ep| {
+                    !reserved_primary_eps.contains(cpu_ep) && !seen_rpc_eps.contains(cpu_ep)
+                });
             if can_use_secondary_cpu {
                 let cpu_ep = alloc.secondary_cpu_rpc_addr.clone().unwrap();
                 seen_rpc_eps.insert(cpu_ep.clone());
@@ -1529,7 +1533,9 @@ pub fn compute_cluster_plan(
                     role: "worker_gpu".to_string(),
                     layers: gpu_layers,
                     alloc_mb: gpu_mb,
-                    safe_cap_mb: (alloc.safe_cap_mb + alloc.vram_safe_mb - node.secondary_cpu_safe_cap_mb).max(gpu_mb),
+                    safe_cap_mb: (alloc.safe_cap_mb + alloc.vram_safe_mb
+                        - node.secondary_cpu_safe_cap_mb)
+                        .max(gpu_mb),
                     ram_boost_mb: alloc.ram_boost_mb,
                     rpc_endpoint: Some(primary_ep),
                 });
@@ -1552,9 +1558,18 @@ pub fn compute_cluster_plan(
                 offload_targets.push(OffloadTarget {
                     tier_id: alloc.node_id.clone(),
                     node_id: alloc.node_id.clone(),
-                    label: format!("{} ({})", alloc.label, if is_gpu_worker { "GPU" } else { "CPU" }),
+                    label: format!(
+                        "{} ({})",
+                        alloc.label,
+                        if is_gpu_worker { "GPU" } else { "CPU" }
+                    ),
                     dev_id: format!("RPC{}", next_rpc_idx),
-                    role: if is_gpu_worker { "worker_gpu" } else { "worker_cpu" }.to_string(),
+                    role: if is_gpu_worker {
+                        "worker_gpu"
+                    } else {
+                        "worker_cpu"
+                    }
+                    .to_string(),
                     layers: alloc.layer_count,
                     alloc_mb: alloc.alloc_mb,
                     safe_cap_mb: alloc.safe_cap_mb + alloc.vram_safe_mb,
@@ -1618,7 +1633,10 @@ pub fn compute_cluster_plan(
         // Record tier_allocations across all 5 roles for telemetry & UI.
         let total_alloc_layers = card.block_count.max(1) as f64;
         let mut cursor_layer = master_start;
-        for t in offload_targets.iter().filter(|t| t.node_id == evaluated[master_idx].0.node_id) {
+        for t in offload_targets
+            .iter()
+            .filter(|t| t.node_id == evaluated[master_idx].0.node_id)
+        {
             let end_l = cursor_layer + t.layers - 1;
             tier_allocations.push(TierAllocation {
                 tier_id: t.tier_id.clone(),
@@ -1631,14 +1649,16 @@ pub fn compute_cluster_plan(
                 layer_end: Some(end_l),
                 alloc_mb: t.alloc_mb,
                 safe_cap_mb: t.safe_cap_mb,
-                tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round() / 10.0,
+                tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round()
+                    / 10.0,
                 ram_boost_mb: 0.0,
             });
             cursor_layer += t.layers;
         }
         if master_cpu_layers > 0 {
             let cpu_end = cursor_layer + master_cpu_layers - 1;
-            let cpu_alloc_mb = (master_cpu_layers as f64 * avg_layer_cost_mb) + card.master_pinned_overhead_mb;
+            let cpu_alloc_mb =
+                (master_cpu_layers as f64 * avg_layer_cost_mb) + card.master_pinned_overhead_mb;
             tier_allocations.push(TierAllocation {
                 tier_id: "master-cpu".to_string(),
                 node_id: evaluated[master_idx].0.node_id.clone(),
@@ -1650,12 +1670,17 @@ pub fn compute_cluster_plan(
                 layer_end: Some(cpu_end),
                 alloc_mb: cpu_alloc_mb,
                 safe_cap_mb: allocations[master_idx].safe_cap_mb,
-                tensor_split_pct: (master_cpu_layers as f64 / total_alloc_layers * 100.0 * 10.0).round() / 10.0,
+                tensor_split_pct: (master_cpu_layers as f64 / total_alloc_layers * 100.0 * 10.0)
+                    .round()
+                    / 10.0,
                 ram_boost_mb: 0.0,
             });
             cursor_layer += master_cpu_layers;
         }
-        for t in offload_targets.iter().filter(|t| t.node_id != evaluated[master_idx].0.node_id) {
+        for t in offload_targets
+            .iter()
+            .filter(|t| t.node_id != evaluated[master_idx].0.node_id)
+        {
             let end_l = cursor_layer + t.layers - 1;
             tier_allocations.push(TierAllocation {
                 tier_id: t.tier_id.clone(),
@@ -1668,7 +1693,8 @@ pub fn compute_cluster_plan(
                 layer_end: Some(end_l),
                 alloc_mb: t.alloc_mb,
                 safe_cap_mb: t.safe_cap_mb,
-                tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round() / 10.0,
+                tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round()
+                    / 10.0,
                 ram_boost_mb: t.ram_boost_mb,
             });
             cursor_layer += t.layers;
@@ -2554,8 +2580,14 @@ mod tests {
             .find(|w| w[0] == "-dev")
             .map(|w| w[1].clone())
             .expect("-dev flag");
-        assert!(dev_flag.starts_with("Vulkan1,Vulkan0,RPC0"), "unexpected -dev: {dev_flag}");
-        assert!(plan.cli_args.windows(2).any(|w| w[0] == "-sm" && w[1] == "layer"));
+        assert!(
+            dev_flag.starts_with("Vulkan1,Vulkan0,RPC0"),
+            "unexpected -dev: {dev_flag}"
+        );
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-sm" && w[1] == "layer"));
         assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
 
         // Master CPU must retain layers (< 65 offloaded via -ngl).
@@ -2566,13 +2598,31 @@ mod tests {
             .unwrap()[1]
             .parse()
             .unwrap();
-        assert!(ngl < card.block_count, "expected Master CPU remainder, got ngl={ngl}");
+        assert!(
+            ngl < card.block_count,
+            "expected Master CPU remainder, got ngl={ngl}"
+        );
 
-        assert!(plan.tier_allocations.iter().any(|t| t.role == "dgpu" && t.layer_count > 0));
-        assert!(plan.tier_allocations.iter().any(|t| t.role == "igpu" && t.layer_count > 0));
-        assert!(plan.tier_allocations.iter().any(|t| t.role == "cpu" && t.layer_count > 0));
-        assert!(plan.tier_allocations.iter().any(|t| t.role == "worker_gpu" && t.layer_count > 0));
-        assert!(plan.tier_allocations.iter().any(|t| t.role == "worker_cpu" && t.layer_count > 0));
+        assert!(plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "dgpu" && t.layer_count > 0));
+        assert!(plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "igpu" && t.layer_count > 0));
+        assert!(plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "cpu" && t.layer_count > 0));
+        assert!(plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "worker_gpu" && t.layer_count > 0));
+        assert!(plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "worker_cpu" && t.layer_count > 0));
 
         let samsung_alloc = plan.nodes.iter().find(|n| n.node_id == "samsung").unwrap();
         assert!(!samsung_alloc.pruned);
@@ -2616,7 +2666,11 @@ mod tests {
             .clone();
         let rpc_list: Vec<&str> = rpc_arg.split(',').collect();
         let unique: std::collections::HashSet<&str> = rpc_list.iter().copied().collect();
-        assert_eq!(rpc_list.len(), unique.len(), "duplicate --rpc endpoints: {rpc_arg}");
+        assert_eq!(
+            rpc_list.len(),
+            unique.len(),
+            "duplicate --rpc endpoints: {rpc_arg}"
+        );
 
         let dev_arg = plan
             .cli_args

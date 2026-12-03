@@ -1,0 +1,143 @@
+<#
+.SYNOPSIS
+    Silica Cluster — Automated Multi-Device Android Fleet Build, Install & Native RPC Bring-Up
+.DESCRIPTION
+    1. Verifies ANDROID_HOME, root debug.keystore, and optional glslc shader compiler
+    2. Compiles :app:assembleDebug (automatically disables Vulkan shader build if glslc is absent)
+    3. Detects 1..10 connected Android phones via ADB
+    4. Disables Android 12+ Phantom Process Killer on each phone
+    5. Installs APK, provisions adb reverse tcp:3000 + dual-port adb forward (50055+i and 51055+i),
+       and starts RpcControlActivity in native ggml RPC mode
+#>
+
+param(
+    [int]$MasterPort = 3000,
+    [int]$BaseRpcPort = 50055,
+    [switch]$SkipBuild,
+    [switch]$HandshakeOnly
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+
+try {
+    Write-Host "==============================================================================" -ForegroundColor Cyan
+    Write-Host " Silica Cluster — Android Worker Fleet Build & USB ADB Provisioning (1–10)" -ForegroundColor Cyan
+    Write-Host "==============================================================================" -ForegroundColor Cyan
+
+    # 1. Resolve ANDROID_HOME & ADB
+    if (-not $env:ANDROID_HOME) {
+        $defaultSdk = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+        if (Test-Path $defaultSdk) {
+            $env:ANDROID_HOME = $defaultSdk
+        }
+    }
+    $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
+    if (-not $adbCmd -and $env:ANDROID_HOME) {
+        $candidateAdb = Join-Path $env:ANDROID_HOME "platform-tools\adb.exe"
+        if (Test-Path $candidateAdb) { $adbCmd = $candidateAdb }
+    }
+    if (-not $adbCmd) {
+        throw "adb not found. Install Android Platform Tools or set ANDROID_HOME."
+    }
+
+    # 2. Ensure root debug.keystore exists (required by app/build.gradle.kts signingConfig)
+    $rootKeystore = Join-Path $RepoRoot "debug.keystore"
+    if (-not (Test-Path $rootKeystore)) {
+        $userKeystore = Join-Path $HOME ".android\debug.keystore"
+        if (Test-Path $userKeystore) {
+            Copy-Item $userKeystore $rootKeystore -Force
+            Write-Host "  [Keystore] Copied ~/.android/debug.keystore -> ./debug.keystore" -ForegroundColor Green
+        } elseif (Get-Command keytool -ErrorAction SilentlyContinue) {
+            & keytool -genkeypair -v -keystore $rootKeystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" | Out-Null
+            Write-Host "  [Keystore] Generated new ./debug.keystore" -ForegroundColor Green
+        }
+    }
+
+    # 3. Build Android APK unless -SkipBuild
+    $apkPath = Join-Path $RepoRoot "app\build\outputs\apk\debug\app-debug.apk"
+    if (-not $SkipBuild) {
+        Write-Host "`n[1/4] Building Android Worker APK (:app:assembleDebug)..." -ForegroundColor Yellow
+        $hasGlslc = [bool](Get-Command glslc -ErrorAction SilentlyContinue)
+        $gradleArgs = @(":app:assembleDebug")
+        if (-not $hasGlslc) {
+            Write-Host "  [Info] glslc not on PATH -> building with -PsilicaWithVulkan=false (ARM NEON + ggml RPC enabled)" -ForegroundColor DarkYellow
+            $gradleArgs += "-PsilicaWithVulkan=false"
+        }
+        & .\gradlew.bat @gradleArgs
+        if ($LASTEXITCODE -ne 0) { throw "Gradle :app:assembleDebug failed" }
+    }
+    if (-not (Test-Path $apkPath)) {
+        throw "APK not found at $apkPath. Run without -SkipBuild first."
+    }
+
+    # 4. Enumerate connected ADB devices (up to 10)
+    Write-Host "`n[2/4] Enumerating Authorized USB Android Devices..." -ForegroundColor Yellow
+    $rawDevices = & $adbCmd devices
+    $serials = @()
+    foreach ($line in ($rawDevices -split "`r?`n" | Select-Object -Skip 1)) {
+        if ($line -match "^(\S+)\s+device\s*$") {
+            $serials += $Matches[1]
+        }
+    }
+    if ($serials.Count -eq 0) {
+        throw "No authorized Android devices found via 'adb devices'. Enable USB Debugging and authorize this PC."
+    }
+    $serials = $serials | Select-Object -First 10
+    Write-Host "  [OK] Found $($serials.Count) device(s): $($serials -join ', ')" -ForegroundColor Green
+
+    # 5. Provision each device
+    Write-Host "`n[3/4] Installing APK & Provisioning Dual-Port USB ADB Tunnels..." -ForegroundColor Yellow
+    $pkg = "com.aistudio.clusterlab.kxmpzq"
+    $activity = "$pkg/com.example.service.RpcControlActivity"
+    $clusterSecret = if ($env:CLUSTER_SECRET) { $env:CLUSTER_SECRET } else { "clusterd-default-hmac-key" }
+
+    for ($i = 0; $i -lt $serials.Count; $i++) {
+        $serial = $serials[$i]
+        $controlPort = $BaseRpcPort + $i
+        $ggmlRpcPort = $controlPort + 1000
+        Write-Host "  -> [$($i + 1)/$($serials.Count)] Device $serial (v10 :$controlPort, ggml-rpc :$ggmlRpcPort)" -ForegroundColor Cyan
+
+        # Disable Android 12+ Phantom Process Killer
+        & $adbCmd -s $serial shell "/system/bin/settings put global settings_enable_monitor_phantom_procs false" 2>&1 | Out-Null
+
+        # Install APK
+        & $adbCmd -s $serial install -r $apkPath | Out-Null
+
+        # Configure reverse tunnel for Master API and dual forward tunnels for v10 + ggml RPC
+        & $adbCmd -s $serial reverse "tcp:$MasterPort" "tcp:$MasterPort" | Out-Null
+        & $adbCmd -s $serial forward "tcp:$controlPort" "tcp:$controlPort" | Out-Null
+        & $adbCmd -s $serial forward "tcp:$ggmlRpcPort" "tcp:$ggmlRpcPort" | Out-Null
+
+        # Launch RpcControlActivity
+        & $adbCmd -s $serial shell am force-stop $pkg | Out-Null
+        if ($HandshakeOnly) {
+            & $adbCmd -s $serial shell am start -n $activity `
+                --ei extra_rpc_port $controlPort `
+                --ez extra_force_embedded_rpc true `
+                --es extra_cluster_secret $clusterSecret | Out-Null
+        } else {
+            & $adbCmd -s $serial shell am start -n $activity `
+                --ei extra_rpc_port $controlPort `
+                --ez extra_native_rpc true `
+                --ez extra_force_embedded_rpc false `
+                --es extra_cluster_secret $clusterSecret | Out-Null
+        }
+    }
+
+    Write-Host "`n[4/4] Verifying Worker Registration with Master (http://127.0.0.1:$MasterPort)..." -ForegroundColor Yellow
+    Start-Sleep -Seconds 3
+    try {
+        $hw = Invoke-RestMethod -Uri "http://127.0.0.1:$MasterPort/api/cluster/hardware" -TimeoutSec 5
+        $count = $hw.verifiedWorkers.Count
+        Write-Host "  [OK] Master verified $count active worker(s)." -ForegroundColor Green
+        foreach ($w in $hw.verifiedWorkers) {
+            Write-Host "       - $($w.node_id) (:$($w.rpc_port) / ggml :$($w.ggml_rpc_port), nativeRpcReady=$($w.native_rpc_ready), RTT=$($w.rtt_p95_ms)ms)" -ForegroundColor Green
+        }
+    } catch {
+        Write-Host "  [Info] Master not yet running on port $MasterPort. Start Master with .\scripts\deploy_windows_master.ps1" -ForegroundColor DarkYellow
+    }
+} finally {
+    Pop-Location
+}

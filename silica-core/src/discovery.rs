@@ -184,10 +184,12 @@ impl WorkerRegistry {
         } else if let Some((cached_bw_mbps, prev_bw_ts)) = cached_bw {
             let secret = self.cluster_secret.clone();
             let probe_res = tokio::task::spawn_blocking(move || {
-                probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000)).or_else(|_| {
-                    std::thread::sleep(Duration::from_millis(250));
-                    probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000))
-                })
+                probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000)).or_else(
+                    |_| {
+                        std::thread::sleep(Duration::from_millis(250));
+                        probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000))
+                    },
+                )
             })
             .await
             .map_err(|e| format!("Handshake task panicked: {}", e))?;
@@ -240,9 +242,13 @@ impl WorkerRegistry {
                 s if s.contains("thunderbolt") || s.contains("usb4") => LinkTransport::Thunderbolt4,
                 s if s.contains("10g") => LinkTransport::Ethernet10G,
                 s if s.contains("2.5g") => LinkTransport::Ethernet25G,
-                s if s.contains("1g") || s.contains("switch") || s.contains("eth") => LinkTransport::Ethernet1G,
+                s if s.contains("1g") || s.contains("switch") || s.contains("eth") => {
+                    LinkTransport::Ethernet1G
+                }
                 s if s.contains("usb") && s.contains("rndis") => LinkTransport::UsbRndis,
-                s if s.contains("usb") && (s.contains("3.2") || s.contains("superspeed")) => LinkTransport::UsbC32,
+                s if s.contains("usb") && (s.contains("3.2") || s.contains("superspeed")) => {
+                    LinkTransport::UsbC32
+                }
                 s if s.contains("usb") => LinkTransport::UsbC,
                 s if s.contains("2.4") => LinkTransport::Wifi24G,
                 s if s.contains("5g") || s.contains("direct") => LinkTransport::Wifi5G,

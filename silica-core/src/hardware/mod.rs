@@ -71,7 +71,8 @@ fn classify_discrete_gpu(name: &str, total_mb: f64, host_total_ram_mb: f64) -> b
     {
         return false;
     }
-    if host_total_ram_mb > 0.0 && (total_mb - host_total_ram_mb * 0.5).abs() < host_total_ram_mb * 0.12
+    if host_total_ram_mb > 0.0
+        && (total_mb - host_total_ram_mb * 0.5).abs() < host_total_ram_mb * 0.12
     {
         return false;
     }
@@ -154,7 +155,8 @@ pub fn probe_llama_local_devices(
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| "llama-server".to_string());
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<LocalGpuDevice>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<LocalGpuDevice>)>>> =
+        OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, cached)) = guard.get(&bin) {

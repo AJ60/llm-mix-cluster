@@ -18,6 +18,7 @@ PACKAGE = "com.aistudio.clusterlab.kxmpzq"
 ACTIVITY = f"{PACKAGE}/com.example.service.RpcControlActivity"
 PROMPT = "Explain in one short sentence why distributed inference is useful."
 CONFIGS = [
+    {"name": "auto-sharded-4k", "contextLength": 4096, "kvCacheQuant": "q8_0", "gpuOffloadLayers": None, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
     {"name": "g16-q8-4k", "contextLength": 4096, "kvCacheQuant": "q8_0", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
     {"name": "g16-q4-4k", "contextLength": 4096, "kvCacheQuant": "q4_0", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
     {"name": "g16-f16-4k", "contextLength": 4096, "kvCacheQuant": "f16", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
@@ -65,6 +66,8 @@ def wait_master(timeout=20):
 def start_master():
     binary = ROOT / "silica-core" / "target" / "release" / ("clusterd.exe" if os.name == "nt" else "clusterd")
     if not binary.exists():
+        binary = ROOT / "silica-core" / "target" / "debug" / ("clusterd.exe" if os.name == "nt" else "clusterd")
+    if not binary.exists():
         raise RuntimeError(f"clusterd not built: {binary}")
     env = os.environ.copy()
     if not env.get("SILICA_LLAMA_SERVER_BINARY"):
@@ -105,27 +108,48 @@ def adb(serial, *args, check=True):
     return result.stdout.strip()
 
 
-def start_workers():
-    serials = adb_devices()[:2]
+def start_workers(handshake_only=False):
+    serials = adb_devices()[:10]
     for index, serial in enumerate(serials):
-        port = 50055 + index
+        control_port = 50055 + index
+        ggml_rpc_port = control_port + 1000
         adb(serial, "reverse", f"tcp:{MASTER_PORT}", f"tcp:{MASTER_PORT}")
-        adb(serial, "forward", f"tcp:{port}", f"tcp:{port}")
+        adb(serial, "forward", f"tcp:{control_port}", f"tcp:{control_port}")
+        adb(serial, "forward", f"tcp:{ggml_rpc_port}", f"tcp:{ggml_rpc_port}")
         adb(serial, "shell", "am", "force-stop", PACKAGE)
-        adb(
-            serial,
-            "shell",
-            "am",
-            "start",
-            "-n",
-            ACTIVITY,
-            "--ei",
-            "extra_rpc_port",
-            str(port),
-            "--ez",
-            "extra_force_embedded_rpc",
-            "true",
-        )
+        if handshake_only:
+            adb(
+                serial,
+                "shell",
+                "am",
+                "start",
+                "-n",
+                ACTIVITY,
+                "--ei",
+                "extra_rpc_port",
+                str(control_port),
+                "--ez",
+                "extra_force_embedded_rpc",
+                "true",
+            )
+        else:
+            adb(
+                serial,
+                "shell",
+                "am",
+                "start",
+                "-n",
+                ACTIVITY,
+                "--ei",
+                "extra_rpc_port",
+                str(control_port),
+                "--ez",
+                "extra_native_rpc",
+                "true",
+                "--ez",
+                "extra_force_embedded_rpc",
+                "false",
+            )
     return serials
 
 
@@ -143,6 +167,8 @@ def worker_count():
         {
             "node_id": worker.get("node_id"),
             "rpc_port": worker.get("rpc_port"),
+            "ggml_rpc_port": worker.get("ggml_rpc_port"),
+            "native_rpc_ready": worker.get("native_rpc_ready"),
             "rtt_p95_ms": worker.get("rtt_p95_ms"),
             "bandwidth_mbps": worker.get("bandwidth_mbps"),
             "pkt_loss_pct": worker.get("pkt_loss_pct"),
@@ -179,6 +205,35 @@ def discover_models(extra_dirs):
             seen.add(key)
             models.append(path)
     return sorted(models, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def wait_engine_stopped(timeout=30):
+    http_json("/api/engine/stop", {}, method="POST", timeout=timeout)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status, health = http_json("/health", timeout=3)
+        if status == 200 and not health.get("engineRunning") and not health.get("draining"):
+            return True
+        time.sleep(0.35)
+    return False
+
+
+def wait_reload_job(job_id, timeout=240):
+    deadline = time.time() + timeout
+    last_job = {}
+    while time.time() < deadline:
+        status, payload = http_json(f"/api/engine/jobs/{job_id}", timeout=5)
+        if status == 200 and payload.get("ok"):
+            last_job = payload.get("job") or {}
+            job_status = last_job.get("status", "")
+            if job_status in ("ok", "completed"):
+                return True, last_job
+            if job_status in ("error", "failed"):
+                return False, last_job
+        elif status == 404:
+            break
+        time.sleep(0.5)
+    return False, last_job or {"error": f"Reload job {job_id} timed out after {timeout}s"}
 
 
 def wait_upstream(timeout=120):
@@ -282,27 +337,39 @@ def inspect_model(path):
     )
     if status != 200:
         return {"error": payload}
-    card = payload.get("modelCard") or {}
+    card = payload.get("modelCard") or payload.get("model") or {}
     return {
         "path": str(path),
         "size_mb": round(path.stat().st_size / (1024 * 1024), 1),
         "name": card.get("name"),
         "architecture": card.get("architecture"),
-        "arch_mode": card.get("arch_mode"),
-        "quant": card.get("quant_label"),
-        "layers": card.get("block_count"),
-        "params_b": card.get("estimated_params_b"),
-        "active_params_b": card.get("active_params_b"),
-        "native_context": card.get("context_length"),
-        "mmproj": bool(card.get("mmproj_path")),
+        "arch_mode": card.get("arch_mode") or card.get("architecture"),
+        "quant": card.get("quant_label") or card.get("quant"),
+        "layers": card.get("block_count") or card.get("layers"),
+        "params_b": card.get("estimated_params_b") or card.get("totalParamsB") or 0.0,
+        "active_params_b": card.get("active_params_b") or card.get("activeParamsB") or 0.0,
+        "native_context": card.get("context_length") or card.get("contextLengthDefault"),
+        "mmproj": bool(card.get("mmproj_path") or card.get("mmprojPath")),
     }
 
 
 def benchmark_config(model_path, config):
-    http_json("/api/engine/stop", {}, method="POST", timeout=30)
+    wait_engine_stopped(timeout=30)
     payload = {"model": str(model_path), "config": config}
     started = time.perf_counter()
-    status, reload_result = http_json("/api/engine/reload", payload, method="POST", timeout=60)
+    status, reload_result = http_json("/api/engine/reload?wait=true", payload, method="POST", timeout=300)
+
+    if status in (409, 503) and isinstance(reload_result, dict) and reload_result.get("jobId"):
+        wait_reload_job(reload_result["jobId"], timeout=120)
+        wait_engine_stopped(timeout=20)
+        started = time.perf_counter()
+        status, reload_result = http_json("/api/engine/reload?wait=true", payload, method="POST", timeout=300)
+
+    if status == 200 and isinstance(reload_result, dict) and reload_result.get("status") == "running" and reload_result.get("jobId"):
+        ok, job = wait_reload_job(reload_result["jobId"], timeout=240)
+        if not ok:
+            return {"config": config["name"], "error": job}
+
     if status != 200 or not reload_result.get("ok"):
         return {"config": config["name"], "error": reload_result}
     try:
@@ -310,7 +377,7 @@ def benchmark_config(model_path, config):
     except Exception as exc:
         return {"config": config["name"], "error": str(exc)}
     load_s = round(time.perf_counter() - started, 2)
-    state_status, state = http_json("/api/cluster/state", timeout=10)
+    _, state = http_json("/api/cluster/state", timeout=10)
     plan = state.get("plan") or {}
     try:
         chat_once(PROMPT, max_tokens=32)
@@ -343,6 +410,7 @@ def benchmark_config(model_path, config):
             "estimated_handoff_ms": plan.get("estimatedHandoffMs"),
             "use_no_mmap": plan.get("useNoMmap"),
             "cli_args": plan.get("cliArgs"),
+            "tier_allocations": plan.get("tierAllocations", []),
             "nodes": [
                 {
                     "label": node.get("label"),
@@ -357,6 +425,7 @@ def benchmark_config(model_path, config):
                     "pkt_loss_pct": node.get("pktLossPct"),
                     "placement_score": node.get("placementScore"),
                     "handoff_count": node.get("handoffCount"),
+                    "rpc_native_ready": node.get("rpcNativeReady"),
                 }
                 for node in plan.get("nodes", [])
             ],
@@ -379,7 +448,11 @@ def markdown_report(report):
     lines.append(f"- llama-server: {report['environment']['llama_server']}")
     lines.append(f"- Registered workers: {len(report['workers'])}")
     for worker in report["workers"]:
-        lines.append(f"  - {worker['node_id']} @ :{worker['rpc_port']} — RTT {worker['rtt_p95_ms']:.1f} ms, {worker['bandwidth_mbps']:.0f} Mb/s, loss {worker['pkt_loss_pct']:.1f}%")
+        lines.append(
+            f"  - {worker['node_id']} @ :{worker['rpc_port']} (ggml :{worker.get('ggml_rpc_port')}, "
+            f"nativeRpcReady={worker.get('native_rpc_ready')}) — RTT {worker['rtt_p95_ms']:.1f} ms, "
+            f"{worker['bandwidth_mbps']:.0f} Mb/s, loss {worker['pkt_loss_pct']:.1f}%"
+        )
     lines.append("")
     lines.append("## Models discovered")
     lines.append("")
@@ -410,9 +483,10 @@ def markdown_report(report):
                 continue
             settings = item.get("settings", {})
             stream = item.get("stream") or {}
+            ngl_label = "auto" if settings.get("gpuOffloadLayers") is None else settings.get("gpuOffloadLayers")
             lines.append(
                 f"| {item['config']} | {item['plan']['effective_context']} | {settings['kvCacheQuant']} | "
-                f"{settings['gpuOffloadLayers']} | {item['load_s']} | {stream.get('ttft_s', '-')} | "
+                f"{ngl_label} | {item['load_s']} | {stream.get('ttft_s', '-')} | "
                 f"{item['tokens_per_s']} | {item['plan']['estimated_tok_per_s']:.1f} | {item['plan']['tier']} | "
                 f"{item['plan']['coverage_pct']:.1f}% | {item['plan']['estimated_handoff_ms']:.1f} |"
             )
@@ -424,7 +498,7 @@ def markdown_report(report):
                 lines.append(f"FAILED: {item['error']}")
                 lines.append("")
                 continue
-            lines.append(f"- CLI: `{' '.join(item['plan']['cli_args'])}`")
+            lines.append(f"- CLI: `{' '.join(item['plan']['cli_args'] or [])}`")
             lines.append(f"- KV cache total: {item['plan']['kv_cache_total_mb']:.1f} MB; safe pool: {item['plan']['total_safe_pool_mb']:.0f} MB; model need: {item['plan']['needed_mb']:.0f} MB")
             lines.append(f"- Measured runs: {json.dumps(item['measured'])}")
             lines.append(f"- Stream: {json.dumps(item['stream'])}")
@@ -439,9 +513,9 @@ def markdown_report(report):
             lines.append("")
     lines.append("## Notes")
     lines.append("")
-    lines.append("- Android workers in this configuration run the embedded handshake-only responder (`EXTRA_FORCE_EMBEDDED_RPC`); link RTT, bandwidth and loss are measured, but ggml RPC opcode dispatch/inference is not wired yet. Layer placement is computed by `clusterd`, while token generation executes on the host master.")
+    lines.append("- Android workers forward both the v10 control port (`50055+i`) and the ggml tensor RPC port (`51055+i`) and launch in native RPC mode (`extra_native_rpc=true`) by default.")
     lines.append("- Context is not split into independent windows. Stock llama.cpp keeps one KV context; KV cache is resident on the node owning each layer and the planner sizes `-c` from the safe memory pool.")
-    lines.append("- Tokens/s is measured from three identical low-temperature prompts per config after one warmup; TTFT comes from a separate streaming run.")
+    lines.append("- Tokens/s is measured from two identical low-temperature prompts per config after one warmup; TTFT comes from a separate streaming run.")
     lines.append("")
     return "\n".join(lines)
 
@@ -451,6 +525,7 @@ def main():
     parser.add_argument("--model-dir", action="append", default=[])
     parser.add_argument("--output-dir", default=str(ROOT / "reports"))
     parser.add_argument("--skip-workers", action="store_true")
+    parser.add_argument("--handshake-only", action="store_true", help="Launch Android workers in embedded handshake-only mode")
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
 
@@ -462,12 +537,10 @@ def main():
     try:
         if not wait_master(timeout=2):
             master_process = start_master()
-        http_json("/api/engine/stop", {}, method="POST", timeout=30)
+        wait_engine_stopped(timeout=30)
         if not args.skip_workers:
-            serials = start_workers()
-            workers = wait_workers(len(serials))
-        else:
-            workers = []
+            serials = start_workers(handshake_only=args.handshake_only)
+            wait_workers(len(serials))
 
         hardware_snapshot = http_json("/api/cluster/hardware", timeout=10)[1]
         initial_workers = hardware_snapshot.get("verifiedWorkers", [])
@@ -519,7 +592,7 @@ def main():
         print(f"Markdown: {md_path}")
         return 0
     finally:
-        http_json("/api/engine/stop", {}, method="POST", timeout=10)
+        wait_engine_stopped(timeout=15)
         stop_workers(serials)
         if master_process is not None:
             master_process.terminate()

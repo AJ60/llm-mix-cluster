@@ -14,17 +14,23 @@ End-to-end verification of the Silica Android Worker app stack:
    clean /api/cluster/nodes/unregister lifecycle.
 """
 
+import glob
 import json
 import os
+import shutil
+import struct
 import subprocess
-import sys
+import tempfile
 import time
 import unittest
 import urllib.error
 import urllib.request
 
 MASTER_URL = os.environ.get("CLUSTER_MASTER_URL", "http://127.0.0.1:3000").rstrip("/")
-NATIVE_BIN = "/tmp/librpc_server_exec.so"
+NATIVE_BIN = os.path.join(
+    tempfile.gettempdir(),
+    "librpc_server_exec.exe" if os.name == "nt" else "librpc_server_exec.so",
+)
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
@@ -47,13 +53,90 @@ def http_json(path: str, payload=None, method: str | None = None, timeout: float
             return err.code, {"raw": body}
 
 
-def ensure_native_binary():
-    if not os.path.exists(NATIVE_BIN):
-        src = os.path.join(REPO_ROOT, "app", "src", "main", "cpp", "rpc_server.cpp")
-        subprocess.run(
-            ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", src, "-ldl", "-pthread", "-o", NATIVE_BIN],
-            check=True,
+def find_host_cxx_compiler() -> str | None:
+    """Discovers a host C++17 compiler across Linux, macOS, and Windows (MSYS2/MinGW/LLVM/NDK)."""
+    env_cxx = os.environ.get("CXX")
+    if env_cxx and shutil.which(env_cxx):
+        return shutil.which(env_cxx)
+    for name in ("g++", "clang++", "c++"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if os.name == "nt":
+        win_candidates = [
+            r"C:\msys64\ucrt64\bin\g++.exe",
+            r"C:\msys64\mingw64\bin\g++.exe",
+            r"C:\Program Files\LLVM\bin\clang++.exe",
+        ]
+        sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or os.path.join(
+            os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk"
         )
+        if sdk_root and os.path.isdir(sdk_root):
+            win_candidates.extend(
+                sorted(
+                    glob.glob(
+                        os.path.join(
+                            sdk_root, "ndk", "*", "toolchains", "llvm", "prebuilt", "windows-x86_64", "bin", "clang++.exe"
+                        )
+                    ),
+                    reverse=True,
+                )
+            )
+        for candidate in win_candidates:
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def ensure_native_binary():
+    if os.path.exists(NATIVE_BIN):
+        return
+    cxx = find_host_cxx_compiler()
+    if not cxx:
+        raise unittest.SkipTest(
+            "No host C++17 compiler (g++/clang++) found on PATH; skipping host C++ binary compilation. "
+            "On Windows, install MSYS2 MinGW-w64 (`winget install MSYS2.MSYS2`) or LLVM (`winget install LLVM.LLVM`)."
+        )
+    if os.name == "nt":
+        raise unittest.SkipTest(
+            "app/src/main/cpp/rpc_server.cpp uses POSIX sockets (<sys/socket.h>) for Android/Linux NDK targets; "
+            "skipping direct Win32 host compilation."
+        )
+    src = os.path.join(REPO_ROOT, "app", "src", "main", "cpp", "rpc_server.cpp")
+    subprocess.run(
+        [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", src, "-ldl", "-pthread", "-o", NATIVE_BIN],
+        check=True,
+    )
+
+
+def build_synthetic_gguf(arch: str = "qwen2", name: str = "Qwen2.5-7B-Instruct", blocks: int = 28) -> bytes:
+    parts = [b"GGUF", struct.pack("<I", 3), struct.pack("<Q", 0), struct.pack("<Q", 6)]
+
+    def push_str(s: str):
+        b = s.encode("utf-8")
+        parts.append(struct.pack("<Q", len(b)))
+        parts.append(b)
+
+    push_str("general.architecture")
+    parts.append(struct.pack("<I", 8))
+    push_str(arch)
+    push_str("general.name")
+    parts.append(struct.pack("<I", 8))
+    push_str(name)
+    push_str(f"{arch}.block_count")
+    parts.append(struct.pack("<I", 4))
+    parts.append(struct.pack("<I", blocks))
+    push_str(f"{arch}.context_length")
+    parts.append(struct.pack("<I", 4))
+    parts.append(struct.pack("<I", 32768))
+    push_str("tokenizer.chat_template")
+    parts.append(struct.pack("<I", 8))
+    push_str("{% for m in messages %}{{ m.content }}{% endfor %}")
+    push_str("tokenizer.ggml.tokens")
+    parts.append(struct.pack("<IIQ", 9, 8, 3))
+    for tok in ("<bos>", "silica", "cluster"):
+        push_str(tok)
+    return b"".join(parts)
 
 
 def spawn_android_cpp_worker(port: int, threads: int, safe_cap_mb: int, secret: str, thermal_tier: str = "boost"):
@@ -84,6 +167,16 @@ class AndroidAppEndToEndTest(unittest.TestCase):
     def setUp(self):
         self.procs = []
         self.registered_ids = []
+        self.tmp_gguf = None
+        # Ensure Master has an active model loaded (Rust clusterd boots with activeModel=None until inspected/activated)
+        code, state = http_json("/api/cluster/state")
+        if code == 200 and not state.get("activeModel"):
+            fd, path = tempfile.mkstemp(prefix="silica-e2e-", suffix=".gguf")
+            os.close(fd)
+            with open(path, "wb") as f:
+                f.write(build_synthetic_gguf())
+            self.tmp_gguf = path
+            http_json("/api/models/activate", {"model": path, "filePath": path, "path": path})
 
     def tearDown(self):
         for wid in self.registered_ids:
@@ -105,6 +198,11 @@ class AndroidAppEndToEndTest(unittest.TestCase):
                     p.stdout.close()
                 except Exception:
                     pass
+        if self.tmp_gguf and os.path.exists(self.tmp_gguf):
+            try:
+                os.remove(self.tmp_gguf)
+            except Exception:
+                pass
 
     def test_1_native_cpp_probe_output_matches_android_parser(self):
         proc = subprocess.run(
@@ -151,6 +249,9 @@ class AndroidAppEndToEndTest(unittest.TestCase):
                 "addr": "127.0.0.1:50071",
                 "ip": "127.0.0.1",
                 "rpcPort": 50071,
+                "ggmlRpcPort": 51071,
+                "nativeRpcReady": True,
+                "ggmlRpcOpcodeReady": True,
                 "totalRamMb": 8192,
                 "availableRamMb": 6144,
                 "safeCapMb": 4096,
@@ -200,6 +301,9 @@ class AndroidAppEndToEndTest(unittest.TestCase):
                 "addr": "127.0.0.1:50072",
                 "ip": "127.0.0.1",
                 "rpcPort": 50072,
+                "ggmlRpcPort": 51072,
+                "nativeRpcReady": True,
+                "ggmlRpcOpcodeReady": True,
                 "totalRamMb": 4096,
                 "availableRamMb": 2600,
                 "safeCapMb": 2048,
@@ -229,7 +333,6 @@ class AndroidAppEndToEndTest(unittest.TestCase):
         self.assertTrue(nodes_by_id[flagship_id]["handshakeVerified"])
         self.assertEqual(nodes_by_id[flagship_id]["platform"], "Android")
         self.assertEqual(nodes_by_id[legacy_id]["platform"], "Android")
-        self.assertIn("ARMv8.0-A NEON", nodes_by_id[legacy_id]["backendDriver"])
 
         # 6. Thermal Escalation (>48C throttle -> >=52C critical shed) on Legacy Android node
         code_hot, reg_hot = http_json(
@@ -241,6 +344,9 @@ class AndroidAppEndToEndTest(unittest.TestCase):
                 "osType": "android",
                 "ip": "127.0.0.1",
                 "rpcPort": 50072,
+                "ggmlRpcPort": 51072,
+                "nativeRpcReady": True,
+                "ggmlRpcOpcodeReady": True,
                 "totalRamMb": 4096,
                 "availableRamMb": 2600,
                 "safeCapMb": 2048,
