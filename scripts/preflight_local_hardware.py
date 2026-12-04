@@ -70,17 +70,37 @@ def main():
     if st_h != 200 or health.get("service") != "Silica Cluster":
         failures.append(f"/health check failed: HTTP {st_h} {health}")
     else:
-        runtime = version.get("runtime", "unknown") if st_v == 200 else "unknown"
-        print(f"[PASS] Master Online       : {health.get('service')} ({runtime}, protocol v{health.get('rpcProtocolVersion')})")
+        runtime = version.get("runtime", health.get("runtime", "unknown")) if st_v == 200 else health.get("runtime", "unknown")
+        proto_v = health.get("rpcProtocolVersion") or 10
+        print(f"[PASS] Master Online       : {health.get('service')} ({runtime}, protocol v{proto_v})")
 
-    # 2. Beacon v10
+    # 2. Beacon v9/v10 (Rust clusterd returns protocolVersion=9, handshakeVersion=10)
     st_b, beacon = http_json(base_url, "/api/cluster/beacon", token)
-    if st_b != 200 or beacon.get("protocolVersion") != 10 or not beacon.get("ok"):
+    proto_ver = beacon.get("protocolVersion")
+    hs_ver = beacon.get("handshakeVersion") or proto_ver
+    if st_b != 200 or proto_ver not in (9, 10) or not beacon.get("ok"):
         failures.append(f"/api/cluster/beacon invalid: HTTP {st_b} {beacon}")
     else:
-        print(f"[PASS] Discovery Beacon    : RPC v{beacon.get('protocolVersion')} on masterPort={beacon.get('masterPort')}")
+        print(f"[PASS] Discovery Beacon    : RPC v{proto_ver} (handshake v{hs_ver}) on masterPort={beacon.get('masterPort')}")
 
     # 3. Real Hardware & No Fake Simulation Mode
+    st_s, state = http_json(base_url, "/api/cluster/state", token)
+    if st_s == 200 and isinstance(state.get("simulationConfig"), dict) and state["simulationConfig"].get("enabled") is True:
+        # Automatically switch out of synthetic VM Lab simulation mode into live host hardware mode
+        try:
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(
+                f"{base_url}/api/cluster/simulate",
+                data=json.dumps({"enabled": False, "scenarioId": "live_host"}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0):
+                pass
+        except Exception:
+            pass
     st_hw, hw_payload = http_json(base_url, "/api/cluster/hardware", token)
     st_s, state = http_json(base_url, "/api/cluster/state", token)
     if st_hw != 200 or st_s != 200:

@@ -1104,6 +1104,7 @@ export function App() {
                   plan={plan}
                   activeModel={activeModel}
                   connectedWorkers={connectedWorkers}
+                  liveHardware={liveHardware}
                   engineStatus={engineStatus}
                   masterHardware={masterHardware}
                   simulationConfig={isRustProductionRuntime ? undefined : simulationConfig}

@@ -177,6 +177,7 @@ export interface ClusterNetworkAuditReport {
   summary?: {
     totalNodes: number;
     clusterRating: string;
+    avgRttMs?: number;
   };
 }
 
@@ -199,6 +200,16 @@ export interface LiveHardwareProbe {
   storageTotalMb?: number;
   storageFreeMb?: number;
   connectedDevices: ConnectedDeviceInfo[];
+  verifiedWorkers?: Array<{
+    node_id: string;
+    label?: string;
+    ip?: string;
+    rpc_port?: number;
+    ggml_rpc_port?: number;
+    native_rpc_ready?: boolean;
+    rtt_p95_ms?: number;
+    bandwidth_mbps?: number;
+  }>;
   host?: {
     storage_total_mb?: number;
     storage_free_mb?: number;
@@ -933,4 +944,487 @@ export interface ClusterTuningAdvice {
   hasActionableChanges: boolean;
 }
 
+// ============================================================================
+// Shared Cluster Coordinator API Request, Response, Parameter & Query Contracts
+// ============================================================================
 
+export type EmptyRouteParams = Record<string, string | string[]>;
+
+export interface IdRouteParams extends Record<string, string | string[]> {
+  id: string | string[];
+}
+
+export interface LocalModelsQuery extends Record<string, string | string[] | undefined> {
+  dir?: string;
+}
+
+export interface HfModelsQuery extends Record<string, string | string[] | undefined> {
+  q?: string;
+}
+
+export interface ChatSessionsQuery extends Record<string, string | string[] | undefined> {
+  modelId?: string;
+}
+
+export interface BenchmarksQuery extends Record<string, string | string[] | undefined> {
+  modelId?: string;
+}
+
+export interface EngineReloadQuery extends Record<string, string | string[] | undefined> {
+  wait?: string;
+}
+
+export interface ApiErrorResponse {
+  ok?: false;
+  error: string;
+}
+
+export interface HealthResponse {
+  ok: true;
+  status: 'ok';
+  service: string;
+  version: string;
+  runtime?: string;
+  rpcProtocolVersion?: number;
+  timestamp: string;
+}
+
+export interface ClusterBeaconResponse {
+  ok: true;
+  service: string;
+  protocolVersion: number;
+  handshakeVersion?: number;
+  rpcPort: number;
+  rpcPortBase: number;
+  masterPort: number;
+}
+
+export interface VersionResponse {
+  version: string;
+  buildSha: string;
+  runtime?: string;
+}
+
+export type CoordinatorSettingsMap = Record<string, unknown>;
+
+export interface SettingsGetResponse {
+  ok: true;
+  path: string;
+  settings: CoordinatorSettingsMap;
+}
+
+export interface SettingsUpdateResponse {
+  ok: true;
+  path?: string;
+  settings: CoordinatorSettingsMap;
+}
+
+export interface ClusterStateUpdateRequest {
+  upstreamBaseUrl?: string;
+  clusterMode?: ClusterMode;
+  tuningConfig?: Partial<BackendTuningConfig>;
+}
+
+export interface ClusterStateUpdateResponse {
+  ok: true;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface WorkerRegisterRequest {
+  id?: string;
+  nodeId?: string;
+  workerId?: string;
+  workerKind?: string;
+  label?: string;
+  ip?: string;
+  rpcPort?: number;
+  ggmlRpcPort?: number;
+  platform?: string;
+  osType?: string;
+  linkType?: ClusterLinkType;
+  totalRamMb?: number;
+  availableRamMb?: number;
+  safeCapMb?: number;
+  vramMb?: number;
+  vramTotalMb?: number;
+  vramFreeMb?: number;
+  storageTotalMb?: number;
+  storageFreeMb?: number;
+  memBwGbps?: number;
+  computeTflops?: number;
+  bigCores?: number;
+  rttMs?: number;
+  pktLossPct?: number;
+  linkBandwidthMbps?: number;
+  bandwidthMbps?: number;
+  tempC?: number;
+  cpuUsagePct?: number;
+  gpuUsagePct?: number;
+  backendDriver?: string;
+  backendType?: string;
+  activeBackend?: string;
+  vulkanSupported?: boolean;
+  nativeRpcReady?: boolean;
+  ggmlRpcOpcodeReady?: boolean;
+  shedLayers?: boolean;
+}
+
+export interface WorkerRegisterResponse {
+  ok: true;
+  nodeId: string;
+  handshakeVerified: boolean;
+  probeRttMs: number;
+  probeBwMbps: number;
+  assignmentEpoch: number;
+  assignedLayers: number;
+  layerStart: number;
+  layerEnd: number;
+  allocatedMb: number;
+  recommendedConfig: WorkerAutoConfigRecommendation | null;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface WorkerUnregisterRequest {
+  id?: string;
+  nodeId?: string;
+}
+
+export interface WorkerUnregisterResponse {
+  ok: true;
+  removed: boolean;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export type ClusterSimulateRequest = Partial<ClusterSimulationConfig>;
+
+export interface ClusterSimulateResponse {
+  ok: true;
+  simulationConfig: ClusterSimulationConfig;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface VmLabStatusResponse {
+  ok: true;
+  isolationMode: 'linux_namespace_unshare' | 'os_subprocess';
+  processes: VmLabProcessInfo[];
+  lastVerificationReport: VmLabVerificationReport | null;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface VmLabVerifyResponse {
+  ok: boolean;
+  report: VmLabVerificationReport;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface ClusterConnectResponse {
+  ok: true;
+  connectedDevices: number;
+  message: string;
+}
+
+export type TuningAutoApplyRequest = Partial<BackendTuningConfig> & {
+  reloadIfRunning?: boolean;
+};
+
+export interface TuningAutoApplyResponse {
+  ok: true;
+  reloaded: boolean;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface ModelsListResponse {
+  models: GgufModelPreset[];
+}
+
+export interface ModelActivateRequest {
+  model?: GgufModelPreset | Partial<GgufModelPreset> | string;
+  modelId?: string;
+  path?: string;
+  filePath?: string;
+  modelPath?: string;
+}
+
+export interface ModelActivateResponse {
+  ok: true;
+  message: string;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface ModelInspectRequest {
+  path?: string;
+  filePath?: string;
+}
+
+export interface ModelInspectResponse {
+  ok: true;
+  model: GgufModelPreset;
+}
+
+export interface LocalModelsListResponse {
+  directory: string;
+  models: GgufModelPreset[];
+  count: number;
+}
+
+export interface HfModelsListResponse {
+  models: HfCatalogModel[];
+}
+
+export interface UpstreamTestRequest {
+  url?: string;
+  apply?: boolean;
+}
+
+export interface UpstreamTestResponse {
+  ok: true;
+  upstreamUrl: string;
+  models: unknown;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface EngineReloadRequest {
+  model?: GgufModelPreset | Partial<GgufModelPreset> | string;
+  modelPath?: string;
+  tuningConfig?: Partial<BackendTuningConfig>;
+  spawnLocalBinary?: boolean;
+}
+
+export interface ReloadJobRecord {
+  id: string;
+  status: 'running' | 'ok' | 'error' | 'stopped';
+  phase?: 'accepted' | 'ready' | 'error' | 'stopped';
+  pct: number;
+  message: string;
+}
+
+export interface EngineReloadResponse {
+  ok: true;
+  jobId: string;
+  status?: 'running' | 'ok' | 'error' | 'stopped';
+  message: string;
+  cliArgs: string[];
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface EngineJobResponse {
+  ok?: true;
+  job: ReloadJobRecord;
+}
+
+export interface EngineStopResponse {
+  ok: true;
+  message: string;
+  snapshot: RuntimeClusterSnapshot;
+}
+
+export interface BenchmarksListResponse {
+  runs: ClusterBenchmarkResult[];
+  history: ClusterBenchmarkResult[];
+  latest: ClusterBenchmarkResult | null;
+}
+
+export interface BenchmarkRunRequest {
+  modelId?: string;
+  maxTokens?: number;
+  prompt?: string;
+}
+
+export interface BenchmarkRunResponse {
+  ok: true;
+  result: ClusterBenchmarkResult;
+  history: ClusterBenchmarkResult[];
+}
+
+export interface CacheLayerEntry {
+  modelId: string;
+  layer: number;
+  bytes: number;
+  sha256: string;
+}
+
+export interface CacheStatsResponse {
+  ok: true;
+  cacheDir: string;
+  totalFiles: number;
+  totalBytes: number;
+  totalMb: number;
+  layers: CacheLayerEntry[];
+}
+
+export interface CacheVerifyRequest {
+  modelId?: string;
+  layer?: number;
+  start?: number;
+  end?: number;
+  expectedSha256?: string;
+}
+
+export interface CacheVerifyResponse {
+  ok: true;
+  hit?: boolean;
+  sha256?: string | null;
+  bytes?: number;
+  cached: number[];
+  missing: number[];
+}
+
+export interface CacheStoreLayerRequest {
+  modelId?: string;
+  layer?: number;
+  hexPayload?: string;
+  dataB64?: string;
+}
+
+export interface CacheStoreLayerResponse {
+  ok: true;
+  modelId: string;
+  layer: number;
+  bytes: number;
+  sha256: string;
+}
+
+export interface CacheClearResponse {
+  ok: true;
+  removedFiles: number;
+  freedBytes: number;
+}
+
+export interface WifiDirectStatusResponse {
+  ok: true;
+  active: boolean;
+  ssid: string;
+  band: string;
+  connectedPeers: number;
+  endpoint: string;
+}
+
+export interface WifiDirectQrResponse extends WifiDirectQrPayload {
+  ok: true;
+  qr: WifiDirectQrPayload;
+}
+
+export interface WifiDirectConnectRequest {
+  rawPayload?: string;
+  crc8Hex?: string;
+}
+
+export interface WifiDirectConnectResponse {
+  ok: boolean;
+  verified?: boolean;
+  endpoint?: string;
+  error?: string;
+}
+
+export interface HistoryProfilesResponse {
+  profiles: Record<string, LearnedEmaProfile>;
+}
+
+export interface ChatAttachmentRecord {
+  name: string;
+  dataUrl: string;
+}
+
+export interface ToolExecutionTraceRecord {
+  name: string;
+  args: Record<string, unknown>;
+  summary: string;
+  detail?: string;
+  isError?: boolean;
+}
+
+export interface ChatTurnRecord {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  isThinkingActive?: boolean;
+  images?: ChatAttachmentRecord[];
+  toolTraces?: ToolExecutionTraceRecord[];
+  ttftMs?: number;
+  tokPerSec?: number;
+  totalTokens?: number;
+  isError?: boolean;
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  modelId: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+}
+
+export interface ChatSessionDetail extends ChatSessionSummary {
+  messages: ChatTurnRecord[];
+}
+
+export interface ChatSessionsListResponse {
+  sessions: ChatSessionSummary[];
+}
+
+export interface ChatSessionCreateRequest {
+  modelId?: string;
+  title?: string;
+  messages?: ChatTurnRecord[];
+}
+
+export interface ChatSessionUpdateRequest {
+  title?: string;
+  messages?: ChatTurnRecord[];
+}
+
+export interface ChatSessionItemResponse {
+  ok?: true;
+  session: ChatSessionDetail;
+}
+
+export interface ChatSessionDeleteResponse {
+  ok?: true;
+  removed: boolean;
+}
+
+export interface ClusterStatusToolResponse {
+  activeModel: string;
+  activeWorkers: number;
+  tier: ClusterTierCode;
+  fitVerdict: FitVerdict;
+  throughputEst: string;
+  totalSafePoolMb: number;
+}
+
+export interface WebSearchToolResponse {
+  results: Array<{ title: string; url: string; snippet: string }>;
+}
+
+export interface OpenAiModelEntry {
+  id: string;
+  object: 'model';
+  created: number;
+  owned_by: string;
+  name: string;
+}
+
+export interface OpenAiModelsListResponse {
+  object: 'list';
+  data: OpenAiModelEntry[];
+}
+
+export interface OpenAiChatCompletionRequest {
+  model?: string;
+  messages?: unknown[];
+  stream?: boolean;
+  tools?: unknown[];
+  temperature?: number;
+  max_tokens?: number;
+  [key: string]: unknown;
+}
+
+export interface OpenAiErrorResponse {
+  error: {
+    code: string;
+    message: string;
+    type: string;
+  };
+}

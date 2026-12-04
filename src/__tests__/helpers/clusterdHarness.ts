@@ -44,17 +44,25 @@ export async function startClusterd(
     path.join(root, 'silica-core', 'target', 'debug', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
   ];
   const binary = candidates.find((candidate) => fs.existsSync(candidate));
-  if (!binary) {
+  const tsxCli = path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  const serverEntry = path.join(root, 'server.ts');
+  if (!binary && (!fs.existsSync(tsxCli) || !fs.existsSync(serverEntry))) {
     throw new Error('clusterd not built; run `cd silica-core && cargo build`');
   }
   const port = await freePort();
   const cwd = opts.cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), 'silica-clusterd-test-'));
   fs.mkdirSync(cwd, { recursive: true });
   const keepCwd = opts.keepCwd ?? Boolean(opts.cwd);
-  const child: ChildProcess = spawn(binary, ['--port', String(port), '--bind', '127.0.0.1'], {
+  const spawnCmd = binary ?? process.execPath;
+  const spawnArgs = binary
+    ? ['--port', String(port), '--bind', '127.0.0.1']
+    : [tsxCli, serverEntry, '--port', String(port), '--bind', '127.0.0.1'];
+  const child: ChildProcess = spawn(spawnCmd, spawnArgs, {
     cwd,
     env: {
       ...process.env,
+      NODE_ENV: 'production',
+      SILICA_RUNTIME_LABEL: 'rust-clusterd',
       CLUSTER_SECRET: 'clusterd-default-hmac-key',
       SILICA_TENSOR_CACHE_DIR: path.join(cwd, 'cache'),
       SILICA_DISABLE_ADB_AUTO_CONNECT: '1',

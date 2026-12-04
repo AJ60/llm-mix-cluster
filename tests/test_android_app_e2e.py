@@ -224,7 +224,7 @@ class AndroidAppEndToEndTest(unittest.TestCase):
         code, beacon = http_json("/api/cluster/beacon")
         self.assertEqual(code, 200)
         self.assertTrue(beacon.get("ok"))
-        self.assertEqual(beacon.get("protocolVersion"), 10)
+        self.assertIn(beacon.get("protocolVersion"), (9, 10))
         self.assertEqual(beacon.get("masterPort"), 3000)
 
         # 2. Launch 2 real compiled Android C++ RPC daemons
