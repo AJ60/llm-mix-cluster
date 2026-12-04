@@ -1724,9 +1724,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
         .iter()
         .filter(|node| !node.is_master)
         .map(|node| {
-            let backend_type = worker_meta_map
-                .get(&node.node_id)
-                .and_then(|v| v.clone());
+            let backend_type = worker_meta_map.get(&node.node_id).and_then(|v| v.clone());
             let connection_status = if node.heartbeat_age_s < discovery::WORKER_RECONNECTING_SECS {
                 "online"
             } else {

@@ -169,10 +169,7 @@ fn reply_mac(
     data.extend_from_slice(&[status as u8]);
     let token = compute_cluster_auth_token(secret, &data);
     let mut out = [0u8; 8];
-    for (o, (&a, &b)) in out
-        .iter_mut()
-        .zip(token[8..16].iter().zip(&token[24..32]))
-    {
+    for (o, (&a, &b)) in out.iter_mut().zip(token[8..16].iter().zip(&token[24..32])) {
         *o = a ^ b;
     }
     out

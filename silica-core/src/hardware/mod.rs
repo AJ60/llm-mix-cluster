@@ -102,12 +102,10 @@ pub fn parse_llama_list_devices(output: &str, host_total_ram_mb: f64) -> Vec<Loc
             if let Some(close_rel) = rest[open_idx..].rfind(')') {
                 let name = rest[..open_idx].trim().to_string();
                 let mem_str = &rest[open_idx + 1..open_idx + close_rel];
-                let mut nums = mem_str
-                    .split(',')
-                    .filter_map(|seg| {
-                        seg.split_whitespace()
-                            .find_map(|tok| tok.parse::<f64>().ok())
-                    });
+                let mut nums = mem_str.split(',').filter_map(|seg| {
+                    seg.split_whitespace()
+                        .find_map(|tok| tok.parse::<f64>().ok())
+                });
                 let total = nums.next().unwrap_or(0.0);
                 let free = nums.next().unwrap_or(total);
                 (name, total, free)
@@ -130,13 +128,11 @@ pub fn parse_llama_list_devices(output: &str, host_total_ram_mb: f64) -> Vec<Loc
         });
     }
     devices.sort_by(|a, b| {
-        b.is_discrete
-            .cmp(&a.is_discrete)
-            .then_with(|| {
-                b.free_mb
-                    .partial_cmp(&a.free_mb)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        b.is_discrete.cmp(&a.is_discrete).then_with(|| {
+            b.free_mb
+                .partial_cmp(&a.free_mb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
     devices
 }

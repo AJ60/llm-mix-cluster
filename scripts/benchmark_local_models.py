@@ -576,11 +576,20 @@ def markdown_report(report):
     for model in report["models"]:
         for result in report["results"]:
             if result["model"]["path"] == model["path"]:
-                first_settings = next((cfg.get("settings", {}) for cfg in result["configs"] if "settings" in cfg), {})
+                first_cfg = next((cfg for cfg in result["configs"] if not cfg.get("error")), None)
+                first_cli = (
+                    (first_cfg.get("actual_cli_args") or first_cfg.get("plan", {}).get("cli_args") or [])
+                    if first_cfg
+                    else []
+                )
+                first_settings = first_cfg.get("settings", {}) if first_cfg else {}
+                discovered_kv = extract_cli_flag(first_cli, "-ctk") or (
+                    "f16" if first_cli else first_settings.get("kvCacheQuant", "-")
+                )
                 lines.append(
                     f"| {model['name'] or pathlib.Path(model['path']).name} | {model['size_mb']:.0f} | "
                     f"{model['arch_mode']}/{model['architecture']} | {model['params_b']:.2f} | {model['layers']} | "
-                    f"{model['native_context']} | {first_settings.get('kvCacheQuant', '-')} | {'yes' if model['mmproj'] else 'no'} |"
+                    f"{model['native_context']} | {discovered_kv} | {'yes' if model['mmproj'] else 'no'} |"
                 )
                 break
     lines.append("")
@@ -599,11 +608,15 @@ def markdown_report(report):
             settings = item.get("settings", {})
             stream = item.get("stream") or {}
             actual_cli = item.get("actual_cli_args") or item["plan"].get("cli_args") or []
+            ctx_label = extract_cli_flag(actual_cli, "-c") or item["plan"]["effective_context"]
+            kv_label = extract_cli_flag(actual_cli, "-ctk") or (
+                "f16" if actual_cli else settings.get("kvCacheQuant", "-")
+            )
             dev_label = extract_cli_flag(actual_cli, "-dev") or "auto"
             ngl_actual = extract_cli_flag(actual_cli, "-ngl")
             ngl_label = ngl_actual if ngl_actual is not None else ("auto" if settings.get("gpuOffloadLayers") is None else settings.get("gpuOffloadLayers"))
             lines.append(
-                f"| {item['config']} | {item['plan']['effective_context']} | {settings['kvCacheQuant']} | "
+                f"| {item['config']} | {ctx_label} | {kv_label} | "
                 f"{dev_label} | {ngl_label} | {item['load_s']} | {stream.get('ttft_s', '-')} | "
                 f"{item['tokens_per_s']} | {item['plan']['estimated_tok_per_s']:.1f} | {item['plan']['tier']} | "
                 f"{item['plan']['coverage_pct']:.1f}% | {item['plan']['estimated_handoff_ms']:.1f} |"

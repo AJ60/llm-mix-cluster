@@ -602,9 +602,11 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name,
                                 has_mmproj,
-                                Duration::from_secs(1),
-                                true,
-                                false,
+                                ReloadPolicy {
+                                    drain_grace: Duration::from_secs(1),
+                                    allow_safe_retry: true,
+                                    allow_master_only: false,
+                                },
                             )
                             .await;
                     }
@@ -769,7 +771,7 @@ impl EngineSupervisor {
                     *bin_guard = Some(binary.to_string());
                 }
                 self.compute_fallback_armed.store(
-                    allow_master_only && cli_args.iter().any(|a| a == "--rpc"),
+                    policy.allow_master_only && cli_args.iter().any(|a| a == "--rpc"),
                     Ordering::Release,
                 );
 
@@ -1166,8 +1168,12 @@ mod tests {
         let retried = EngineSupervisor::vulkan_ubatch_retry_args(&args)
             .expect("should clamp -ub > 16 on Vulkan OOM");
         assert!(retried.windows(2).any(|w| w[0] == "-ub" && w[1] == "16"));
-        assert!(retried.windows(2).any(|w| w[0] == "--rpc" && w[1] == "127.0.0.1:51055"));
-        assert!(retried.windows(2).any(|w| w[0] == "-dev" && w[1] == "Vulkan0,RPC0"));
+        assert!(retried
+            .windows(2)
+            .any(|w| w[0] == "--rpc" && w[1] == "127.0.0.1:51055"));
+        assert!(retried
+            .windows(2)
+            .any(|w| w[0] == "-dev" && w[1] == "Vulkan0,RPC0"));
         assert!(EngineSupervisor::vulkan_ubatch_retry_args(&retried).is_none());
     }
 }

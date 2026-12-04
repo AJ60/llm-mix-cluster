@@ -35,15 +35,92 @@ export interface StartClusterdOptions {
   keepCwd?: boolean;
 }
 
+export interface RustSourceStamp {
+  path: string;
+  mtimeMs: number;
+}
+
+export function findNewestRustSource(silicaCoreDir: string): RustSourceStamp | null {
+  let newest: RustSourceStamp | null = null;
+  const checkFile = (filePath: string) => {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!newest || stat.mtimeMs > newest.mtimeMs) {
+        newest = { path: filePath, mtimeMs: stat.mtimeMs };
+      }
+    } catch {
+      // ignore missing optional files
+    }
+  };
+
+  checkFile(path.join(silicaCoreDir, 'Cargo.toml'));
+
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+        checkFile(fullPath);
+      }
+    }
+  };
+
+  walk(path.join(silicaCoreDir, 'src'));
+  return newest;
+}
+
+export interface ResolveClusterdBinaryOptions {
+  platform?: NodeJS.Platform;
+  allowStale?: boolean;
+}
+
+export function resolveClusterdBinary(
+  workspaceRoot: string,
+  opts: ResolveClusterdBinaryOptions = {},
+): string | undefined {
+  const exeName = (opts.platform ?? process.platform) === 'win32' ? 'clusterd.exe' : 'clusterd';
+  const candidates = [
+    path.join(workspaceRoot, 'silica-core', 'target', 'release', exeName),
+    path.join(workspaceRoot, 'silica-core', 'target', 'debug', exeName),
+  ];
+
+  const existing = candidates
+    .filter((candidate) => fs.existsSync(candidate))
+    .map((candidate) => ({ candidate, mtimeMs: fs.statSync(candidate).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const selected = existing[0];
+  if (!selected) {
+    return undefined;
+  }
+
+  const allowStale = opts.allowStale ?? process.env.SILICA_ALLOW_STALE_CLUSTERD === '1';
+  if (!allowStale) {
+    const newestSource = findNewestRustSource(path.join(workspaceRoot, 'silica-core'));
+    if (newestSource && selected.mtimeMs + 1000 < newestSource.mtimeMs) {
+      const relBin = path.relative(workspaceRoot, selected.candidate);
+      const relSrc = path.relative(workspaceRoot, newestSource.path);
+      throw new Error(
+        `Stale clusterd binary (${relBin} is older than ${relSrc}). Rebuild with \`cargo build --manifest-path silica-core/Cargo.toml\` (or \`--release\`), or set SILICA_ALLOW_STALE_CLUSTERD=1 to bypass.`,
+      );
+    }
+  }
+
+  return selected.candidate;
+}
+
 export async function startClusterd(
   extraEnv: Record<string, string> = {},
   opts: StartClusterdOptions = {},
 ): Promise<ClusterdHarness> {
-  const candidates = [
-    path.join(root, 'silica-core', 'target', 'release', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
-    path.join(root, 'silica-core', 'target', 'debug', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
-  ];
-  const binary = candidates.find((candidate) => fs.existsSync(candidate));
+  const binary = resolveClusterdBinary(root);
   const tsxCli = path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const serverEntry = path.join(root, 'server.ts');
   if (!binary && (!fs.existsSync(tsxCli) || !fs.existsSync(serverEntry))) {

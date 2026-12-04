@@ -231,14 +231,9 @@ impl ModelLoadConfig {
         } else {
             card.context_length.clamp(2048, 8192)
         };
-        cfg.kv_cache_quant = if card.file_size_mb > 12000.0
-            || card.estimated_params_b >= 13.0
-            || is_q2_or_27b_class
-        {
-            "q8_0".to_string()
-        } else {
-            "f16".to_string()
-        };
+        let use_q8_kv =
+            card.file_size_mb > 12000.0 || card.estimated_params_b >= 13.0 || is_q2_or_27b_class;
+        cfg.kv_cache_quant = if use_q8_kv { "q8_0" } else { "f16" }.to_string();
         cfg.flash_attn = !native_ternary;
         cfg.moe_cpu_offload = card.arch_mode == crate::gguf::ModelArchMode::MoE;
         cfg.windows_no_mmap = card.file_size_mb <= 20000.0;
@@ -811,7 +806,8 @@ pub fn compute_cluster_plan(
             } else if fast_tier_fits
                 && (node.os == NodeOs::EdgeArm
                     || matches!(node.transport, LinkTransport::Wifi24G)
-                    || (matches!(node.transport, LinkTransport::WifiLan | LinkTransport::Wifi5G)
+                    || ((node.transport == LinkTransport::WifiLan
+                        || node.transport == LinkTransport::Wifi5G)
                         && (node.rtt_p95_ms > 40.0 || node.pkt_loss_pct > 1.5)))
             {
                 pruned = true;
@@ -1467,7 +1463,10 @@ pub fn compute_cluster_plan(
             master_gpu_caps.push((dev, max_layers, safe_mb));
         }
 
-        let active_master_gpus = master_gpu_caps.iter().filter(|(_, cap, _)| *cap > 0).count();
+        let active_master_gpus = master_gpu_caps
+            .iter()
+            .filter(|(_, cap, _)| *cap > 0)
+            .count();
         let master_tier_count = (active_master_gpus + 1) as u32;
         let equal_master_share =
             ((master_layers as f64) / (master_tier_count.max(1) as f64)).ceil() as u32;
@@ -1565,7 +1564,11 @@ pub fn compute_cluster_plan(
                 }
                 let node = evaluated[idx].0;
                 Some(alloc.rpc_addr.clone().unwrap_or_else(|| {
-                    format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port))
+                    format!(
+                        "{}:{}",
+                        node.ip,
+                        node.ggml_rpc_port.unwrap_or(node.rpc_port)
+                    )
                 }))
             })
             .collect();
@@ -1578,7 +1581,11 @@ pub fn compute_cluster_plan(
             }
             let node = evaluated[idx].0;
             let primary_ep = alloc.rpc_addr.clone().unwrap_or_else(|| {
-                format!("{}:{}", node.ip, node.ggml_rpc_port.unwrap_or(node.rpc_port))
+                format!(
+                    "{}:{}",
+                    node.ip,
+                    node.ggml_rpc_port.unwrap_or(node.rpc_port)
+                )
             });
             if !seen_rpc_eps.insert(primary_ep.clone()) {
                 continue;
@@ -2600,7 +2607,10 @@ mod tests {
             .expect("-ngl flag")[1]
             .parse()
             .expect("numeric ngl");
-        assert!(ngl > worker_layers, "expected master VRAM + worker layers, got {ngl} <= {worker_layers}");
+        assert!(
+            ngl > worker_layers,
+            "expected master VRAM + worker layers, got {ngl} <= {worker_layers}"
+        );
     }
 
     #[test]
@@ -2615,8 +2625,16 @@ mod tests {
             &ModelLoadConfig::default(),
             None,
         );
-        let stale_node = plan.nodes.iter().find(|n| n.node_id.contains("stale")).unwrap();
-        let healthy_node = plan.nodes.iter().find(|n| n.node_id.contains("healthy")).unwrap();
+        let stale_node = plan
+            .nodes
+            .iter()
+            .find(|n| n.node_id.contains("stale"))
+            .unwrap();
+        let healthy_node = plan
+            .nodes
+            .iter()
+            .find(|n| n.node_id.contains("healthy"))
+            .unwrap();
         assert!(stale_node.pruned);
         assert!(!healthy_node.pruned);
         assert!(healthy_node.layer_count > 0);
@@ -2685,9 +2703,9 @@ mod tests {
             .cli_args
             .windows(2)
             .find(|w| w[0] == "-ngl")
-            .unwrap()[1]
+            .expect("-ngl flag")[1]
             .parse()
-            .unwrap();
+            .expect("numeric ngl");
         assert!(
             ngl < card.block_count,
             "expected Master CPU remainder, got ngl={ngl}"
@@ -2849,7 +2867,10 @@ mod tests {
             .expect("-ngl flag")[1]
             .parse()
             .expect("numeric ngl");
-        assert!((1..=8).contains(&ngl), "expected 1..=8 RTX 3050 layers, got {ngl}");
+        assert!(
+            (1..=8).contains(&ngl),
+            "expected 1..=8 RTX 3050 layers, got {ngl}"
+        );
 
         assert!(plan
             .cli_args

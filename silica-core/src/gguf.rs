@@ -762,6 +762,10 @@ mod tests {
         let card = inspect_gguf_file(&path, 4096, "q8_0").expect("should parse");
         assert_eq!(card.name, "Inkling-2-Mini-Uncensored-AD-IQ4_XS");
         assert_eq!(card.basename, "Inkling-2-Mini-Uncensored-AD-IQ4_XS");
+        assert!(is_generic_model_name("Src"));
+        assert!(is_generic_model_name("Hf"));
+        assert!(!is_generic_model_name("Yi"));
+        assert!(!is_generic_model_name("Phi"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -769,9 +773,21 @@ mod tests {
 
 fn is_generic_model_name(name: &str) -> bool {
     let trimmed = name.trim();
-    trimmed.len() <= 3
+    trimmed.len() <= 1
         || matches!(
             trimmed.to_ascii_lowercase().as_str(),
-            "src" | "hf" | "model" | "models" | "output" | "gguf" | "weights" | "checkpoint"
+            "src"
+                | "hf"
+                | "tmp"
+                | "out"
+                | "dir"
+                | "llm"
+                | "bin"
+                | "model"
+                | "models"
+                | "output"
+                | "gguf"
+                | "weights"
+                | "checkpoint"
         )
 }
