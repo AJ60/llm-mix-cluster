@@ -212,7 +212,18 @@ impl ModelLoadConfig {
     pub fn for_card(card: &crate::gguf::GgufModelCard) -> Self {
         let mut cfg = Self::default();
         let native_ternary = card.quant_label.starts_with("TQ");
+        let name_lower = card.name.to_ascii_lowercase();
+        let path_lower = card.path.to_ascii_lowercase();
+        let quant_upper = card.quant_label.to_ascii_uppercase();
+        let is_q2_or_27b_class = quant_upper.starts_with("Q2")
+            || quant_upper.starts_with("IQ2")
+            || name_lower.contains("ternary")
+            || name_lower.contains("bonsai")
+            || name_lower.contains("27b")
+            || path_lower.contains("q2_0")
+            || path_lower.contains("27b");
         cfg.context_length = if card.arch_mode == crate::gguf::ModelArchMode::Ternary
+            || is_q2_or_27b_class
             || (card.arch_mode == crate::gguf::ModelArchMode::MoE && card.file_size_mb >= 9000.0)
             || card.estimated_params_b >= 20.0
         {
@@ -220,7 +231,10 @@ impl ModelLoadConfig {
         } else {
             card.context_length.min(8192).max(2048)
         };
-        cfg.kv_cache_quant = if card.file_size_mb > 12000.0 || card.estimated_params_b >= 14.0 {
+        cfg.kv_cache_quant = if card.file_size_mb > 12000.0
+            || card.estimated_params_b >= 13.0
+            || is_q2_or_27b_class
+        {
             "q8_0".to_string()
         } else {
             "f16".to_string()
@@ -229,6 +243,7 @@ impl ModelLoadConfig {
         cfg.moe_cpu_offload = card.arch_mode == crate::gguf::ModelArchMode::MoE;
         cfg.windows_no_mmap = card.file_size_mb <= 20000.0;
         cfg.batch_size = if card.arch_mode == crate::gguf::ModelArchMode::Ternary
+            || is_q2_or_27b_class
             || card.file_size_mb >= 10000.0
         {
             512
@@ -236,8 +251,9 @@ impl ModelLoadConfig {
             1024
         };
         if card.arch_mode == crate::gguf::ModelArchMode::MoE && card.file_size_mb >= 9000.0 {
-            // Discrete GPUs handle -ub 128 cleanly (with automatic -ub 16 fallback in engine.rs on OOM).
-            cfg.ubatch_size = 128;
+            // Windows/Vulkan ggml-vulkan compute buffer allocation for 24L+ 64-expert MoE
+            // requires -ub 16 to avoid 16-35s Vulkan OOM crash-and-retry loops on 4 GB dGPUs.
+            cfg.ubatch_size = 16;
         }
         cfg.mmproj_path = card.mmproj_path.clone();
         cfg
@@ -1006,16 +1022,19 @@ pub fn compute_cluster_plan(
     } else {
         0.60
     };
+    let all_workers_cpu_only = !worker_indices.is_empty()
+        && worker_indices
+            .iter()
+            .all(|&idx| evaluated[idx].0.vram_total_mb <= 0.0);
     let dynamic_worker_fraction = if total_model_need_mb > master_cap_mb && worker_tier_count > 0 {
         master_overflow_ratio
-    } else if low_vram_large_moe_master
-        && has_discrete_gpu
-        && cfg.moe_cpu_offload
+    } else if has_discrete_gpu
         && total_model_need_mb <= master_cap_mb
+        && ((low_vram_large_moe_master && cfg.moe_cpu_offload) || all_workers_cpu_only)
     {
-        // When Master has a discrete GPU (e.g. RTX 3050 Vulkan1) + enough system RAM to hold
-        // routed MoE experts locally via `-ot .ffn_.*_exps.=CPU`, keep all layers on Master
-        // so activations never ping-pong across USB-C RPC workers on every MoE layer.
+        // When Master has a discrete GPU (e.g. RTX 3050 Vulkan1) + enough system RAM/VRAM to fit
+        // the entire model locally, keep CPU-only USB/LAN workers on standby (0 RPC layers) so
+        // generation isn't bottlenecked 5-7x by ~138 Mb/s RPC tensor transfers and ARM CPU compute.
         0.0
     } else if master_local_gpus.len() >= 2 && worker_tier_count > 0 {
         let master_tiers = master_local_gpus.len() + 1;
@@ -1840,13 +1859,7 @@ pub fn compute_cluster_plan(
         && card.file_size_mb >= 9000.0
         && active_dev_str.contains("Vulkan")
     {
-        let uses_discrete_vulkan = master_local_gpus.iter().any(|g| {
-            g.is_discrete
-                && active_dev_str
-                    .split(',')
-                    .any(|token| token.trim() == g.dev_id)
-        });
-        let max_ub = if uses_discrete_vulkan { 128 } else { 16 };
+        let max_ub = 16;
         if let Some(pos) = cli_args.iter().position(|a| a == "-ub") {
             if let Some(val) = cli_args.get_mut(pos + 1) {
                 let parsed = val.parse::<u32>().unwrap_or(256);
@@ -2789,7 +2802,7 @@ mod tests {
     }
 
     #[test]
-    fn large_moe_selects_rtx_3050_vulkan1_skips_amd_igpu_vulkan0_and_emits_np1_t8_ub128() {
+    fn large_moe_selects_rtx_3050_vulkan1_skips_amd_igpu_vulkan0_and_emits_np1_t8_ub16() {
         let parsed = crate::hardware::parse_llama_list_devices(
             "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
             32093.0,
@@ -2811,7 +2824,7 @@ mod tests {
 
         let cfg = ModelLoadConfig::for_card(&card);
         assert_eq!(cfg.context_length, 4096);
-        assert_eq!(cfg.ubatch_size, 128);
+        assert_eq!(cfg.ubatch_size, 16);
 
         let plan = compute_cluster_plan(&card, &[master, redmi, samsung], &cfg, None);
         // Vulkan1 (RTX 3050 dGPU) must be selected and Vulkan0 (AMD Radeon iGPU) must be skipped.
@@ -2843,11 +2856,42 @@ mod tests {
         assert!(plan
             .cli_args
             .windows(2)
-            .any(|pair| pair[0] == "-ub" && pair[1] == "128"));
+            .any(|pair| pair[0] == "-ub" && pair[1] == "16"));
         assert!(plan
             .cli_args
             .windows(2)
             .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
         assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
+    }
+
+    #[test]
+    fn q2_0_27b_model_defaults_to_4096_ctx_q8_0_kv_and_keeps_cpu_only_usb_worker_on_standby() {
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        let mut card = sample_card(64, 115.0, ModelArchMode::Dense, None);
+        card.name = "Ternary-Bonsai-2.5-27B-Q2_0-mtp".to_string();
+        card.path = "D:\\Models\\Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf".to_string();
+        card.quant_label = "Q2_0".to_string();
+        card.file_size_mb = 7370.0;
+        card.estimated_params_b = 13.3;
+
+        let cfg = ModelLoadConfig::for_card(&card);
+        assert_eq!(cfg.context_length, 4096);
+        assert_eq!(cfg.kv_cache_quant, "q8_0");
+        assert_eq!(cfg.batch_size, 512);
+
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::UsbC, 5.4, 30.0);
+        samsung.ip = "127.0.0.1".into();
+        samsung.rpc_port = 50055;
+        samsung.ggml_rpc_port = Some(51055);
+        samsung.vram_total_mb = 0.0;
+
+        let plan = compute_cluster_plan(&card, &[master, samsung], &cfg, None);
+        assert!(!plan.cli_args.contains(&"--rpc".to_string()));
+        assert_eq!(plan.device_list_arg.as_deref(), Some("Vulkan1,Vulkan0"));
     }
 }

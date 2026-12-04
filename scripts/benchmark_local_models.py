@@ -17,15 +17,52 @@ BASE_URL = f"http://127.0.0.1:{MASTER_PORT}"
 PACKAGE = "com.aistudio.clusterlab.kxmpzq"
 ACTIVITY = f"{PACKAGE}/com.example.service.RpcControlActivity"
 PROMPT = "Explain in one short sentence why distributed inference is useful."
-CONFIGS = [
-    {"name": "auto-sharded-4k", "contextLength": 4096, "kvCacheQuant": "q8_0", "gpuOffloadLayers": None, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
-    {"name": "g16-q8-4k", "contextLength": 4096, "kvCacheQuant": "q8_0", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
-    {"name": "g16-q4-4k", "contextLength": 4096, "kvCacheQuant": "q4_0", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
-    {"name": "g16-f16-4k", "contextLength": 4096, "kvCacheQuant": "f16", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
-    {"name": "g8-q8-8k", "contextLength": 8192, "kvCacheQuant": "q8_0", "gpuOffloadLayers": 8, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
-    {"name": "cpu-q8-4k", "contextLength": 4096, "kvCacheQuant": "q8_0", "gpuOffloadLayers": 0, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": False},
-    {"name": "g16-q8-16k", "contextLength": 16384, "kvCacheQuant": "q8_0", "gpuOffloadLayers": 16, "threads": 8, "batchSize": 512, "ubatchSize": 256, "enableFlashAttn": True},
-]
+def build_configs_for_model(info):
+    is_moe = str(info.get("arch_mode") or "").lower() == "moe" or "moe" in str(info.get("architecture") or "").lower()
+    ubatch = 16 if is_moe else 256
+    return [
+        {
+            "name": "auto-default",
+            "use_server_defaults": True,
+            "contextLength": 4096,
+            "kvCacheQuant": "q8_0",
+            "gpuOffloadLayers": None,
+            "ubatchSize": ubatch,
+        },
+        {
+            "name": "auto-thinking-off-q8",
+            "contextLength": 4096,
+            "kvCacheQuant": "q8_0",
+            "gpuOffloadLayers": None,
+            "threads": 8,
+            "batchSize": 512,
+            "ubatchSize": ubatch,
+            "enableFlashAttn": True,
+            "reasoningMode": "off",
+        },
+        {
+            "name": "auto-thinking-off-q4",
+            "contextLength": 4096,
+            "kvCacheQuant": "q4_0",
+            "gpuOffloadLayers": None,
+            "threads": 8,
+            "batchSize": 512,
+            "ubatchSize": ubatch,
+            "enableFlashAttn": True,
+            "reasoningMode": "off",
+        },
+        {
+            "name": "cpu-q8-4k",
+            "contextLength": 4096,
+            "kvCacheQuant": "q8_0",
+            "gpuOffloadLayers": 0,
+            "threads": 8,
+            "batchSize": 512,
+            "ubatchSize": ubatch,
+            "enableFlashAttn": False,
+            "reasoningMode": "off",
+        },
+    ]
 
 
 def http_json(path, data=None, method=None, timeout=30):
@@ -268,14 +305,23 @@ def chat_once(prompt, max_tokens=64):
         result = json.loads(response.read().decode("utf-8"))
     elapsed = time.perf_counter() - start
     usage = result.get("usage") or {}
+    timings = result.get("timings") or {}
     completion_tokens = int(usage.get("completion_tokens", 0))
     prompt_tokens = int(usage.get("prompt_tokens", 0))
+    msg = (result.get("choices") or [{}])[0].get("message") or {}
+    predicted_tps = timings.get("predicted_per_second")
+    prompt_tps = timings.get("prompt_per_second")
     return {
         "elapsed_s": round(elapsed, 3),
         "completion_tokens": completion_tokens,
         "prompt_tokens": prompt_tokens,
-        "tokens_per_s": round(completion_tokens / elapsed, 2) if elapsed > 0 else 0.0,
-        "text": (result.get("choices") or [{}])[0].get("message", {}).get("content", ""),
+        "tokens_per_s": round(float(predicted_tps), 2)
+        if predicted_tps
+        else (round(completion_tokens / elapsed, 2) if elapsed > 0 else 0.0),
+        "wall_tokens_per_s": round(completion_tokens / elapsed, 2) if elapsed > 0 else 0.0,
+        "prompt_per_s": round(float(prompt_tps), 2) if prompt_tps else None,
+        "text": msg.get("content") or "",
+        "reasoning": msg.get("reasoning_content") or "",
     }
 
 
@@ -298,6 +344,8 @@ def chat_stream(prompt, max_tokens=64):
     first_token_s = None
     completion_tokens = 0
     prompt_tokens = 0
+    predicted_tps = None
+    prompt_tps = None
     with urllib.request.urlopen(request, timeout=180) as response:
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -313,18 +361,27 @@ def chat_stream(prompt, max_tokens=64):
             choices = chunk.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
-                if first_token_s is None and delta.get("content"):
+                if first_token_s is None and (delta.get("content") or delta.get("reasoning_content")):
                     first_token_s = time.perf_counter() - start
             usage = chunk.get("usage") or {}
             completion_tokens = max(completion_tokens, int(usage.get("completion_tokens", 0)))
             prompt_tokens = max(prompt_tokens, int(usage.get("prompt_tokens", 0)))
+            timings = chunk.get("timings") or {}
+            if timings.get("predicted_per_second"):
+                predicted_tps = float(timings["predicted_per_second"])
+            if timings.get("prompt_per_second"):
+                prompt_tps = float(timings["prompt_per_second"])
     total_s = time.perf_counter() - start
     return {
         "ttft_s": round(first_token_s, 3) if first_token_s is not None else None,
         "total_s": round(total_s, 3),
         "completion_tokens": completion_tokens,
         "prompt_tokens": prompt_tokens,
-        "tokens_per_s": round(completion_tokens / total_s, 2) if total_s > 0 else 0.0,
+        "tokens_per_s": round(predicted_tps, 2)
+        if predicted_tps
+        else (round(completion_tokens / total_s, 2) if total_s > 0 else 0.0),
+        "wall_tokens_per_s": round(completion_tokens / total_s, 2) if total_s > 0 else 0.0,
+        "prompt_per_s": round(prompt_tps, 2) if prompt_tps else None,
     }
 
 
@@ -355,7 +412,10 @@ def inspect_model(path):
 
 def benchmark_config(model_path, config):
     wait_engine_stopped(timeout=30)
-    payload = {"model": str(model_path), "config": config}
+    if config.get("use_server_defaults"):
+        payload = {"model": str(model_path)}
+    else:
+        payload = {"model": str(model_path), "config": config}
     started = time.perf_counter()
     status, reload_result = http_json("/api/engine/reload?wait=true", payload, method="POST", timeout=300)
 
@@ -555,7 +615,7 @@ def main():
             print(f"[{index + 1}/{len(models)}] {model_path.name}", flush=True)
             info = inspect_model(model_path)
             configs = []
-            for config in CONFIGS:
+            for config in build_configs_for_model(info):
                 print(f"  {config['name']}...", flush=True)
                 try:
                     configs.append(benchmark_config(model_path, config))

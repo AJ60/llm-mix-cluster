@@ -330,6 +330,9 @@ impl EngineSupervisor {
     }
 
     fn is_fatal_model_error(log: &str) -> bool {
+        if Self::is_rpc_failure(log) {
+            return false;
+        }
         let lower = log.to_ascii_lowercase();
         lower.contains("unknown model architecture")
             || lower.contains("failed to load model")
@@ -470,6 +473,7 @@ impl EngineSupervisor {
             || lower.contains("remote rpc server")
             || lower.contains("malformed response")
             || lower.contains("rpc server crashed")
+            || lower.contains("invalid device: rpc")
             || (lower.contains("rpc") && lower.contains("peer closed"))
     }
 
@@ -616,12 +620,17 @@ impl EngineSupervisor {
             .turns
             .drain_until_turn_boundary(Duration::from_secs(5))
             .await;
+        let mut had_child = false;
         {
             let mut guard = self.child.lock().await;
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
                 let _ = child.wait();
+                had_child = true;
             }
+        }
+        if had_child {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         self.turns.resume_accepting();
         let mut st = self.status.lock().await;
@@ -680,13 +689,18 @@ impl EngineSupervisor {
         }
 
         self.generation.fetch_add(1, Ordering::AcqRel);
-        // Terminate previous child process cleanly.
+        // Terminate previous child process cleanly and allow remote ggml-rpc sockets to close.
+        let mut had_prev = false;
         {
             let mut guard = self.child.lock().await;
             if let Some(mut prev) = guard.take() {
                 let _ = prev.kill();
                 let _ = prev.wait();
+                had_prev = true;
             }
+        }
+        if had_prev {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
         let _ = self
@@ -1075,6 +1089,9 @@ mod tests {
         assert!(EngineSupervisor::is_rpc_failure(
             "ggml-rpc recv returned 0 (peer closed?)"
         ));
+        assert!(EngineSupervisor::is_rpc_failure(
+            "error while handling argument \"-dev\": invalid device: RPC0"
+        ));
         assert!(!EngineSupervisor::is_rpc_failure("loading model tensors"));
     }
 
@@ -1103,6 +1120,9 @@ mod tests {
         ));
         assert!(!EngineSupervisor::is_fatal_model_error(
             "ggml-rpc recv returned 0"
+        ));
+        assert!(!EngineSupervisor::is_fatal_model_error(
+            "error while handling argument \"-dev\": invalid device: RPC0"
         ));
     }
 

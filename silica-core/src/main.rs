@@ -813,6 +813,7 @@ async fn perform_reload(
         .await
     {
         Ok(status) => {
+            invalidate_snapshot_cache(&state).await;
             report_reload_progress(&state, None, "ready", 100, "Engine ready").await;
             let snapshot = build_snapshot(&state).await;
             let spawned = status.running;
@@ -826,6 +827,7 @@ async fn perform_reload(
             )
         }
         Err(e) => {
+            invalidate_snapshot_cache(&state).await;
             report_reload_progress(&state, None, "error", 100, &e).await;
             (
                 StatusCode::SERVICE_UNAVAILABLE,

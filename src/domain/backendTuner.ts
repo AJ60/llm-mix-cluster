@@ -245,9 +245,11 @@ export function createDefaultBackendTuningConfig(
     threads: null,
     batchSize: model.architecture === 'Ternary' || model.sizeMb >= 10000 ? 512 : 1024,
     ubatchSize:
-      (model.architecture === 'MoE' && model.sizeMb >= 9000) || model.totalParamsB >= 65
-        ? 128
-        : 256,
+      model.architecture === 'MoE' && model.sizeMb >= 9000
+        ? 16
+        : model.totalParamsB >= 65
+          ? 128
+          : 256,
     enableJinja: true,
     mmprojPath: model.mmprojPath ?? '',
   };
