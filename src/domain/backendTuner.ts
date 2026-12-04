@@ -49,6 +49,12 @@ export const ALLOWED_STOCK_LLAMA_CPP_FLAGS = new Set([
   '--draft-max',
   '--lookup-cache-static',
   '--ctx-shift',
+  '-np',
+  '--parallel',
+  '-dev',
+  '-sm',
+  '--reasoning-budget',
+  '--no-reasoning-preserve',
 ]);
 
 export function validateStockLlamaFlags(args: string[]): { ok: boolean; invalidFlag?: string } {
@@ -203,10 +209,15 @@ export function createDefaultBackendTuningConfig(
   model: GgufModelPreset
 ): BackendTuningConfig {
   const isNativeTernary = isNativeTernaryQuant(model.quant);
+  const rawCtx = model.contextLengthDefault ?? 4096;
   const defaultCtx: ContextLengthOption =
     model.architecture === 'Ternary'
-      ? (Math.min(model.contextLengthDefault ?? 4096, 4096) as ContextLengthOption)
-      : (model.contextLengthDefault ?? 4096);
+      ? (Math.min(rawCtx, 4096) as ContextLengthOption)
+      : rawCtx > 8192
+        ? ((model.architecture === 'MoE' && model.sizeMb >= 9000) || model.totalParamsB >= 20
+            ? 4096
+            : 8192)
+        : rawCtx;
 
   return {
     windowsAccelerator: 'CUDA 12.6',
@@ -234,11 +245,9 @@ export function createDefaultBackendTuningConfig(
     threads: null,
     batchSize: model.architecture === 'Ternary' || model.sizeMb >= 10000 ? 512 : 1024,
     ubatchSize:
-      model.architecture === 'MoE' && model.sizeMb >= 9000
-        ? 16
-        : model.totalParamsB >= 65
-          ? 128
-          : 256,
+      (model.architecture === 'MoE' && model.sizeMb >= 9000) || model.totalParamsB >= 65
+        ? 128
+        : 256,
     enableJinja: true,
     mmprojPath: model.mmprojPath ?? '',
   };

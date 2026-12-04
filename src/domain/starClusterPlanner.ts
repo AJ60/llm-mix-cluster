@@ -1290,7 +1290,7 @@ export function planStarCluster(
   if (effectiveMmproj) cliArgs.push('--mmproj', effectiveMmproj);
   if (effectiveConfig.enableJinja !== false) cliArgs.push('--jinja');
   if (useFlashAttn) cliArgs.push('-fa', 'on');
-  if (effectiveConfig.kvUnified !== false) cliArgs.push('--kv-unified');
+  if (effectiveConfig.kvUnified !== false) cliArgs.push('--kv-unified', '-np', '1');
   if (autoNkvo) cliArgs.push('-nkvo');
   if (effectiveConfig.slotSavePath?.trim()) cliArgs.push('--slot-save-path', effectiveConfig.slotSavePath.trim());
   if (effectiveConfig.contBatching !== false) cliArgs.push('--cont-batching');

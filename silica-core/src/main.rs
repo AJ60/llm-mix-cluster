@@ -1105,6 +1105,7 @@ async fn chat_completions_handler(
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
         let mut aborted = false;
+        let mut saw_done = false;
         loop {
             let next_item: Option<Result<bytes::Bytes, reqwest::Error>> = if idle_timeout_secs == 0
             {
@@ -1142,26 +1143,33 @@ async fn chat_completions_handler(
 
             match next_item {
                 Some(Ok(chunk)) => {
+                    if chunk.windows(6).any(|w| w == b"[DONE]") {
+                        saw_done = true;
+                    }
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }
                 }
                 Some(Err(e)) => {
-                    let err_chunk = format!(
-                        "data: {{\"error\":{{\"message\":\"Upstream stream error: {}\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}}}\n\ndata: [DONE]\n\n",
-                        e.to_string().replace('"', "'")
-                    );
-                    let _ = tx.send(Ok(bytes::Bytes::from(err_chunk))).await;
-                    aborted = true;
+                    if !saw_done {
+                        let err_chunk = format!(
+                            "data: {{\"error\":{{\"message\":\"Upstream stream error: {}\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}}}\n\ndata: [DONE]\n\n",
+                            e.to_string().replace('"', "'")
+                        );
+                        let _ = tx.send(Ok(bytes::Bytes::from(err_chunk))).await;
+                        aborted = true;
+                    }
                     break;
                 }
                 None => {
-                    let _ = tx
-                        .send(Ok(bytes::Bytes::from_static(
-                            b"data: {\"error\":{\"message\":\"Upstream stream ended unexpectedly\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}\n\ndata: [DONE]\n\n",
-                        )))
-                        .await;
-                    aborted = true;
+                    if !saw_done {
+                        let _ = tx
+                            .send(Ok(bytes::Bytes::from_static(
+                                b"data: {\"error\":{\"message\":\"Upstream stream ended unexpectedly\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}\n\ndata: [DONE]\n\n",
+                            )))
+                            .await;
+                        aborted = true;
+                    }
                     break;
                 }
             }
@@ -3056,24 +3064,30 @@ async fn main() {
                     if !tunnels.is_empty() {
                         *adb_state.adb_cache.write().await =
                             Some((std::time::Instant::now(), tunnels.clone()));
-                        let workers = adb_state.registry.active_verified_workers().await;
-                        for tunnel in tunnels {
-                            let registered =
-                                workers.iter().any(|w| w.rpc_port == tunnel.control_port);
-                            if !registered {
-                                let should_launch = last_launch
-                                    .get(&tunnel.serial)
-                                    .map(|ts| ts.elapsed() >= Duration::from_secs(30))
-                                    .unwrap_or(true);
-                                if should_launch {
-                                    last_launch
-                                        .insert(tunnel.serial.clone(), std::time::Instant::now());
-                                    let serial = tunnel.serial.clone();
-                                    let control_port = tunnel.control_port;
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        launch_adb_worker(&serial, control_port);
-                                    })
-                                    .await;
+                        let busy_generating = adb_state.engine.turns.active_turns() > 0
+                            || adb_state.reload_active_job.read().await.is_some();
+                        if !busy_generating {
+                            let workers = adb_state.registry.active_verified_workers().await;
+                            for tunnel in tunnels {
+                                let registered =
+                                    workers.iter().any(|w| w.rpc_port == tunnel.control_port);
+                                if !registered {
+                                    let should_launch = last_launch
+                                        .get(&tunnel.serial)
+                                        .map(|ts| ts.elapsed() >= Duration::from_secs(30))
+                                        .unwrap_or(true);
+                                    if should_launch {
+                                        last_launch.insert(
+                                            tunnel.serial.clone(),
+                                            std::time::Instant::now(),
+                                        );
+                                        let serial = tunnel.serial.clone();
+                                        let control_port = tunnel.control_port;
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            launch_adb_worker(&serial, control_port);
+                                        })
+                                        .await;
+                                    }
                                 }
                             }
                         }

@@ -212,10 +212,13 @@ impl ModelLoadConfig {
     pub fn for_card(card: &crate::gguf::GgufModelCard) -> Self {
         let mut cfg = Self::default();
         let native_ternary = card.quant_label.starts_with("TQ");
-        cfg.context_length = if card.arch_mode == crate::gguf::ModelArchMode::Ternary {
+        cfg.context_length = if card.arch_mode == crate::gguf::ModelArchMode::Ternary
+            || (card.arch_mode == crate::gguf::ModelArchMode::MoE && card.file_size_mb >= 9000.0)
+            || card.estimated_params_b >= 20.0
+        {
             card.context_length.min(4096).max(2048)
         } else {
-            card.context_length.max(2048)
+            card.context_length.min(8192).max(2048)
         };
         cfg.kv_cache_quant = if card.file_size_mb > 12000.0 || card.estimated_params_b >= 14.0 {
             "q8_0".to_string()
@@ -233,8 +236,8 @@ impl ModelLoadConfig {
             1024
         };
         if card.arch_mode == crate::gguf::ModelArchMode::MoE && card.file_size_mb >= 9000.0 {
-            // Large/looped MoE models on Vulkan allocate multi-GB compute pp buffers above -ub 16.
-            cfg.ubatch_size = 16;
+            // Discrete GPUs handle -ub 128 cleanly (with automatic -ub 16 fallback in engine.rs on OOM).
+            cfg.ubatch_size = 128;
         }
         cfg.mmproj_path = card.mmproj_path.clone();
         cfg
@@ -461,6 +464,11 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
         "--model-draft",
         "--draft-max",
         "--lookup-cache-static",
+        "-np",
+        "--parallel",
+        "--threads-batch",
+        "--reasoning-budget",
+        "--no-reasoning-preserve",
     ]
     .into_iter()
     .collect();
@@ -732,7 +740,7 @@ pub fn compute_cluster_plan(
         .sum::<f64>()
         / base_context as f64;
     let available_for_kv =
-        (fast_tier_pool_mb - card.master_pinned_overhead_mb - layer_weight_mb).max(0.0) * 0.9;
+        (fast_tier_pool_mb - card.master_pinned_overhead_mb - layer_weight_mb).max(0.0) * 0.50;
     let max_context_by_memory = (available_for_kv / kv_per_context_mb.max(1e-6)).floor() as u32;
     let effective_context = [4096u32, 8192, 16384, 32768, 65536, 131072, 262144]
         .iter()
@@ -858,7 +866,7 @@ pub fn compute_cluster_plan(
         .map(|&i| evaluated[i].1 + evaluated[i].2)
         .sum();
     let available_for_kv =
-        (active_pool_mb - card.master_pinned_overhead_mb - layer_weight_mb).max(0.0) * 0.9;
+        (active_pool_mb - card.master_pinned_overhead_mb - layer_weight_mb).max(0.0) * 0.50;
     let mut effective_context = 4096u32;
     for ctx in [4096u32, 8192, 16384, 32768, 65536, 131072, 262144]
         .iter()
@@ -974,6 +982,12 @@ pub fn compute_cluster_plan(
     // for several. When Master exposes multiple accelerators (e.g. dGPU + iGPU + CPU),
     // balance layers dynamically across all Master tiers + Worker GPU/CPU tiers.
     let master_local_gpus = &evaluated[master_idx].0.local_gpus;
+    let has_discrete_gpu = master_local_gpus.iter().any(|g| g.is_discrete);
+    let low_vram_large_moe_master = master_vram_total > 0.0
+        && master_vram_total <= 4300.0
+        && card.arch_mode == ModelArchMode::MoE
+        && card.expert_count >= 32
+        && card.file_size_mb >= 9000.0;
     let worker_tier_count: usize = worker_indices
         .iter()
         .map(|&idx| {
@@ -994,6 +1008,15 @@ pub fn compute_cluster_plan(
     };
     let dynamic_worker_fraction = if total_model_need_mb > master_cap_mb && worker_tier_count > 0 {
         master_overflow_ratio
+    } else if low_vram_large_moe_master
+        && has_discrete_gpu
+        && cfg.moe_cpu_offload
+        && total_model_need_mb <= master_cap_mb
+    {
+        // When Master has a discrete GPU (e.g. RTX 3050 Vulkan1) + enough system RAM to hold
+        // routed MoE experts locally via `-ot .ffn_.*_exps.=CPU`, keep all layers on Master
+        // so activations never ping-pong across USB-C RPC workers on every MoE layer.
+        0.0
     } else if master_local_gpus.len() >= 2 && worker_tier_count > 0 {
         let master_tiers = master_local_gpus.len() + 1;
         (worker_tier_count as f64 / (master_tiers + worker_tier_count) as f64).clamp(0.35, 0.60)
@@ -1320,7 +1343,10 @@ pub fn compute_cluster_plan(
         && card.arch_mode == ModelArchMode::MoE
         && card.expert_count >= 32
         && card.file_size_mb >= 9000.0;
-    let auto_ngl = if low_vram_large_moe && cfg.gpu_assist {
+    let master_local_gpus = &evaluated[master_idx].0.local_gpus;
+    let has_discrete_gpu = master_local_gpus.iter().any(|g| g.is_discrete);
+    let dgpu_moe_assist = cfg.gpu_assist || (cfg.moe_cpu_offload && has_discrete_gpu);
+    let auto_ngl = if low_vram_large_moe && dgpu_moe_assist {
         if master_vram_safe > 0.0 && avg_layer_weight_mb > 0.0 {
             ((master_vram_safe / avg_layer_weight_mb) * 0.35)
                 .floor()
@@ -1342,7 +1368,6 @@ pub fn compute_cluster_plan(
         .min(card.block_count);
     let worker_allocated_layers: u32 = allocations.iter().skip(1).map(|a| a.layer_count).sum();
 
-    let master_local_gpus = &evaluated[master_idx].0.local_gpus;
     let mut tier_allocations: Vec<TierAllocation> = Vec::new();
     let mut final_rpc_endpoints: Vec<String> = Vec::new();
     let mut device_list_arg: Option<String> = None;
@@ -1367,7 +1392,7 @@ pub fn compute_cluster_plan(
             Vec::with_capacity(master_local_gpus.len());
         for dev in master_local_gpus {
             let safe_mb = if dev.is_discrete {
-                if low_vram_large_moe && !cfg.gpu_assist {
+                if low_vram_large_moe && !dgpu_moe_assist {
                     0.0
                 } else {
                     let free = if dev.free_mb > 0.0 {
@@ -1381,12 +1406,17 @@ pub fn compute_cluster_plan(
                         (dev.total_mb * 0.08).max(256.0)
                     };
                     let capped = (free - reserve).max(0.0);
-                    if low_vram_large_moe && cfg.gpu_assist {
+                    if low_vram_large_moe && dgpu_moe_assist {
                         capped * 0.35
                     } else {
                         capped
                     }
                 }
+            } else if low_vram_large_moe && (has_discrete_gpu || !cfg.gpu_assist) {
+                // Skip integrated GPU (e.g. Vulkan0 AMD Radeon) on low-VRAM large MoE models
+                // so shared system RAM is preserved for CPU-offloaded MoE experts (-ot .ffn_.*_exps.=CPU)
+                // while the discrete GPU (e.g. Vulkan1 RTX 3050) accelerates attention layers.
+                0.0
             } else {
                 let dev_free = if dev.free_mb > 0.0 {
                     (dev.free_mb - 512.0).max(0.0)
@@ -1395,15 +1425,28 @@ pub fn compute_cluster_plan(
                 };
                 dev_free.min(igpu_each_ram_cap)
             };
-            let max_layers = if low_vram_large_moe && cfg.gpu_assist && dev.is_discrete {
-                (safe_mb / avg_layer_cost_mb).floor().clamp(0.0, 8.0) as u32
+            let effective_gpu_layer_cost_mb =
+                if low_vram_large_moe && cfg.moe_cpu_offload && dev.is_discrete {
+                    (avg_layer_cost_mb * 0.35).max(96.0)
+                } else {
+                    avg_layer_cost_mb
+                };
+            let max_layers = if low_vram_large_moe && dgpu_moe_assist && dev.is_discrete {
+                if safe_mb > 0.0 {
+                    (safe_mb / effective_gpu_layer_cost_mb)
+                        .floor()
+                        .clamp(1.0, 8.0) as u32
+                } else {
+                    0
+                }
             } else {
                 (safe_mb / avg_layer_cost_mb).floor().max(0.0) as u32
             };
             master_gpu_caps.push((dev, max_layers, safe_mb));
         }
 
-        let master_tier_count = (master_local_gpus.len() + 1) as u32;
+        let active_master_gpus = master_gpu_caps.iter().filter(|(_, cap, _)| *cap > 0).count();
+        let master_tier_count = (active_master_gpus + 1) as u32;
         let equal_master_share =
             ((master_layers as f64) / (master_tier_count.max(1) as f64)).ceil() as u32;
         let mut master_gpu_layers = vec![0u32; master_gpu_caps.len()];
@@ -1418,20 +1461,29 @@ pub fn compute_cluster_plan(
                 rem_master = rem_master.saturating_sub(take);
             }
         } else {
-            // Pass 1: give discrete GPUs up to their equal share (clamped to VRAM cap).
+            // Pass 1: give discrete GPUs up to their safe VRAM capacity (or equal share when multiple active GPU tiers).
             for (i, (dev, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
-                if !dev.is_discrete || rem_master == 0 {
+                if !dev.is_discrete || rem_master == 0 || *cap_layers == 0 {
                     continue;
                 }
-                let take = equal_master_share.min(*cap_layers).min(rem_master);
+                let target_dgpu = if low_vram_large_moe {
+                    *cap_layers
+                } else {
+                    equal_master_share.min(*cap_layers)
+                };
+                let take = target_dgpu.min(*cap_layers).min(rem_master);
                 master_gpu_layers[i] = take;
                 rem_master -= take;
             }
-            // Pass 2: split remaining Master layers equally between iGPU(s) and Master CPU.
-            let rem_tiers = igpu_count as u32 + 1;
+            // Pass 2: split remaining Master layers equally between eligible iGPU(s) and Master CPU.
+            let active_igpus = master_gpu_caps
+                .iter()
+                .filter(|(d, cap, _)| !d.is_discrete && *cap > 0)
+                .count() as u32;
+            let rem_tiers = active_igpus + 1;
             let igpu_equal = ((rem_master as f64) / (rem_tiers.max(1) as f64)).ceil() as u32;
             for (i, (dev, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
-                if dev.is_discrete || rem_master == 0 {
+                if dev.is_discrete || rem_master == 0 || *cap_layers == 0 {
                     continue;
                 }
                 let take = igpu_equal.min(*cap_layers).min(rem_master);
@@ -1783,24 +1835,37 @@ pub fn compute_cluster_plan(
         Some(final_rpc_endpoints.join(","))
     };
 
+    let active_dev_str = device_list_arg.as_deref().unwrap_or("");
     if card.arch_mode == ModelArchMode::MoE
         && card.file_size_mb >= 9000.0
-        && device_list_arg
-            .as_deref()
-            .unwrap_or("")
-            .contains("Vulkan")
+        && active_dev_str.contains("Vulkan")
     {
+        let uses_discrete_vulkan = master_local_gpus.iter().any(|g| {
+            g.is_discrete
+                && active_dev_str
+                    .split(',')
+                    .any(|token| token.trim() == g.dev_id)
+        });
+        let max_ub = if uses_discrete_vulkan { 128 } else { 16 };
         if let Some(pos) = cli_args.iter().position(|a| a == "-ub") {
             if let Some(val) = cli_args.get_mut(pos + 1) {
                 let parsed = val.parse::<u32>().unwrap_or(256);
-                if parsed > 16 {
-                    *val = "16".to_string();
+                if parsed > max_ub {
+                    *val = max_ub.to_string();
                 }
             }
         }
     }
 
-    if let Some(t) = cfg.threads {
+    let effective_threads = cfg.threads.or_else(|| {
+        let cores = evaluated[master_idx].0.big_cores;
+        if cores > 0 {
+            Some(cores.clamp(2, 16))
+        } else {
+            None
+        }
+    });
+    if let Some(t) = effective_threads {
         cli_args.push("-t".to_string());
         cli_args.push(t.to_string());
     }
@@ -1826,6 +1891,8 @@ pub fn compute_cluster_plan(
     }
     if cfg.kv_unified {
         cli_args.push("--kv-unified".to_string());
+        cli_args.push("-np".to_string());
+        cli_args.push("1".to_string());
     }
     if auto_nkvo {
         cli_args.push("-nkvo".to_string());
@@ -1840,7 +1907,7 @@ pub fn compute_cluster_plan(
         cli_args.push("-lm".to_string());
         cli_args.push("none".to_string());
     }
-    if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE {
+    if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE && rpc_endpoints_csv.is_none() {
         cli_args.push("-ot".to_string());
         cli_args.push(".ffn_.*_exps.=CPU".to_string());
     }
@@ -2701,8 +2768,15 @@ mod tests {
             free_mb: 15486.0,
             is_discrete: false,
         }];
+        // Without gpu_assist, iGPU-only Vulkan0 is skipped on low_vram_large_moe so shared RAM isn't wasted.
+        let default_plan =
+            compute_cluster_plan(&card, &[master.clone()], &ModelLoadConfig::default(), None);
+        assert_eq!(default_plan.device_list_arg.as_deref(), Some("none"));
+
+        // With explicit gpu_assist on an iGPU-only Vulkan0 device, -ub is clamped to 16.
         let cfg = ModelLoadConfig {
             ubatch_size: 512,
+            gpu_assist: true,
             ..Default::default()
         };
         let plan = compute_cluster_plan(&card, &[master], &cfg, None);
@@ -2712,5 +2786,68 @@ mod tests {
             .find(|pair| pair[0] == "-ub")
             .expect("-ub flag");
         assert_eq!(ub[1], "16");
+    }
+
+    #[test]
+    fn large_moe_selects_rtx_3050_vulkan1_skips_amd_igpu_vulkan0_and_emits_np1_t8_ub128() {
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        let mut card = sample_card(24, 599.2, ModelArchMode::MoE, None);
+        card.file_size_mb = 14381.0;
+        card.estimated_params_b = 26.0;
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+
+        let mut redmi = android_worker("redmi", 3549.0, LinkTransport::UsbC, 2.0, 31.0);
+        redmi.ip = "127.0.0.1".into();
+        redmi.rpc_port = 50055;
+        redmi.ggml_rpc_port = Some(51055);
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::UsbC, 2.0, 30.0);
+        samsung.ip = "127.0.0.1".into();
+        samsung.rpc_port = 50056;
+        samsung.ggml_rpc_port = Some(51056);
+
+        let cfg = ModelLoadConfig::for_card(&card);
+        assert_eq!(cfg.context_length, 4096);
+        assert_eq!(cfg.ubatch_size, 128);
+
+        let plan = compute_cluster_plan(&card, &[master, redmi, samsung], &cfg, None);
+        // Vulkan1 (RTX 3050 dGPU) must be selected and Vulkan0 (AMD Radeon iGPU) must be skipped.
+        assert_eq!(plan.device_list_arg.as_deref(), Some("Vulkan1"));
+        assert!(!plan.cli_args.iter().any(|a| a.contains("Vulkan0")));
+        assert!(!plan.cli_args.contains(&"--rpc".to_string()));
+
+        let ngl: u32 = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "-ngl")
+            .expect("-ngl flag")[1]
+            .parse()
+            .expect("numeric ngl");
+        assert!((1..=8).contains(&ngl), "expected 1..=8 RTX 3050 layers, got {ngl}");
+
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-np" && pair[1] == "1"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-t" && pair[1] == "8"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1] == "4096"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-ub" && pair[1] == "128"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
+        assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
     }
 }
