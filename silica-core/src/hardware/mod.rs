@@ -155,8 +155,8 @@ pub fn probe_llama_local_devices(
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| "llama-server".to_string());
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<LocalGpuDevice>)>>> =
-        OnceLock::new();
+    type GpuCacheMap = Mutex<HashMap<String, (Instant, Vec<LocalGpuDevice>)>>;
+    static CACHE: OnceLock<GpuCacheMap> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, cached)) = guard.get(&bin) {

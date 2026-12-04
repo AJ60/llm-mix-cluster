@@ -64,8 +64,8 @@ pub fn compute_cluster_auth_token(secret: &str, challenge: &[u8]) -> [u8; 32] {
     }
 
     for round in 0u64..8u64 {
-        for lane in 0..4 {
-            state[lane] = state[lane]
+        for slot in &mut state {
+            *slot = slot
                 .wrapping_mul(0xbf58476d1ce4e5b9u64)
                 .wrapping_add(round)
                 .rotate_right(17);
@@ -145,8 +145,8 @@ pub fn decode_v10_request(secret: &str, frame: &[u8; 32]) -> Option<V10Request> 
     nonce.copy_from_slice(&frame[4..12]);
     let expected = encode_v10_request(secret, &nonce);
     let mut diff = 0u8;
-    for i in 12..32 {
-        diff |= expected[i] ^ frame[i];
+    for (&e, &f) in expected[12..32].iter().zip(&frame[12..32]) {
+        diff |= e ^ f;
     }
     if diff != 0 {
         return None;
@@ -169,8 +169,11 @@ fn reply_mac(
     data.extend_from_slice(&[status as u8]);
     let token = compute_cluster_auth_token(secret, &data);
     let mut out = [0u8; 8];
-    for i in 0..8 {
-        out[i] = token[i + 8] ^ token[i + 24];
+    for (o, (&a, &b)) in out
+        .iter_mut()
+        .zip(token[8..16].iter().zip(&token[24..32]))
+    {
+        *o = a ^ b;
     }
     out
 }
@@ -235,8 +238,8 @@ pub fn verify_v10_reply(
         status,
     );
     let mut diff = 0u8;
-    for i in 0..8 {
-        diff |= expected_mac[i] ^ frame[i + 16];
+    for (&e, &f) in expected_mac.iter().zip(&frame[16..24]) {
+        diff |= e ^ f;
     }
     if diff != 0 {
         return None;
@@ -257,8 +260,8 @@ pub fn verify_cluster_auth_token(secret: &str, received: &[u8]) -> bool {
     }
     let expected = compute_cluster_auth_token(secret, HANDSHAKE_CHALLENGE);
     let mut diff: u8 = 0;
-    for i in 0..32 {
-        diff |= expected[i] ^ received[i];
+    for (&e, &r) in expected.iter().zip(&received[..32]) {
+        diff |= e ^ r;
     }
     diff == 0
 }
@@ -507,14 +510,7 @@ mod tests {
             assert_eq!(decoded.safe_cap_mb, 4096);
             assert_eq!(decoded.big_cores, 8);
             assert_eq!(
-                encode_v10_reply(
-                    secret,
-                    &nonce_arr,
-                    4096,
-                    8,
-                    { decoded.flags },
-                    decoded.status
-                )[..],
+                encode_v10_reply(secret, &nonce_arr, 4096, 8, decoded.flags, decoded.status)[..],
                 reply_arr[..]
             );
         }

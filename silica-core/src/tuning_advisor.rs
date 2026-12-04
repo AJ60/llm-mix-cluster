@@ -172,9 +172,7 @@ pub fn analyze(
         .and_then(|n| n.get("osType"))
         .and_then(Value::as_str)
         .unwrap_or("linux");
-    let recommended_threads = master_cores
-        .min(if master_os == "windows" { 12 } else { 16 })
-        .max(2);
+    let recommended_threads = master_cores.clamp(2, if master_os == "windows" { 12 } else { 16 });
     let cfg_threads = cfg.threads.unwrap_or(0);
     if cfg_threads == 0 || cfg_threads > master_cores * 3 / 2 || cfg_threads < 2 {
         penalty += 14;
@@ -263,9 +261,9 @@ pub fn analyze(
         let headroom = input.map(|n| n.thermal_headroom).unwrap_or(0.0);
         let raw_cores = as_u32(plan_node.get("physicalCores"), 4).max(2);
         let base = if is_android {
-            raw_cores.min(6).max(2)
+            raw_cores.clamp(2, 6)
         } else {
-            raw_cores.min(12).max(2)
+            raw_cores.clamp(2, 12)
         };
         let alf = calculate_adaptive_load_factor(temp_c, headroom, base);
         cluster_alf = cluster_alf.min(alf.factor);

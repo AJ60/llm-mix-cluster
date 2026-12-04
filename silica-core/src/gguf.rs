@@ -363,8 +363,14 @@ pub fn inspect_gguf_file(
         .and_then(|s| s.to_str())
         .unwrap_or("custom-model")
         .to_string();
-    let name = get_str("general.name").unwrap_or_else(|| default_name.clone());
-    let basename = get_str("general.basename").unwrap_or_else(|| name.clone());
+    let name = get_str("general.name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !is_generic_model_name(s))
+        .unwrap_or_else(|| default_name.clone());
+    let basename = get_str("general.basename")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !is_generic_model_name(s))
+        .unwrap_or_else(|| name.clone());
 
     let block_count = get_u32(&format!("{}.block_count", arch))
         .unwrap_or(32)
@@ -722,4 +728,50 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn generic_general_name_falls_back_to_file_stem() {
+        assert!(is_generic_model_name("Src"));
+        assert!(is_generic_model_name("Hf"));
+        assert!(is_generic_model_name("model"));
+        assert!(is_generic_model_name("  output  "));
+        assert!(!is_generic_model_name("Test-Model-GGUF"));
+
+        let dir = std::env::temp_dir().join("silica_gguf_generic_name_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        write_gguf_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(&mut buf, "qwen35");
+        write_gguf_str(&mut buf, "general.name");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(&mut buf, "Src");
+        write_gguf_str(&mut buf, "qwen35.block_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&24u32.to_le_bytes());
+
+        let path = dir.join("Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf");
+        fs::write(&path, &buf).unwrap();
+
+        let card = inspect_gguf_file(&path, 4096, "q8_0").expect("should parse");
+        assert_eq!(card.name, "Inkling-2-Mini-Uncensored-AD-IQ4_XS");
+        assert_eq!(card.basename, "Inkling-2-Mini-Uncensored-AD-IQ4_XS");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn is_generic_model_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.len() <= 3
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "src" | "hf" | "model" | "models" | "output" | "gguf" | "weights" | "checkpoint"
+        )
 }

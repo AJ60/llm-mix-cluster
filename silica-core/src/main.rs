@@ -71,6 +71,10 @@ struct ReloadJob {
     started_at: u64,
 }
 
+type HwCache = Arc<RwLock<Option<(std::time::Instant, hardware::HostHardwareSnapshot)>>>;
+type AdbCache = Arc<RwLock<Option<(std::time::Instant, Vec<AdbTunnelMapping>)>>>;
+type SnapshotCache = Arc<RwLock<Option<(std::time::Instant, serde_json::Value)>>>;
+
 #[derive(Clone)]
 struct AppState {
     registry: WorkerRegistry,
@@ -85,9 +89,9 @@ struct AppState {
     api_token: Option<String>,
     benchmarks: Arc<RwLock<Vec<serde_json::Value>>>,
     failover_url: Arc<RwLock<Option<String>>>,
-    hw_cache: Arc<RwLock<Option<(std::time::Instant, hardware::HostHardwareSnapshot)>>>,
-    adb_cache: Arc<RwLock<Option<(std::time::Instant, Vec<AdbTunnelMapping>)>>>,
-    snapshot_cache: Arc<RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
+    hw_cache: HwCache,
+    adb_cache: AdbCache,
+    snapshot_cache: SnapshotCache,
     reload_jobs: Arc<RwLock<std::collections::HashMap<String, ReloadJob>>>,
     reload_active_job: Arc<RwLock<Option<String>>>,
     reload_job_seq: Arc<AtomicU64>,

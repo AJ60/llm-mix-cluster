@@ -163,6 +163,15 @@ impl WorkerRegistry {
             })
         };
 
+        let reported_rtt_ms = req
+            .rtt_ms
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let reported_loss_pct = req
+            .pkt_loss_pct
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
         let (frame, link, bw_probe_ts) = if browser_worker {
             (
                 GgufHandshakeFrame {
@@ -174,10 +183,10 @@ impl WorkerRegistry {
                     status: WorkerHandshakeStatus::Ready,
                 },
                 LinkQuality {
-                    rtt_ms: req.rtt_ms.unwrap_or(0.0),
-                    rtt_p95_ms: req.rtt_ms.unwrap_or(0.0),
+                    rtt_ms: reported_rtt_ms,
+                    rtt_p95_ms: reported_rtt_ms,
                     bandwidth_mbps: req.link_bandwidth_mbps.unwrap_or(0.0),
-                    pkt_loss_pct: 0.0,
+                    pkt_loss_pct: reported_loss_pct,
                 },
                 Instant::now(),
             )
@@ -305,7 +314,7 @@ impl WorkerRegistry {
             vram_free_mb: req.vram_free_mb.unwrap_or(0.0),
             mem_bw_gbps: req.mem_bw_gbps.unwrap_or(28.0),
             big_cores: req.big_cores.unwrap_or(frame.big_cores).max(1),
-            rtt_p95_ms: link.rtt_p95_ms,
+            rtt_p95_ms: link.rtt_p95_ms.max(reported_rtt_ms),
             bandwidth_mbps: if link.bandwidth_mbps > 0.0 {
                 link.bandwidth_mbps
             } else {
@@ -321,7 +330,7 @@ impl WorkerRegistry {
                     _ => 220.0,
                 })
             },
-            pkt_loss_pct: link.pkt_loss_pct,
+            pkt_loss_pct: link.pkt_loss_pct.max(reported_loss_pct),
             temp_c: req.temp_c.unwrap_or(34.0),
             thermal_headroom: req.thermal_headroom.unwrap_or(0.25),
             cpu_usage_pct: req.cpu_usage_pct.unwrap_or(0.0),
@@ -757,5 +766,75 @@ mod tests {
     fn adb_tunnel_ports_include_ggml_rpc_offset() {
         assert_eq!(adb_tunnel_ports(50055, 0), (50055, 51055));
         assert_eq!(adb_tunnel_ports(50055, 1), (50056, 51056));
+    }
+
+    #[tokio::test]
+    async fn preserves_worst_case_reported_rtt_and_loss_on_tcp_registration() {
+        use crate::protocol::{decode_v10_request, encode_v10_reply, WorkerHandshakeStatus};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let secret = "test-secret-v10";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server_secret = secret.to_string();
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 32];
+                if stream.read_exact(&mut buf).is_err() {
+                    continue;
+                }
+                if let Some(req) = decode_v10_request(&server_secret, &buf) {
+                    let reply = encode_v10_reply(
+                        &server_secret,
+                        &req.nonce,
+                        4096,
+                        6,
+                        0,
+                        WorkerHandshakeStatus::Ready,
+                    );
+                    let _ = stream.write_all(&reply);
+                }
+            }
+        });
+
+        let registry = WorkerRegistry::new(secret.to_string());
+        let mut req = WorkerRegisterRequest {
+            id: "vm-wifi5-degraded".to_string(),
+            label: "Windows Wi-Fi 5".to_string(),
+            os_type: "windows".to_string(),
+            ip: "127.0.0.1".to_string(),
+            rpc_port: Some(port),
+            link_type: "Wi-Fi LAN".to_string(),
+            total_ram_mb: 12288.0,
+            available_ram_mb: 8192.0,
+            rtt_ms: Some(48.0),
+            pkt_loss_pct: Some(2.5),
+            native_rpc_ready: Some(true),
+            ggml_rpc_opcode_ready: Some(true),
+            ggml_rpc_port: Some(port),
+            ..Default::default()
+        };
+        let node = registry
+            .register_and_verify(req.clone())
+            .await
+            .expect("verified registration");
+        assert!(node.rtt_p95_ms >= 48.0, "got rtt {}", node.rtt_p95_ms);
+        assert!(node.pkt_loss_pct >= 2.5, "got loss {}", node.pkt_loss_pct);
+
+        // Lower spoofed RTT cannot undercut measured probe RTT (> 0).
+        req.rtt_ms = Some(0.0);
+        req.pkt_loss_pct = Some(0.0);
+        let recovered = registry
+            .register_and_verify(req)
+            .await
+            .expect("recovered registration");
+        assert!(recovered.rtt_p95_ms > 0.0);
+        assert_eq!(recovered.pkt_loss_pct, 0.0);
+        drop(server);
     }
 }

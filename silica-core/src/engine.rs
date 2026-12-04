@@ -659,9 +659,11 @@ impl EngineSupervisor {
             cli_args,
             model_name,
             has_mmproj,
-            drain_grace,
-            true,
-            true,
+            ReloadPolicy {
+                drain_grace,
+                allow_safe_retry: true,
+                allow_master_only: true,
+            },
         )
         .await
     }
@@ -672,16 +674,17 @@ impl EngineSupervisor {
         cli_args: Vec<String>,
         model_name: String,
         has_mmproj: bool,
-        drain_grace: Duration,
-        allow_safe_retry: bool,
-        allow_master_only: bool,
+        policy: ReloadPolicy,
     ) -> Result<EngineStatus, String> {
         validate_stock_llama_cpp_flags(&cli_args)?;
 
         let _ = self
             .events_tx
             .send("Draining active generation turns at turn boundary...".to_string());
-        let drained = self.turns.drain_until_turn_boundary(drain_grace).await;
+        let drained = self
+            .turns
+            .drain_until_turn_boundary(policy.drain_grace)
+            .await;
         if !drained {
             let _ = self
                 .events_tx
@@ -843,14 +846,10 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                drain_grace,
-                                allow_safe_retry,
-                                allow_master_only,
+                                policy,
                             ))
                             .await
-                            .map_err(|e| {
-                                format!("Vulkan -ub 16 retry failed: {}", e)
-                            });
+                            .map_err(|e| format!("Vulkan -ub 16 retry failed: {}", e));
                         }
                         if let Some(retry_args) = Self::cpu_only_retry_args(&cli_args) {
                             let _ = self.events_tx.send(
@@ -861,9 +860,7 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                drain_grace,
-                                allow_safe_retry,
-                                allow_master_only,
+                                policy,
                             ))
                             .await
                             .map_err(|e| {
@@ -874,7 +871,7 @@ impl EngineSupervisor {
                     // Distributed load failure (worker unreachable, crashed, or RPC protocol
                     // version mismatch): drop `--rpc` and retry master-only so the engine
                     // still comes up. Bounded: master-only itself may still try safe profile.
-                    if allow_master_only && Self::is_rpc_failure(&tail) {
+                    if policy.allow_master_only && Self::is_rpc_failure(&tail) {
                         if let Some(retry_args) = Self::master_only_args(&cli_args) {
                             let _ = self.events_tx.send(
                                 "Distributed load failed (RPC worker) - retrying master-only without --rpc"
@@ -885,9 +882,11 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                drain_grace,
-                                true,
-                                false,
+                                ReloadPolicy {
+                                    drain_grace: policy.drain_grace,
+                                    allow_safe_retry: true,
+                                    allow_master_only: false,
+                                },
                             ))
                             .await
                             .map_err(|e| {
@@ -901,7 +900,7 @@ impl EngineSupervisor {
                     // Load stall/timeout (not OOM or fatal model incompatibility): fall back
                     // once to a conservative profile so auto-tuned flags cannot leave the
                     // engine permanently offline.
-                    if allow_safe_retry && !Self::is_fatal_model_error(&tail) {
+                    if policy.allow_safe_retry && !Self::is_fatal_model_error(&tail) {
                         if let Some(retry_args) = Self::safe_retry_args(&cli_args) {
                             let _ = self.events_tx.send(
                                 "Engine failed to become ready - retrying with safe profile (mmap, f16 KV, -nkvo, ctx<=8192)"
@@ -912,9 +911,11 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                drain_grace,
-                                false,
-                                allow_master_only,
+                                ReloadPolicy {
+                                    drain_grace: policy.drain_grace,
+                                    allow_safe_retry: false,
+                                    allow_master_only: policy.allow_master_only,
+                                },
                             ))
                             .await
                             .map_err(|e| format!("Safe-profile retry failed: {}", e));
@@ -947,6 +948,13 @@ impl EngineSupervisor {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ReloadPolicy {
+    drain_grace: Duration,
+    allow_safe_retry: bool,
+    allow_master_only: bool,
 }
 
 #[cfg(test)]

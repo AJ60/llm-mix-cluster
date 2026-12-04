@@ -164,7 +164,7 @@ impl ChatSessionStore {
             .filter(|session| model_id.is_none_or(|id| session.model_id == id))
             .map(ChatSessionSummary::from)
             .collect::<Vec<_>>();
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
         sessions
     }
 
@@ -188,7 +188,7 @@ impl ChatSessionStore {
         self.sessions.push(session.clone());
         if self.sessions.len() > MAX_SESSIONS {
             self.sessions
-                .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                .sort_by_key(|b| std::cmp::Reverse(b.updated_at));
             self.sessions.truncate(MAX_SESSIONS);
         }
         session

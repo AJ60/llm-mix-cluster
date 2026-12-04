@@ -227,9 +227,9 @@ impl ModelLoadConfig {
             || (card.arch_mode == crate::gguf::ModelArchMode::MoE && card.file_size_mb >= 9000.0)
             || card.estimated_params_b >= 20.0
         {
-            card.context_length.min(4096).max(2048)
+            card.context_length.clamp(2048, 4096)
         } else {
-            card.context_length.min(8192).max(2048)
+            card.context_length.clamp(2048, 8192)
         };
         cfg.kv_cache_quant = if card.file_size_mb > 12000.0
             || card.estimated_params_b >= 13.0
@@ -1202,8 +1202,8 @@ pub fn compute_cluster_plan(
         let raw_sum = raw.iter().sum::<f64>().max(1e-6);
         let mut basis = Vec::with_capacity(count);
         let mut used_basis = 0u64;
-        for k in 0..count.saturating_sub(1) {
-            let exact = (raw[k] / raw_sum * 10000.0).floor().max(0.0) as u64;
+        for (k, &raw_val) in raw.iter().take(count.saturating_sub(1)).enumerate() {
+            let exact = (raw_val / raw_sum * 10000.0).floor().max(0.0) as u64;
             let reserved = (count - 1 - k) as u64;
             let value = exact.min(10000u64.saturating_sub(used_basis).saturating_sub(reserved));
             basis.push(value);
@@ -1369,8 +1369,7 @@ pub fn compute_cluster_plan(
         if master_vram_safe > 0.0 && avg_layer_weight_mb > 0.0 {
             ((master_vram_safe / avg_layer_weight_mb) * 0.35)
                 .floor()
-                .max(1.0)
-                .min(8.0) as u32
+                .clamp(1.0, 8.0) as u32
         } else {
             0
         }
@@ -1431,10 +1430,14 @@ pub fn compute_cluster_plan(
                         capped
                     }
                 }
-            } else if low_vram_large_moe && (has_discrete_gpu || !cfg.gpu_assist) {
+            } else if has_discrete_gpu && !cfg.gpu_assist {
+                // Skip shared-RAM iGPU (e.g. Vulkan0 AMD Radeon) whenever a discrete GPU is
+                // available unless gpu_assist is explicitly enabled, avoiding DDR4 contention and
+                // FlashAttention fallback that halves Q2_0/MoE throughput.
+                0.0
+            } else if low_vram_large_moe && !cfg.gpu_assist {
                 // Skip integrated GPU (e.g. Vulkan0 AMD Radeon) on low-VRAM large MoE models
-                // so shared system RAM is preserved for CPU-offloaded MoE experts (-ot .ffn_.*_exps.=CPU)
-                // while the discrete GPU (e.g. Vulkan1 RTX 3050) accelerates attention layers.
+                // so shared system RAM is preserved for CPU-offloaded MoE experts (-ot .ffn_.*_exps.=CPU).
                 0.0
             } else {
                 let dev_free = if dev.free_mb > 0.0 {
@@ -1591,7 +1594,7 @@ pub fn compute_cluster_plan(
             if can_use_secondary_cpu {
                 let cpu_ep = alloc.secondary_cpu_rpc_addr.clone().unwrap();
                 seen_rpc_eps.insert(cpu_ep.clone());
-                let gpu_layers = (alloc.layer_count + 1) / 2;
+                let gpu_layers = alloc.layer_count.div_ceil(2);
                 let cpu_layers = alloc.layer_count - gpu_layers;
                 let gpu_mb = gpu_layers as f64 * avg_layer_cost_mb;
                 let cpu_mb = cpu_layers as f64 * avg_layer_cost_mb;
@@ -1849,7 +1852,7 @@ pub fn compute_cluster_plan(
         }
     }
     let rpc_endpoints_csv = if final_rpc_endpoints.is_empty() {
-        rpc_endpoints_csv
+        None
     } else {
         Some(final_rpc_endpoints.join(","))
     };
@@ -2294,8 +2297,10 @@ mod tests {
     fn no_mmap_only_when_forced() {
         let card = sample_card(24, 120.0, ModelArchMode::Dense, None);
         let nodes = vec![master_node(16384.0, 8192.0)];
-        let mut cfg = ModelLoadConfig::default();
-        cfg.force_no_mmap = Some(true);
+        let cfg = ModelLoadConfig {
+            force_no_mmap: Some(true),
+            ..Default::default()
+        };
         let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
         assert!(plan.use_no_mmap);
         assert!(plan.cli_args.contains(&"-lm".to_string()));
@@ -2305,9 +2310,11 @@ mod tests {
     fn low_vram_quantized_kv_forces_cpu_kv_offload() {
         let card = sample_card(24, 120.0, ModelArchMode::Dense, None);
         let nodes = vec![master_node(16384.0, 4096.0)];
-        let mut cfg = ModelLoadConfig::default();
-        cfg.kv_cache_quant = "q8_0".to_string();
-        cfg.context_length = 8192;
+        let cfg = ModelLoadConfig {
+            kv_cache_quant: "q8_0".to_string(),
+            context_length: 8192,
+            ..Default::default()
+        };
         let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
         assert!(
             plan.auto_nkvo,
@@ -2650,7 +2657,10 @@ mod tests {
         let plan = compute_cluster_plan(
             &card,
             &[master, samsung, redmi],
-            &ModelLoadConfig::default(),
+            &ModelLoadConfig {
+                gpu_assist: true,
+                ..Default::default()
+            },
             None,
         );
 
@@ -2890,8 +2900,56 @@ mod tests {
         samsung.ggml_rpc_port = Some(51055);
         samsung.vram_total_mb = 0.0;
 
-        let plan = compute_cluster_plan(&card, &[master, samsung], &cfg, None);
+        let plan = compute_cluster_plan(&card, &[master.clone(), samsung], &cfg, None);
         assert!(!plan.cli_args.contains(&"--rpc".to_string()));
-        assert_eq!(plan.device_list_arg.as_deref(), Some("Vulkan1,Vulkan0"));
+        assert_eq!(plan.device_list_arg.as_deref(), Some("Vulkan1"));
+        assert!(!plan.cli_args.iter().any(|a| a.contains("Vulkan0")));
+
+        let assist_cfg = ModelLoadConfig {
+            gpu_assist: true,
+            ..cfg
+        };
+        let assist_plan = compute_cluster_plan(&card, &[master], &assist_cfg, None);
+        assert_eq!(
+            assist_plan.device_list_arg.as_deref(),
+            Some("Vulkan1,Vulkan0")
+        );
+    }
+
+    #[test]
+    fn discrete_gpu_skips_igpu_unless_gpu_assist_enabled() {
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        let card = sample_card(32, 220.0, ModelArchMode::Dense, None);
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+
+        let default_plan =
+            compute_cluster_plan(&card, &[master.clone()], &ModelLoadConfig::default(), None);
+        assert_eq!(default_plan.device_list_arg.as_deref(), Some("Vulkan1"));
+        assert!(!default_plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "igpu" && t.layer_count > 0));
+
+        let assist_plan = compute_cluster_plan(
+            &card,
+            &[master],
+            &ModelLoadConfig {
+                gpu_assist: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            assist_plan.device_list_arg.as_deref(),
+            Some("Vulkan1,Vulkan0")
+        );
+        assert!(assist_plan
+            .tier_allocations
+            .iter()
+            .any(|t| t.role == "igpu" && t.layer_count > 0));
     }
 }

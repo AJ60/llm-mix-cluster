@@ -214,14 +214,44 @@ def worker_count():
     ]
 
 
-def wait_workers(expected, timeout=60):
+EXCLUDED_SCAN_DIRS = {".cxx", "target", "node_modules", ".git", "dist", "build", "__pycache__"}
+
+
+def _is_excluded_path(path):
+    for part in path.parts:
+        low = part.lower()
+        if low in EXCLUDED_SCAN_DIRS or low.startswith("llama.cpp-"):
+            return True
+    return False
+
+
+def wait_workers(expected, timeout=60, settle_timeout=12):
     deadline = time.time() + timeout
+    workers = []
     while time.time() < deadline:
         count, workers = worker_count()
         if count >= expected:
-            return workers
+            break
         time.sleep(1)
-    return worker_count()[1]
+    if expected <= 0 or len(workers) < expected:
+        return workers
+
+    # Wait for at least two clean follow-up heartbeats so startup ADB bursts
+    # (e.g. transient packet loss or uncalibrated bandwidth) settle before snapshotting.
+    settle_deadline = time.time() + settle_timeout
+    clean_polls = 0
+    while time.time() < settle_deadline:
+        time.sleep(1.5)
+        count, current = worker_count()
+        if count >= expected:
+            workers = current
+            if all((w.get("pkt_loss_pct") or 0.0) <= 0.1 for w in workers):
+                clean_polls += 1
+                if clean_polls >= 2:
+                    break
+            else:
+                clean_polls = 0
+    return workers
 
 
 def discover_models(extra_dirs):
@@ -232,15 +262,27 @@ def discover_models(extra_dirs):
     for directory in directories:
         if not directory.exists():
             continue
-        for path in directory.rglob("*.gguf"):
-            name = path.name.lower()
-            if name.startswith("ggml-vocab-") or "mmproj" in name:
+        for root_dir, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d.lower() not in EXCLUDED_SCAN_DIRS and not d.lower().startswith("llama.cpp-")
+            ]
+            root_path = pathlib.Path(root_dir)
+            if _is_excluded_path(root_path):
                 continue
-            key = str(path.resolve()).lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            models.append(path)
+            for filename in filenames:
+                low_name = filename.lower()
+                if not low_name.endswith(".gguf"):
+                    continue
+                if low_name.startswith("ggml-vocab-") or "mmproj" in low_name:
+                    continue
+                path = root_path / filename
+                key = str(path.resolve()).lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                models.append(path)
     return sorted(models, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
@@ -439,6 +481,9 @@ def benchmark_config(model_path, config):
     load_s = round(time.perf_counter() - started, 2)
     _, state = http_json("/api/cluster/state", timeout=10)
     plan = state.get("plan") or {}
+    engine_status = state.get("engineStatus") or {}
+    planned_cli_args = plan.get("cliArgs") or []
+    actual_cli_args = engine_status.get("cliArgs") or planned_cli_args
     try:
         chat_once(PROMPT, max_tokens=32)
         measured = [chat_once(PROMPT, max_tokens=64) for _ in range(2)]
@@ -458,6 +503,7 @@ def benchmark_config(model_path, config):
         "stream": streamed,
         "tokens_per_s": round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0,
         "error": error,
+        "actual_cli_args": actual_cli_args,
         "plan": {
             "tier": plan.get("tierCode"),
             "fit": plan.get("fitVerdict"),
@@ -469,7 +515,7 @@ def benchmark_config(model_path, config):
             "estimated_tok_per_s": plan.get("estimatedClusterTokPerSec"),
             "estimated_handoff_ms": plan.get("estimatedHandoffMs"),
             "use_no_mmap": plan.get("useNoMmap"),
-            "cli_args": plan.get("cliArgs"),
+            "cli_args": planned_cli_args,
             "tier_allocations": plan.get("tierAllocations", []),
             "nodes": [
                 {
@@ -491,6 +537,15 @@ def benchmark_config(model_path, config):
             ],
         },
     }
+
+
+def extract_cli_flag(cli_args, flag):
+    if not cli_args:
+        return None
+    for idx in range(len(cli_args) - 1):
+        if cli_args[idx] == flag:
+            return cli_args[idx + 1]
+    return None
 
 
 def markdown_report(report):
@@ -535,18 +590,21 @@ def markdown_report(report):
         lines.append("")
         lines.append(f"Path: `{model['path']}`")
         lines.append("")
-        lines.append("| Config | Context | KV | NGL | Load (s) | TTFT (s) | Tok/s (measured) | Est. tok/s (planner) | Tier | Coverage | Handoff (ms) |")
-        lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |")
+        lines.append("| Config | Context | KV | Devices | NGL | Load (s) | TTFT (s) | Tok/s (measured) | Est. tok/s (planner) | Tier | Coverage | Handoff (ms) |")
+        lines.append("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |")
         for item in result["configs"]:
             if item.get("error"):
-                lines.append(f"| {item['config']} | - | - | - | - | - | ERROR | - | - | - | - |")
+                lines.append(f"| {item['config']} | - | - | - | - | - | - | ERROR | - | - | - | - |")
                 continue
             settings = item.get("settings", {})
             stream = item.get("stream") or {}
-            ngl_label = "auto" if settings.get("gpuOffloadLayers") is None else settings.get("gpuOffloadLayers")
+            actual_cli = item.get("actual_cli_args") or item["plan"].get("cli_args") or []
+            dev_label = extract_cli_flag(actual_cli, "-dev") or "auto"
+            ngl_actual = extract_cli_flag(actual_cli, "-ngl")
+            ngl_label = ngl_actual if ngl_actual is not None else ("auto" if settings.get("gpuOffloadLayers") is None else settings.get("gpuOffloadLayers"))
             lines.append(
                 f"| {item['config']} | {item['plan']['effective_context']} | {settings['kvCacheQuant']} | "
-                f"{ngl_label} | {item['load_s']} | {stream.get('ttft_s', '-')} | "
+                f"{dev_label} | {ngl_label} | {item['load_s']} | {stream.get('ttft_s', '-')} | "
                 f"{item['tokens_per_s']} | {item['plan']['estimated_tok_per_s']:.1f} | {item['plan']['tier']} | "
                 f"{item['plan']['coverage_pct']:.1f}% | {item['plan']['estimated_handoff_ms']:.1f} |"
             )
@@ -558,7 +616,11 @@ def markdown_report(report):
                 lines.append(f"FAILED: {item['error']}")
                 lines.append("")
                 continue
-            lines.append(f"- CLI: `{' '.join(item['plan']['cli_args'] or [])}`")
+            actual_cli = item.get("actual_cli_args") or item["plan"].get("cli_args") or []
+            planned_cli = item["plan"].get("cli_args") or []
+            lines.append(f"- Actual CLI: `{' '.join(actual_cli)}`")
+            if planned_cli and planned_cli != actual_cli:
+                lines.append(f"- Planned CLI: `{' '.join(planned_cli)}`")
             lines.append(f"- KV cache total: {item['plan']['kv_cache_total_mb']:.1f} MB; safe pool: {item['plan']['total_safe_pool_mb']:.0f} MB; model need: {item['plan']['needed_mb']:.0f} MB")
             lines.append(f"- Measured runs: {json.dumps(item['measured'])}")
             lines.append(f"- Stream: {json.dumps(item['stream'])}")
