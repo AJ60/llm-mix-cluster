@@ -125,17 +125,38 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: manualFilePath.trim() }),
       });
-      const data = (await res.json()) as { ok?: boolean; model?: GgufModelPreset; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        model?: GgufModelPreset;
+        compatibility?: {
+          compatible?: boolean;
+          blockers?: Array<{ title: string; detail: string }>;
+          warnings?: Array<{ title: string; detail: string }>;
+        };
+        error?: string;
+      };
       if (!res.ok || !data.model) {
         setStatusMsg({ ok: false, text: data.error || 'Could not inspect GGUF file' });
         return;
       }
       setLocalModels((prev) => [data.model!, ...prev.filter((m) => m.id !== data.model!.id)]);
+      if (data.compatibility && data.compatibility.compatible === false && data.compatibility.blockers?.length) {
+        const b = data.compatibility.blockers[0];
+        setStatusMsg({
+          ok: false,
+          text: `Inspected ${data.model.name} with compatibility blocker (${b.title}): ${b.detail}`,
+        });
+        return;
+      }
       const result = await onActivateModel(data.model);
+      const warnSuffix =
+        data.compatibility?.warnings?.length
+          ? ` · Note: ${data.compatibility.warnings[0].title}`
+          : '';
       setStatusMsg({
         ok: result.ok,
         text: result.ok
-          ? `Loaded ${data.model.name} (${data.model.architecture} · ${data.model.layers}L${data.model.mmprojPath ? ' · Companion mmproj paired' : ''})`
+          ? `Loaded ${data.model.name} (${data.model.architecture} · ${data.model.layers}L${data.model.mmprojPath ? ' · Companion mmproj paired' : ''})${warnSuffix}`
           : result.message,
       });
       if (result.ok) setManualFilePath('');

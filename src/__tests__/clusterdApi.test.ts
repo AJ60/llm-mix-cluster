@@ -1,8 +1,14 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import net, { type Server } from 'node:net';
 import { startClusterd, type ClusterdHarness } from './helpers/clusterdHarness.ts';
-import { decodeV10Request, encodeV10Reply } from '../domain/clusterAuth.ts';
+import {
+  decodeV10Request,
+  encodeV10Reply,
+  decodeV11Request,
+  encodeV11Reply,
+} from '../domain/clusterAuth.ts';
 
 describe('clusterd canonical HTTP API', () => {
   let harness: ClusterdHarness;
@@ -400,5 +406,446 @@ describe('clusterd canonical HTTP API', () => {
       .map((worker) => worker.node_id)
       .filter((id) => id === 'browser-z' || id === 'browser-a');
     assert.deepEqual(ids, []);
+  });
+
+  it('negotiates V11 HMAC-SHA256 when supported and falls back cleanly to legacy V10', async () => {
+    const startRpcResponder = async (mode: 'v11' | 'v10_only') => {
+      const sockets = new Set<net.Socket>();
+      const server = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        socket.on('error', () => {});
+        socket.setTimeout(10_000, () => socket.destroy());
+        socket.on('end', () => socket.destroy());
+        let pending = Buffer.alloc(0);
+        socket.on('data', (chunk: Buffer) => {
+          pending = Buffer.concat([pending, chunk]);
+          while (pending.length >= 4) {
+            const magic = pending.subarray(0, 4).toString('ascii');
+            if (magic === 'N11C') {
+              if (pending.length < 32) return;
+              if (mode === 'v10_only') {
+                socket.end();
+                return;
+              }
+              const nonce = decodeV11Request(
+                'clusterd-default-hmac-key',
+                new Uint8Array(pending.subarray(0, 32))
+              );
+              if (!nonce) {
+                socket.end();
+                return;
+              }
+              socket.write(
+                Buffer.from(encodeV11Reply('clusterd-default-hmac-key', nonce, 4096, 8, 0, 0))
+              );
+              pending = pending.subarray(32);
+            } else if (magic === 'NONC') {
+              if (pending.length < 32) return;
+              const nonce = decodeV10Request(
+                'clusterd-default-hmac-key',
+                new Uint8Array(pending.subarray(0, 32))
+              );
+              if (!nonce) {
+                socket.end();
+                return;
+              }
+              socket.write(
+                Buffer.from(encodeV10Reply('clusterd-default-hmac-key', nonce, 3072, 6, 0, 0))
+              );
+              pending = pending.subarray(32);
+            } else if (magic === 'BWPR') {
+              if (pending.length < 8) return;
+              const length = pending.readUInt32LE(4);
+              if (pending.length < 8 + length) return;
+              const header = Buffer.alloc(8);
+              header.write('BWOK', 0, 'ascii');
+              header.writeUInt32LE(length, 4);
+              socket.write(Buffer.concat([header, pending.subarray(8, 8 + length)]));
+              pending = pending.subarray(8 + length);
+            } else {
+              socket.end();
+              return;
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('no rpc port');
+      return {
+        port: addr.port,
+        close: async () => {
+          for (const s of sockets) s.destroy();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+      };
+    };
+
+    const v11Rpc = await startRpcResponder('v11');
+    const v10Rpc = await startRpcResponder('v10_only');
+    try {
+      const regV11 = await (
+        await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: 'worker-v11-test',
+            label: 'Worker V11',
+            osType: 'linux',
+            ip: '127.0.0.1',
+            rpcPort: v11Rpc.port,
+            linkType: 'Ethernet 1G',
+            totalRamMb: 8192,
+            availableRamMb: 4096,
+          }),
+        })
+      ).json();
+      assert.equal(regV11.ok, true);
+      assert.equal(regV11.handshakeVerified, true);
+      assert.equal(regV11.negotiatedProtocol, 'v11_hmac');
+
+      const regV10 = await (
+        await fetch(`${harness.baseUrl}/api/cluster/nodes/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: 'worker-v10-fallback-test',
+            label: 'Worker V10 Legacy',
+            osType: 'android',
+            ip: '127.0.0.1',
+            rpcPort: v10Rpc.port,
+            linkType: 'USB-C Tunnel',
+            totalRamMb: 6144,
+            availableRamMb: 3072,
+          }),
+        })
+      ).json();
+      assert.equal(regV10.ok, true);
+      assert.equal(regV10.handshakeVerified, true);
+      assert.equal(regV10.negotiatedProtocol, 'v10_legacy');
+    } finally {
+      await v11Rpc.close();
+      await v10Rpc.close();
+    }
+  });
+
+  it('executes worker prepare/load/status transaction, rolls back on worker failure into Degraded Fallback, enforces HTTP 422 compat gate, and records EMA link telemetry', async () => {
+    const isolated = await startClusterd();
+    interface ControlLog {
+      prepareCalls: number;
+      loadCalls: number;
+      statusCalls: number;
+      unloadReasons: string[];
+    }
+
+    const startControlledWorker = async (failLoad: () => boolean) => {
+      const rpcSockets = new Set<net.Socket>();
+      const rpcServer = net.createServer((socket) => {
+        rpcSockets.add(socket);
+        socket.on('close', () => rpcSockets.delete(socket));
+        socket.on('error', () => {});
+        socket.setTimeout(10_000, () => socket.destroy());
+        let pending = Buffer.alloc(0);
+        socket.on('data', (chunk: Buffer) => {
+          pending = Buffer.concat([pending, chunk]);
+          while (pending.length >= 4) {
+            const magic = pending.subarray(0, 4).toString('ascii');
+            if (magic === 'N11C' && pending.length >= 32) {
+              const nonce = decodeV11Request('clusterd-default-hmac-key', new Uint8Array(pending.subarray(0, 32)));
+              if (!nonce) return socket.end();
+              socket.write(Buffer.from(encodeV11Reply('clusterd-default-hmac-key', nonce, 4096, 8, 0, 0)));
+              pending = pending.subarray(32);
+            } else if (magic === 'NONC' && pending.length >= 32) {
+              const nonce = decodeV10Request('clusterd-default-hmac-key', new Uint8Array(pending.subarray(0, 32)));
+              if (!nonce) return socket.end();
+              socket.write(Buffer.from(encodeV10Reply('clusterd-default-hmac-key', nonce, 4096, 8, 0, 0)));
+              pending = pending.subarray(32);
+            } else if (magic === 'BWPR' && pending.length >= 8) {
+              const length = pending.readUInt32LE(4);
+              if (pending.length < 8 + length) return;
+              const header = Buffer.alloc(8);
+              header.write('BWOK', 0, 'ascii');
+              header.writeUInt32LE(length, 4);
+              socket.write(Buffer.concat([header, pending.subarray(8, 8 + length)]));
+              pending = pending.subarray(8 + length);
+            } else {
+              return;
+            }
+          }
+        });
+      });
+
+      const log: ControlLog = { prepareCalls: 0, loadCalls: 0, statusCalls: 0, unloadReasons: [] };
+      let loadState = {
+        assignmentEpoch: 0,
+        modelFingerprint: '',
+        engineFingerprint: '',
+        modelId: '',
+        phase: 'idle',
+        layerStart: 0,
+        layerEnd: 0,
+        assignedLayers: 0,
+        residentShardMb: 0,
+        diskCacheMb: 0,
+        residentLayersVerified: false,
+        nativeRpcReady: true,
+        errorCode: null as string | null,
+        errorDetail: null as string | null,
+        updatedAtMs: Date.now(),
+      };
+
+      const ctrlServer = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const body = raw ? JSON.parse(raw) : {};
+          res.setHeader('Content-Type', 'application/json');
+          if (req.method === 'POST' && req.url === '/worker/prepare') {
+            log.prepareCalls += 1;
+            loadState = {
+              assignmentEpoch: body.assignmentEpoch,
+              modelFingerprint: body.modelFingerprint,
+              engineFingerprint: body.engineFingerprint,
+              modelId: body.modelId,
+              phase: 'preparing',
+              layerStart: body.layerStart,
+              layerEnd: body.layerEnd,
+              assignedLayers: body.assignedLayers,
+              residentShardMb: 0,
+              diskCacheMb: 0,
+              residentLayersVerified: false,
+              nativeRpcReady: true,
+              errorCode: null,
+              errorDetail: null,
+              updatedAtMs: Date.now(),
+            };
+            res.end(JSON.stringify({ ok: true, loadState }));
+            return;
+          }
+          if (req.method === 'POST' && req.url === '/worker/load') {
+            log.loadCalls += 1;
+            if (failLoad()) {
+              loadState = {
+                ...loadState,
+                phase: 'failed',
+                residentLayersVerified: false,
+                errorCode: 'SYNTHETIC_OOM',
+                errorDetail: 'Simulated shard load failure',
+                updatedAtMs: Date.now(),
+              };
+              res.statusCode = 500;
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: 'Simulated shard load failure',
+                  errorCode: 'SYNTHETIC_OOM',
+                  loadState,
+                })
+              );
+              return;
+            }
+            loadState = {
+              ...loadState,
+              phase: 'ready',
+              residentShardMb: Math.round(body.expectedMb || 256),
+              diskCacheMb: Math.round(body.expectedMb || 256),
+              residentLayersVerified: true,
+              updatedAtMs: Date.now(),
+            };
+            res.end(JSON.stringify({ ok: true, loadState }));
+            return;
+          }
+          if (req.method === 'GET' && req.url === '/worker/status') {
+            log.statusCalls += 1;
+            res.end(JSON.stringify({ ok: true, loadState }));
+            return;
+          }
+          if (req.method === 'POST' && req.url === '/worker/unload') {
+            log.unloadReasons.push(String(body.reason || 'manual'));
+            loadState = {
+              ...loadState,
+              phase: 'idle',
+              assignedLayers: 0,
+              residentShardMb: 0,
+              residentLayersVerified: false,
+              updatedAtMs: Date.now(),
+            };
+            res.end(JSON.stringify({ ok: true, loadState }));
+            return;
+          }
+          res.statusCode = 404;
+          res.end(JSON.stringify({ ok: false, error: 'not found' }));
+        });
+      });
+
+      await new Promise<void>((r) => rpcServer.listen(0, '127.0.0.1', r));
+      await new Promise<void>((r) => ctrlServer.listen(0, '127.0.0.1', r));
+      const rpcAddr = rpcServer.address();
+      const ctrlAddr = ctrlServer.address();
+      if (!rpcAddr || typeof rpcAddr === 'string' || !ctrlAddr || typeof ctrlAddr === 'string') {
+        throw new Error('no ports');
+      }
+      return {
+        rpcPort: rpcAddr.port,
+        controlPort: ctrlAddr.port,
+        log,
+        close: async () => {
+          for (const s of rpcSockets) s.destroy();
+          await new Promise<void>((r) => rpcServer.close(() => r()));
+          await new Promise<void>((r) => ctrlServer.close(() => r()));
+        },
+      };
+    };
+
+    let failB = false;
+    const workerA = await startControlledWorker(() => false);
+    const workerB = await startControlledWorker(() => failB);
+
+    try {
+      for (const [id, worker, totalRamMb, availableRamMb] of [
+        ['txn-worker-a', workerA, 12288, 6144],
+        ['txn-worker-b', workerB, 8192, 4096],
+      ] as const) {
+        const regRes = await fetch(`${isolated.baseUrl}/api/cluster/nodes/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id,
+            label: id,
+            osType: 'android',
+            ip: '127.0.0.1',
+            rpcPort: worker.rpcPort,
+            controlPort: worker.controlPort,
+            linkType: 'USB-C Tunnel',
+            totalRamMb,
+            availableRamMb,
+            rpcNativeReady: true,
+          }),
+        });
+        assert.equal(regRes.status, 200);
+      }
+
+      const preflightBlocked = await fetch(`${isolated.baseUrl}/api/engine/reload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: {
+            id: 'tq1-blocker-test',
+            name: 'Ternary TQ1 Test',
+            quant: 'TQ1_0',
+            architecture: 'Ternary',
+            sizeMb: 1024,
+            layers: 20,
+            totalParamsB: 3,
+            activeParamsB: 3,
+            contextLengthDefault: 2048,
+            hfRepo: 'test/tq1',
+            hfUrl: 'https://example.com/tq1',
+            summary: 'Test',
+          },
+          tuningConfig: {
+            enableFlashAttn: true,
+            kvCacheQuant: 'f16',
+          },
+        }),
+      });
+      assert.equal(preflightBlocked.status, 422);
+      const blockedBody = await preflightBlocked.json();
+      assert.equal(blockedBody.ok, false);
+      assert.equal(blockedBody.compatibility?.compatible, false);
+
+      const syntheticModel = {
+        id: 'txn-test-3b-q4',
+        name: 'Txn Test 3B',
+        quant: 'Q4_K_M',
+        architecture: 'Dense',
+        sizeMb: 1024,
+        layers: 20,
+        totalParamsB: 3,
+        activeParamsB: 3,
+        contextLengthDefault: 2048,
+        hfRepo: 'test/txn-3b',
+        hfUrl: 'https://example.com/txn',
+        summary: 'Test 3B',
+      };
+
+      const happyRes = await fetch(`${isolated.baseUrl}/api/engine/reload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: syntheticModel,
+          tuningConfig: {
+            contextLength: 2048,
+            manualTensorSplit: '40,30,30',
+          },
+        }),
+      });
+      const happyBody = await happyRes.json();
+      assert.equal(happyRes.status, 200, `Expected 200, got ${happyRes.status}: ${JSON.stringify(happyBody)}`);
+      assert.equal(happyBody.ok, true);
+      assert.equal(happyBody.degradedFallback, false);
+      assert.ok(workerA.log.prepareCalls >= 1 && workerA.log.loadCalls >= 1 && workerA.log.statusCalls >= 1);
+      assert.ok(workerB.log.prepareCalls >= 1 && workerB.log.loadCalls >= 1 && workerB.log.statusCalls >= 1);
+
+      const statusRes = await (await fetch(`${isolated.baseUrl}/api/cluster/workers/txn-worker-a/status`)).json();
+      assert.equal(statusRes.ok, true);
+      assert.equal(statusRes.loadState?.residentLayersVerified, true);
+      assert.equal(statusRes.loadState?.phase, 'ready');
+
+      // Now simulate worker B failing /worker/load -> worker A must be rolled back via /worker/unload
+      failB = true;
+      const failRes = await fetch(`${isolated.baseUrl}/api/engine/reload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: syntheticModel,
+          tuningConfig: {
+            contextLength: 2048,
+            manualTensorSplit: '40,30,30',
+          },
+        }),
+      });
+      const failBody = await failRes.json();
+      assert.equal(failRes.status, 200, `Expected 200 Degraded Fallback, got ${failRes.status}: ${JSON.stringify(failBody)}`);
+      assert.equal(failBody.ok, true);
+      assert.equal(failBody.degradedFallback, true);
+      assert.equal(failBody.rolledBack, true);
+      assert.equal(failBody.snapshot?.plan?.fitVerdict, 'Degraded Fallback');
+      assert.equal(failBody.snapshot?.plan?.degradedFallback, true);
+      assert.ok(
+        workerA.log.unloadReasons.includes('reload_rollback'),
+        `Expected reload_rollback unload on worker A, got ${JSON.stringify(workerA.log.unloadReasons)}`
+      );
+
+      const histRec = await fetch(`${isolated.baseUrl}/api/history/record`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profileKey: `${syntheticModel.architecture}:1nodes`,
+          observedTokPerSec: 18.5,
+          observedTtftMs: 420,
+          peakVramMb: 1200,
+          observedLinkBandwidthMbps: 750,
+          observedLinkRttMs: 3.2,
+          batchSize: 512,
+          ubatchSize: 256,
+        }),
+      });
+      assert.equal(histRec.status, 200);
+      const histJson = await histRec.json();
+      assert.equal(histJson.ok, true);
+      assert.equal(histJson.profile.measuredSamples, 1);
+      assert.equal(histJson.profile.emaLinkBandwidthMbps, 750);
+      assert.equal(histJson.profile.emaLinkRttMs, 3.2);
+
+      const histList = await (await fetch(`${isolated.baseUrl}/api/history`)).json();
+      assert.ok(histList.profiles[`${syntheticModel.architecture}:1nodes`]);
+    } finally {
+      await workerA.close();
+      await workerB.close();
+      await isolated.stop();
+    }
   });
 });

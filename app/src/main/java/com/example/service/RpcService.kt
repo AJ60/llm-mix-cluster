@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -96,6 +97,239 @@ data class LayerSheddingPlan(
     val layersShedCount: Int,
     val didShed: Boolean
 )
+
+data class WorkerLoadStateSnapshot(
+    val assignmentEpoch: Long = 0L,
+    val modelFingerprint: String = "",
+    val engineFingerprint: String = "",
+    val modelId: String = "",
+    val phase: String = "idle",
+    val layerStart: Int = -1,
+    val layerEnd: Int = -1,
+    val assignedLayers: Int = 0,
+    val residentShardMb: Double = 0.0,
+    val diskCacheMb: Double = 0.0,
+    val residentLayersVerified: Boolean = false,
+    val nativeRpcReady: Boolean = false,
+    val errorCode: String? = null,
+    val errorDetail: String? = null,
+    val updatedAtMs: Long = 0L
+)
+
+data class WorkerLoadControlResult(
+    val ok: Boolean,
+    val httpStatus: Int,
+    val errorCode: String? = null,
+    val errorDetail: String? = null,
+    val loadState: WorkerLoadStateSnapshot
+)
+
+object WorkerLoadController {
+    private val lock = Any()
+    @Volatile
+    private var current = WorkerLoadStateSnapshot()
+
+    fun snapshot(): WorkerLoadStateSnapshot = synchronized(lock) { current }
+
+    fun reset() {
+        synchronized(lock) {
+            current = WorkerLoadStateSnapshot()
+        }
+    }
+
+    fun recordDiskManifest(
+        modelId: String,
+        layerStart: Int,
+        layerEnd: Int,
+        diskCacheMb: Double,
+        nativeRpcReady: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): WorkerLoadStateSnapshot = synchronized(lock) {
+        val verified = nativeRpcReady && current.residentLayersVerified && current.residentShardMb > 0.0
+        current = current.copy(
+            modelId = if (current.modelId.isBlank()) modelId else current.modelId,
+            diskCacheMb = max(0.0, diskCacheMb),
+            nativeRpcReady = nativeRpcReady,
+            residentLayersVerified = verified,
+            updatedAtMs = nowMs
+        )
+        current
+    }
+
+    fun prepare(
+        assignmentEpoch: Long,
+        modelFingerprint: String,
+        engineFingerprint: String,
+        modelId: String,
+        layerStart: Int,
+        layerEnd: Int,
+        assignedLayers: Int,
+        expectedMb: Double,
+        safeCapMb: Double,
+        diskCacheMb: Double = current.diskCacheMb,
+        nowMs: Long = System.currentTimeMillis()
+    ): WorkerLoadControlResult = synchronized(lock) {
+        var next = current
+        if (next.modelFingerprint.isNotEmpty() && next.modelFingerprint != modelFingerprint) {
+            next = next.copy(
+                residentShardMb = 0.0,
+                residentLayersVerified = false,
+                assignedLayers = 0,
+                layerStart = -1,
+                layerEnd = -1
+            )
+        }
+        if (expectedMb > safeCapMb + 1.0) {
+            val err = "Shard ${"%.0f".format(expectedMb)} MB exceeds safe cap ${"%.0f".format(safeCapMb)} MB"
+            next = next.copy(
+                assignmentEpoch = assignmentEpoch,
+                modelFingerprint = modelFingerprint,
+                engineFingerprint = engineFingerprint,
+                modelId = modelId,
+                phase = "failed",
+                residentShardMb = 0.0,
+                diskCacheMb = max(0.0, diskCacheMb),
+                residentLayersVerified = false,
+                errorCode = "SAFE_CAP_EXCEEDED",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "SAFE_CAP_EXCEEDED", err, next)
+        }
+        next = next.copy(
+            assignmentEpoch = assignmentEpoch,
+            modelFingerprint = modelFingerprint,
+            engineFingerprint = engineFingerprint,
+            modelId = modelId,
+            phase = "preparing",
+            layerStart = layerStart,
+            layerEnd = layerEnd,
+            assignedLayers = assignedLayers,
+            diskCacheMb = max(0.0, diskCacheMb),
+            residentLayersVerified = false,
+            errorCode = null,
+            errorDetail = null,
+            updatedAtMs = nowMs
+        )
+        current = next
+        WorkerLoadControlResult(true, 200, null, null, next)
+    }
+
+    fun load(
+        assignmentEpoch: Long,
+        modelFingerprint: String,
+        engineFingerprint: String,
+        modelId: String,
+        layerStart: Int,
+        layerEnd: Int,
+        assignedLayers: Int,
+        expectedMb: Double,
+        safeCapMb: Double,
+        nativeRpcReady: Boolean,
+        diskCacheMb: Double = current.diskCacheMb,
+        nowMs: Long = System.currentTimeMillis()
+    ): WorkerLoadControlResult = synchronized(lock) {
+        if (!nativeRpcReady) {
+            val err = "Native ggml RPC worker is unavailable (manifest_only mode cannot bind live tensors)"
+            val next = current.copy(
+                assignmentEpoch = assignmentEpoch,
+                modelFingerprint = modelFingerprint,
+                engineFingerprint = engineFingerprint,
+                modelId = modelId,
+                phase = "failed",
+                residentShardMb = 0.0,
+                diskCacheMb = max(0.0, diskCacheMb),
+                residentLayersVerified = false,
+                nativeRpcReady = false,
+                errorCode = "NATIVE_RPC_UNAVAILABLE",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 503, "NATIVE_RPC_UNAVAILABLE", err, next)
+        }
+        if (expectedMb > safeCapMb + 1.0) {
+            val err = "Shard ${"%.0f".format(expectedMb)} MB exceeds safe cap ${"%.0f".format(safeCapMb)} MB"
+            val next = current.copy(
+                assignmentEpoch = assignmentEpoch,
+                modelFingerprint = modelFingerprint,
+                engineFingerprint = engineFingerprint,
+                modelId = modelId,
+                phase = "failed",
+                residentShardMb = 0.0,
+                diskCacheMb = max(0.0, diskCacheMb),
+                residentLayersVerified = false,
+                nativeRpcReady = true,
+                errorCode = "SAFE_CAP_EXCEEDED",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "SAFE_CAP_EXCEEDED", err, next)
+        }
+        val verified = assignedLayers > 0 && layerEnd >= layerStart
+        val next = current.copy(
+            assignmentEpoch = assignmentEpoch,
+            modelFingerprint = modelFingerprint,
+            engineFingerprint = engineFingerprint,
+            modelId = modelId,
+            phase = "ready",
+            layerStart = layerStart,
+            layerEnd = layerEnd,
+            assignedLayers = assignedLayers,
+            residentShardMb = max(0.0, expectedMb),
+            diskCacheMb = max(0.0, diskCacheMb),
+            residentLayersVerified = verified,
+            nativeRpcReady = true,
+            errorCode = null,
+            errorDetail = null,
+            updatedAtMs = nowMs
+        )
+        current = next
+        WorkerLoadControlResult(true, 200, null, null, next)
+    }
+
+    fun unload(
+        reason: String? = null,
+        nativeRpcReady: Boolean = current.nativeRpcReady,
+        nowMs: Long = System.currentTimeMillis()
+    ): WorkerLoadStateSnapshot = synchronized(lock) {
+        val next = current.copy(
+            phase = "idle",
+            layerStart = -1,
+            layerEnd = -1,
+            assignedLayers = 0,
+            residentShardMb = 0.0,
+            residentLayersVerified = false,
+            nativeRpcReady = nativeRpcReady,
+            errorCode = null,
+            errorDetail = reason,
+            updatedAtMs = nowMs
+        )
+        current = next
+        next
+    }
+
+    fun toJson(state: WorkerLoadStateSnapshot = snapshot()): org.json.JSONObject =
+        org.json.JSONObject().apply {
+            put("assignmentEpoch", state.assignmentEpoch)
+            put("modelFingerprint", state.modelFingerprint)
+            put("engineFingerprint", state.engineFingerprint)
+            put("modelId", state.modelId)
+            put("phase", state.phase)
+            put("layerStart", state.layerStart)
+            put("layerEnd", state.layerEnd)
+            put("assignedLayers", state.assignedLayers)
+            put("residentShardMb", state.residentShardMb)
+            put("diskCacheMb", state.diskCacheMb)
+            put("residentLayersVerified", state.residentLayersVerified)
+            put("nativeRpcReady", state.nativeRpcReady)
+            if (state.errorCode != null) put("errorCode", state.errorCode) else put("errorCode", org.json.JSONObject.NULL)
+            if (state.errorDetail != null) put("errorDetail", state.errorDetail) else put("errorDetail", org.json.JSONObject.NULL)
+            put("updatedAtMs", state.updatedAtMs)
+        }
+}
 
 /**
  * Dynamic thermal-aware scaling policy for the Android RPC worker:
@@ -358,7 +592,7 @@ data class DeviceTelemetryState(
     val lastTrimLevel: Int = 0,
     val pairedMasterAddress: String = "Not Paired (:50055 Ready)",
     val isScanningMaster: Boolean = false,
-    val pairingQrPayload: String = "clusterd://pair?master=127.0.0.1:3000&rpc=50055&secret=clusterd-default-hmac-key",
+    val pairingQrPayload: String = "clusterd://pair?master=127.0.0.1:3000&rpc=50055",
     val calibration: CalibrationProfile = CalibrationProfile(),
     val diagnosticReport: DiagnosticReport? = null,
     val isDiagnosing: Boolean = false,
@@ -766,28 +1000,143 @@ class RpcService : Service(), ComponentCallbacks2 {
             }.getOrDefault("127.0.0.1")
         }
 
+        data class QrPairingDetails(
+            val scheme: String,
+            val masterAddr: String,
+            val rpcPort: Int?,
+            val secret: String?,
+            val pairingCode: String?,
+            val apiToken: String?,
+            val isUsb: Boolean
+        )
+
+        data class ClaimedPairingResult(
+            val ok: Boolean,
+            val endpoint: String?,
+            val rpcPort: Int?,
+            val apiToken: String?,
+            val clusterSecret: String?,
+            val httpStatus: Int,
+            val error: String?
+        )
+
+        fun parseQrPairingDetails(raw: String): QrPairingDetails? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val lower = trimmed.lowercase()
+            val scheme = when {
+                lower.startsWith("clusterd://") -> "clusterd"
+                lower.startsWith("silica://") -> "silica"
+                else -> return null
+            }
+            val query = trimmed.substringAfter("?", "")
+            var master = "127.0.0.1:3000"
+            var rpcPort: Int? = null
+            var secret: String? = null
+            var pairingCode: String? = null
+            var apiToken: String? = null
+            for (part in query.split("&")) {
+                val kv = part.split("=", limit = 2)
+                if (kv.size == 2) {
+                    val key = kv[0].lowercase()
+                    val decoded = runCatching {
+                        java.net.URLDecoder.decode(kv[1], "UTF-8")
+                    }.getOrDefault(kv[1]).trim()
+                    when (key) {
+                        "master", "host" -> if (decoded.isNotEmpty()) master = decoded
+                        "rpc" -> rpcPort = decoded.toIntOrNull()?.takeIf { it in 1..65535 }
+                        "secret", "token" -> if (decoded.isNotEmpty()) secret = decoded
+                        "code" -> if (decoded.isNotEmpty()) pairingCode = decoded
+                        "apitoken", "api_token" -> if (decoded.isNotEmpty()) apiToken = decoded
+                    }
+                }
+            }
+            val isUsb = master.startsWith("127.0.0.1") || master.startsWith("localhost")
+            return QrPairingDetails(
+                scheme = scheme,
+                masterAddr = master,
+                rpcPort = rpcPort,
+                secret = secret,
+                pairingCode = pairingCode,
+                apiToken = apiToken,
+                isUsb = isUsb
+            )
+        }
+
+        fun redeemSingleUsePairingCode(masterAddr: String, code: String): ClaimedPairingResult {
+            val host = masterAddr.substringBefore(":").ifBlank { "127.0.0.1" }
+            val port = masterAddr.substringAfter(":", "3000").toIntOrNull() ?: 3000
+            val url = "http://$host:$port/api/pairing/claim"
+            return runCatching {
+                val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 3000
+                    readTimeout = 5000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Accept", "application/json")
+                }
+                try {
+                    val bodyBytes = org.json.JSONObject().apply {
+                        put("code", code)
+                    }.toString().toByteArray(StandardCharsets.UTF_8)
+                    conn.outputStream.use { it.write(bodyBytes) }
+                    val codeStatus = conn.responseCode
+                    val stream = if (codeStatus in 200..299) conn.inputStream else conn.errorStream
+                    val rawBody = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    val json = runCatching { org.json.JSONObject(rawBody) }.getOrNull()
+                    if (codeStatus in 200..299 && json?.optBoolean("ok", false) == true) {
+                        ClaimedPairingResult(
+                            ok = true,
+                            endpoint = json.optString("endpoint", "").takeIf { it.isNotBlank() },
+                            rpcPort = json.optInt("rpcPort", 0).takeIf { it in 1..65535 },
+                            apiToken = json.optString("apiToken", "").takeIf { it.isNotBlank() && it != "null" },
+                            clusterSecret = json.optString("clusterSecret", "").takeIf { it.isNotBlank() && it != "null" },
+                            httpStatus = codeStatus,
+                            error = null
+                        )
+                    } else {
+                        ClaimedPairingResult(
+                            ok = false,
+                            endpoint = null,
+                            rpcPort = null,
+                            apiToken = null,
+                            clusterSecret = null,
+                            httpStatus = codeStatus,
+                            error = json?.optString("error", "HTTP $codeStatus") ?: "HTTP $codeStatus"
+                        )
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrElse { err ->
+                ClaimedPairingResult(
+                    ok = false,
+                    endpoint = null,
+                    rpcPort = null,
+                    apiToken = null,
+                    clusterSecret = null,
+                    httpStatus = 0,
+                    error = err.message ?: "Pairing claim network failure"
+                )
+            }
+        }
+
         /**
-         * Parses a QR pairing string (`clusterd://pair?master=192.168.1.10:8080&rpc=50052&secret=xyz`
-         * or a raw `IP:Port`) into `(masterAddress, secret, usbLoopbackOnly)`.
+         * Parses a QR pairing string (`clusterd://pair?master=192.168.1.10:3000&code=xyz`,
+         * `silica://pair?master=...&code=...`, or a raw `IP:Port`) into
+         * `(masterAddress, secret, usbLoopbackOnly)`.
          */
         fun parseQrPairingPayload(raw: String): Triple<String, String, Boolean>? {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return null
-            if (trimmed.startsWith("clusterd://", ignoreCase = true)) {
-                val query = trimmed.substringAfter("?", "")
-                var master = "127.0.0.1:3000"
-                var secret = "clusterd-default-hmac-key"
-                for (part in query.split("&")) {
-                    val kv = part.split("=", limit = 2)
-                    if (kv.size == 2) {
-                        when (kv[0].lowercase()) {
-                            "master", "host" -> master = kv[1]
-                            "secret", "token" -> secret = kv[1]
-                        }
-                    }
-                }
-                val isUsb = master.startsWith("127.0.0.1") || master.startsWith("localhost")
-                return Triple(master, secret, isUsb)
+            val details = parseQrPairingDetails(trimmed)
+            if (details != null) {
+                return Triple(
+                    details.masterAddr,
+                    details.secret ?: "clusterd-default-hmac-key",
+                    details.isUsb
+                )
             }
             // Fallback for plain IP or IP:Port entered or scanned
             val hostPort = if (trimmed.contains(":")) trimmed else "$trimmed:3000"
@@ -796,16 +1145,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
 
         fun parseQrApiToken(raw: String): String? {
-            val trimmed = raw.trim()
-            if (!trimmed.startsWith("clusterd://", ignoreCase = true)) return null
-            val query = trimmed.substringAfter("?", "")
-            for (part in query.split("&")) {
-                val kv = part.split("=", limit = 2)
-                if (kv.size == 2 && (kv[0].equals("apiToken", ignoreCase = true) || kv[0].equals("api_token", ignoreCase = true))) {
-                    return kv[1].trim().takeIf { it.isNotEmpty() }
-                }
-            }
-            return null
+            return parseQrPairingDetails(raw)?.apiToken
         }
 
         /**
@@ -983,6 +1323,7 @@ class RpcService : Service(), ComponentCallbacks2 {
     private var monitorJob: Job? = null
     private var pipelineInitJob: Job? = null
     private var rpcServerJob: Job? = null
+    private var controlServerJob: Job? = null
     private var heartbeatJob: Job? = null
     @Volatile private var forceEmbeddedRpc: Boolean = false
     @Volatile private var rpcPortOverride: Int = 0
@@ -994,8 +1335,12 @@ class RpcService : Service(), ComponentCallbacks2 {
 
     private fun effectiveRpcPort(): Int =
         if (rpcPortOverride in 1..65535) rpcPortOverride else DEFAULT_RPC_PORT
+
+    private fun effectiveControlPort(): Int =
+        (effectiveRpcPort() + 2000).coerceAtMost(65535)
     private var nativeProcess: Process? = null
     private var serverSocket: ServerSocket? = null
+    @Volatile private var controlServerSocket: ServerSocket? = null
     private var lastPairedMasterHostPort: String? = null
     private var peakPausedTempCelsius: Float = 0f
     private var cooldownStartedEpochMs: Long = 0L
@@ -1171,31 +1516,73 @@ class RpcService : Service(), ComponentCallbacks2 {
             }
             ACTION_PAIR_QR_URI -> {
                 val rawQr = intent.getStringExtra(EXTRA_QR_URI).orEmpty()
+                val details = parseQrPairingDetails(rawQr)
                 val parsed = parseQrPairingPayload(rawQr)
                 if (parsed != null) {
-                    pairedApiToken = parseQrApiToken(rawQr) ?: pairedApiToken
-                    val (masterAddr, secret, isUsb) = parsed
-                    lastPairedMasterHostPort = masterAddr
-                    savePairingPrefs(masterAddr, pairedApiToken, isUsb)
-                    _telemetry.update {
-                        it.copy(
-                            pairedMasterAddress = masterAddr,
-                            clusterSecret = secret,
-                            usbLoopbackOnly = isUsb,
-                            bindAddress = "0.0.0.0:${effectiveRpcPort()}",
-                            pairingQrPayload = "clusterd://pair?master=$masterAddr&rpc=${effectiveRpcPort()}&secret=$secret"
-                        )
-                    }
-                    appendLog("Paired via QR with Master $masterAddr (${if (isUsb) "USB Loopback" else "Wi-Fi LAN"})")
-                    startForegroundSafely()
-                    startWorkerPipeline(usbOnly = isUsb, clusterSecret = secret)
-                    serviceScope.launch {
-                        // Allow TCP listener to bind before notifying Master so Master's
-                        // immediate handshake probe succeeds without ECONNREFUSED.
-                        delay(200L)
-                        lastPairedMasterHostPort = masterAddr
-                        notifyMasterViaUdpOrHttp(masterAddr, isUsb)
-                        startMasterHeartbeatLoop(masterAddr, isUsb)
+                    val (initialMasterAddr, initialSecret, initialIsUsb) = parsed
+                    val pairingCode = details?.pairingCode
+                    if (pairingCode != null) {
+                        startForegroundSafely()
+                        serviceScope.launch {
+                            appendLog("Claiming single-use pairing code against $initialMasterAddr...")
+                            val claim = withContext(Dispatchers.IO) {
+                                redeemSingleUsePairingCode(initialMasterAddr, pairingCode)
+                            }
+                            if (!claim.ok) {
+                                appendLog("Pairing claim rejected (${claim.httpStatus}): ${claim.error ?: "unknown error"}")
+                                _telemetry.update {
+                                    it.copy(
+                                        pairedMasterAddress = "Pairing Rejected (${claim.httpStatus})",
+                                        isScanningMaster = false
+                                    )
+                                }
+                                return@launch
+                            }
+                            val resolvedMaster = claim.endpoint ?: initialMasterAddr
+                            val resolvedUsb = resolvedMaster.startsWith("127.0.0.1") || resolvedMaster.startsWith("localhost")
+                            val resolvedSecret = claim.clusterSecret ?: details.secret ?: _telemetry.value.clusterSecret
+                            pairedApiToken = claim.apiToken ?: parseQrApiToken(rawQr) ?: pairedApiToken
+                            lastPairedMasterHostPort = resolvedMaster
+                            savePairingPrefs(resolvedMaster, pairedApiToken, resolvedUsb)
+                            _telemetry.update {
+                                it.copy(
+                                    pairedMasterAddress = resolvedMaster,
+                                    clusterSecret = resolvedSecret,
+                                    usbLoopbackOnly = resolvedUsb,
+                                    bindAddress = "0.0.0.0:${effectiveRpcPort()}",
+                                    pairingQrPayload = "clusterd://pair?master=$resolvedMaster&rpc=${effectiveRpcPort()}"
+                                )
+                            }
+                            appendLog("Redeemed single-use QR pairing with Master $resolvedMaster (${if (resolvedUsb) "USB Loopback" else "Wi-Fi LAN"})")
+                            startWorkerPipeline(usbOnly = resolvedUsb, clusterSecret = resolvedSecret)
+                            delay(200L)
+                            notifyMasterViaUdpOrHttp(resolvedMaster, resolvedUsb)
+                            startMasterHeartbeatLoop(resolvedMaster, resolvedUsb)
+                        }
+                    } else {
+                        pairedApiToken = parseQrApiToken(rawQr) ?: pairedApiToken
+                        lastPairedMasterHostPort = initialMasterAddr
+                        savePairingPrefs(initialMasterAddr, pairedApiToken, initialIsUsb)
+                        _telemetry.update {
+                            it.copy(
+                                pairedMasterAddress = initialMasterAddr,
+                                clusterSecret = initialSecret,
+                                usbLoopbackOnly = initialIsUsb,
+                                bindAddress = "0.0.0.0:${effectiveRpcPort()}",
+                                pairingQrPayload = "clusterd://pair?master=$initialMasterAddr&rpc=${effectiveRpcPort()}"
+                            )
+                        }
+                        appendLog("Paired via QR with Master $initialMasterAddr (${if (initialIsUsb) "USB Loopback" else "Wi-Fi LAN"})")
+                        startForegroundSafely()
+                        startWorkerPipeline(usbOnly = initialIsUsb, clusterSecret = initialSecret)
+                        serviceScope.launch {
+                            // Allow TCP listener to bind before notifying Master so Master's
+                            // immediate handshake probe succeeds without ECONNREFUSED.
+                            delay(200L)
+                            lastPairedMasterHostPort = initialMasterAddr
+                            notifyMasterViaUdpOrHttp(initialMasterAddr, initialIsUsb)
+                            startMasterHeartbeatLoop(initialMasterAddr, initialIsUsb)
+                        }
                     }
                 } else {
                     appendLog("Invalid QR pairing code: $rawQr")
@@ -1333,9 +1720,210 @@ class RpcService : Service(), ComponentCallbacks2 {
             )
 
             // Stage 2: Launch native RPC server with verified Vulkan 1.1+ / FP16 or immediate multi-threaded ARM NEON fallback.
+            startWorkerControlServer(usbOnly)
             launchNativeOrEmbeddedRpcServer(usbOnly, clusterSecret, preProbedStartup = startupProbe)
             startSafetyTelemetryMonitor()
         }
+    }
+
+    private fun startWorkerControlServer(usbOnly: Boolean) {
+        controlServerJob?.cancel()
+        runCatching { controlServerSocket?.close() }
+        controlServerSocket = null
+        val port = effectiveControlPort()
+        val bindHost = if (usbOnly) "127.0.0.1" else "0.0.0.0"
+        controlServerJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val sock = ServerSocket()
+                sock.reuseAddress = true
+                sock.bind(InetSocketAddress(bindHost, port))
+                controlServerSocket = sock
+                appendLog("[worker-ctrl] Control HTTP listener active on $bindHost:$port")
+                while (isActive) {
+                    val client = sock.accept()
+                    serviceScope.launch(Dispatchers.IO) {
+                        handleWorkerControlConnection(client, port)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleWorkerControlConnection(client: Socket, ctrlPort: Int) {
+        runCatching {
+            client.use { sock ->
+                sock.soTimeout = 3000
+                val input = sock.getInputStream()
+                val reader = java.io.BufferedInputStream(input)
+                val headerBytes = java.io.ByteArrayOutputStream()
+                var b = reader.read()
+                while (b != -1) {
+                    headerBytes.write(b)
+                    val arr = headerBytes.toByteArray()
+                    val len = arr.size
+                    if (len >= 4 &&
+                        arr[len - 4] == '\r'.code.toByte() &&
+                        arr[len - 3] == '\n'.code.toByte() &&
+                        arr[len - 2] == '\r'.code.toByte() &&
+                        arr[len - 1] == '\n'.code.toByte()
+                    ) {
+                        break
+                    }
+                    if (len > 16384) break
+                    b = reader.read()
+                }
+                val rawHeader = headerBytes.toString(StandardCharsets.UTF_8.name())
+                val lines = rawHeader.split("\r\n")
+                val reqParts = lines.firstOrNull()?.split(" ") ?: emptyList()
+                val method = reqParts.getOrNull(0)?.uppercase() ?: "GET"
+                val path = reqParts.getOrNull(1)?.substringBefore("?") ?: "/"
+                val headers = mutableMapOf<String, String>()
+                lines.drop(1).forEach { line ->
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                    }
+                }
+                val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 65536) ?: 0
+                val bodyBytes = ByteArray(contentLength)
+                var readTotal = 0
+                while (readTotal < contentLength) {
+                    val r = reader.read(bodyBytes, readTotal, contentLength - readTotal)
+                    if (r <= 0) break
+                    readTotal += r
+                }
+                val bodyText = if (readTotal > 0) String(bodyBytes, 0, readTotal, StandardCharsets.UTF_8) else ""
+
+                val expectedToken = pairedApiToken?.takeIf { it.isNotBlank() }
+                if (expectedToken != null) {
+                    val auth = headers["authorization"]?.removePrefix("Bearer ")?.trim()
+                    if (auth != expectedToken) {
+                        writeHttpJsonResponse(
+                            sock.getOutputStream(),
+                            401,
+                            org.json.JSONObject().apply {
+                                put("ok", false)
+                                put("error", "Unauthorized worker control request")
+                            }.toString()
+                        )
+                        return
+                    }
+                }
+
+                val curTel = _telemetry.value
+                val cacheStats = TensorCacheManager.getStats(applicationContext, enabled = true)
+                val diskMb = cacheStats.cachedBytes / (1024.0 * 1024.0)
+                val nativeReady = (nativeProcess?.isAlive == true) && ggmlRpcOpcodeReady && !forceEmbeddedRpc
+                val safeCapMb = curTel.safeCapMb.toDouble()
+                val reqJson = runCatching {
+                    if (bodyText.isNotBlank()) org.json.JSONObject(bodyText) else org.json.JSONObject()
+                }.getOrDefault(org.json.JSONObject())
+
+                val (statusCode, respJson) = when {
+                    method == "GET" && path == "/worker/status" -> {
+                        val ls = WorkerLoadController.snapshot()
+                        200 to org.json.JSONObject().apply {
+                            put("ok", true)
+                            put("nodeId", buildDeviceWorkerId())
+                            put("controlPort", ctrlPort)
+                            put("loadState", WorkerLoadController.toJson(ls))
+                        }
+                    }
+                    method == "POST" && path == "/worker/prepare" -> {
+                        val res = WorkerLoadController.prepare(
+                            assignmentEpoch = reqJson.optLong("assignmentEpoch", 1L),
+                            modelFingerprint = reqJson.optString("modelFingerprint", ""),
+                            engineFingerprint = reqJson.optString("engineFingerprint", ""),
+                            modelId = reqJson.optString("modelId", ""),
+                            layerStart = reqJson.optInt("layerStart", -1),
+                            layerEnd = reqJson.optInt("layerEnd", -1),
+                            assignedLayers = reqJson.optInt("assignedLayers", 0),
+                            expectedMb = reqJson.optDouble("expectedMb", 0.0),
+                            safeCapMb = safeCapMb,
+                            diskCacheMb = diskMb
+                        )
+                        res.httpStatus to org.json.JSONObject().apply {
+                            put("ok", res.ok)
+                            put("nodeId", buildDeviceWorkerId())
+                            put("controlPort", ctrlPort)
+                            if (res.errorCode != null) put("errorCode", res.errorCode)
+                            if (res.errorDetail != null) put("error", res.errorDetail)
+                            put("loadState", WorkerLoadController.toJson(res.loadState))
+                        }
+                    }
+                    method == "POST" && path == "/worker/load" -> {
+                        val res = WorkerLoadController.load(
+                            assignmentEpoch = reqJson.optLong("assignmentEpoch", 1L),
+                            modelFingerprint = reqJson.optString("modelFingerprint", ""),
+                            engineFingerprint = reqJson.optString("engineFingerprint", ""),
+                            modelId = reqJson.optString("modelId", ""),
+                            layerStart = reqJson.optInt("layerStart", -1),
+                            layerEnd = reqJson.optInt("layerEnd", -1),
+                            assignedLayers = reqJson.optInt("assignedLayers", 0),
+                            expectedMb = reqJson.optDouble("expectedMb", 0.0),
+                            safeCapMb = safeCapMb,
+                            nativeRpcReady = nativeReady,
+                            diskCacheMb = diskMb
+                        )
+                        if (res.ok) {
+                            syncAssignedLayersFromMaster(
+                                layers = res.loadState.assignedLayers,
+                                layerStart = res.loadState.layerStart,
+                                layerEnd = res.loadState.layerEnd,
+                                allocatedMb = res.loadState.residentShardMb.toLong()
+                            )
+                            lastAppliedAssignmentEpoch = res.loadState.assignmentEpoch
+                        }
+                        res.httpStatus to org.json.JSONObject().apply {
+                            put("ok", res.ok)
+                            put("nodeId", buildDeviceWorkerId())
+                            put("controlPort", ctrlPort)
+                            if (res.errorCode != null) put("errorCode", res.errorCode)
+                            if (res.errorDetail != null) put("error", res.errorDetail)
+                            put("loadState", WorkerLoadController.toJson(res.loadState))
+                        }
+                    }
+                    method == "POST" && path == "/worker/unload" -> {
+                        val reason = reqJson.optString("reason", "master_unload").takeIf { it.isNotBlank() }
+                        val ls = WorkerLoadController.unload(reason = reason, nativeRpcReady = nativeReady)
+                        lastResidency = null
+                        syncAssignedLayersFromMaster(layers = 0, layerStart = -1, layerEnd = -1, allocatedMb = 0L)
+                        200 to org.json.JSONObject().apply {
+                            put("ok", true)
+                            put("nodeId", buildDeviceWorkerId())
+                            put("controlPort", ctrlPort)
+                            put("loadState", WorkerLoadController.toJson(ls))
+                        }
+                    }
+                    else -> {
+                        404 to org.json.JSONObject().apply {
+                            put("ok", false)
+                            put("error", "Unknown worker control endpoint: $method $path")
+                        }
+                    }
+                }
+                writeHttpJsonResponse(sock.getOutputStream(), statusCode, respJson.toString())
+            }
+        }
+    }
+
+    private fun writeHttpJsonResponse(out: OutputStream, status: Int, body: String) {
+        val statusText = when (status) {
+            200 -> "OK"
+            401 -> "Unauthorized"
+            404 -> "Not Found"
+            422 -> "Unprocessable Entity"
+            503 -> "Service Unavailable"
+            else -> "Error"
+        }
+        val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
+        val header = "HTTP/1.1 $status $statusText\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: ${bodyBytes.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(header.toByteArray(StandardCharsets.US_ASCII))
+        out.write(bodyBytes)
+        out.flush()
     }
 
     private fun isPortFree(port: Int): Boolean {
@@ -1392,7 +1980,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         it.copy(
                             bindAddress = "$hostIp:$chosenPort",
                             workerState = if (usbOnly) WorkerRunState.RUNNING_USB else WorkerRunState.RUNNING_WIFI,
-                            pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort&secret=${it.clusterSecret}"
+                            pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort"
                         )
                     }
                     updateNotification()
@@ -1411,7 +1999,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         _telemetry.update {
                             it.copy(
                                 bindAddress = "$hostIp:$chosenPort",
-                                pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort&secret=${it.clusterSecret}"
+                                pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort"
                             )
                         }
                     } else {
@@ -1658,7 +2246,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 thermalPressureScore = loadDecision.thermalPressureScore,
                                 ramPressureScore = loadDecision.ramPressureScore,
                                 loadBalancerReason = loadDecision.reason,
-                                pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort&secret=${it.clusterSecret}"
+                                pairingQrPayload = "clusterd://pair?master=${it.pairedMasterAddress.substringAfter("http://").substringBefore(" ")}&rpc=$chosenPort"
                             )
                         }
                         updateNotification()
@@ -2057,6 +2645,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             )
                         }
                         pauseNativeCompute()
+                        WorkerLoadController.unload(reason = "thermal_shed", nativeRpcReady = false)
                         triggerImmediateMasterSync = true
                     } else {
                         val desiredThrottle = if (decision.loadAllocationScale < 0.99f ||
@@ -2388,7 +2977,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         clusterSecret = discoveredSecret,
                         usbLoopbackOnly = useUsb,
                         bindAddress = "0.0.0.0:${effectiveRpcPort()}",
-                        pairingQrPayload = "clusterd://pair?master=$master&rpc=${effectiveRpcPort()}&secret=$discoveredSecret"
+                        pairingQrPayload = "clusterd://pair?master=$master&rpc=${effectiveRpcPort()}"
                     )
                 }
                 appendLog("Auto-Detected Master at $master! Binding TCP :${effectiveRpcPort()} before registering.")
@@ -2688,7 +3277,24 @@ class RpcService : Service(), ComponentCallbacks2 {
                     put("cacheHits", cacheStats.hitCount)
                     put("cacheStatus", cacheStats.statusLabel)
                     put("assignmentEpochAck", lastAppliedAssignmentEpoch)
-                    put("cacheCapability", if (isNativeRpcRunning) "resident_rpc" else "manifest_only")
+                    put("cacheCapability", if (nativeRpcOpcodeReady) "resident_rpc" else "manifest_only")
+                    val ctrlPort = if (controlServerSocket != null && controlServerSocket?.isClosed == false) {
+                        effectiveControlPort()
+                    } else {
+                        0
+                    }
+                    if (ctrlPort in 1..65535) {
+                        put("controlPort", ctrlPort)
+                    }
+                    val diskMb = cacheStats.cachedBytes / (1024.0 * 1024.0)
+                    val curLs = WorkerLoadController.recordDiskManifest(
+                        modelId = lastResidency?.modelHash ?: "",
+                        layerStart = lastResidency?.layerStart ?: -1,
+                        layerEnd = lastResidency?.layerEnd ?: -1,
+                        diskCacheMb = diskMb,
+                        nativeRpcReady = nativeRpcOpcodeReady
+                    )
+                    put("loadState", WorkerLoadController.toJson(curLs))
                     lastResidency?.let { residency ->
                         put("cachedLayerStart", residency.layerStart)
                         put("cachedLayerEnd", residency.layerEnd)
@@ -2890,14 +3496,19 @@ class RpcService : Service(), ComponentCallbacks2 {
         heartbeatJob = null
         monitorJob?.cancel()
         rpcServerJob?.cancel()
+        controlServerJob?.cancel()
+        controlServerJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        runCatching { controlServerSocket?.close() }
+        controlServerSocket = null
         runCatching { nativeProcess?.destroyForcibly() }
         nativeProcess = null
         runCatching { secondaryCpuProcess?.destroyForcibly() }
         secondaryCpuProcess = null
         secondaryCpuGgmlPort = 0
         secondaryCpuSafeCapMb = 0L
+        WorkerLoadController.unload(reason = reason, nativeRpcReady = false)
         unregisterFromMasterAsync()
         System.gc()
 

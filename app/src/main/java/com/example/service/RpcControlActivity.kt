@@ -26,7 +26,7 @@ class RpcControlActivity : Activity() {
             if (raw.length > MAX_QR_URI_LENGTH) return false
             if (raw.any { it.code < 0x20 || it.code == 0x7F }) return false
             val scheme = Uri.parse(raw).scheme?.lowercase()
-            return scheme == "silica"
+            return scheme == "silica" || scheme == "clusterd"
         }
 
         internal fun isValidClusterSecret(raw: String): Boolean {
@@ -61,7 +61,7 @@ class RpcControlActivity : Activity() {
 
         val rawQrUri = incoming.getStringExtra(RpcService.EXTRA_QR_URI)?.takeIf { it.isNotBlank() }
         if (rawQrUri != null && !isValidQrUri(rawQrUri)) {
-            Log.w(TAG, "Rejected invalid extra_qr_uri (must be silica:// URI <= $MAX_QR_URI_LENGTH chars)")
+            Log.w(TAG, "Rejected invalid extra_qr_uri (must be clusterd:// or silica:// URI <= $MAX_QR_URI_LENGTH chars)")
             finish()
             return
         }

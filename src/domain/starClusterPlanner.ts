@@ -3,6 +3,8 @@ import {
   BackendTuningConfig,
   ClusterMode,
   ClusterTierCode,
+  CompatibilityIssue,
+  CompatibilityReport,
   ConnectedDeviceInfo,
   DEFAULT_THERMAL_LIMITS,
   FitVerdict,
@@ -650,6 +652,7 @@ export function planStarCluster(
       tuningFlags: [],
       sharePct: 0,
       pruned: false,
+      bandwidthMeasured: n.bandwidthMeasured ?? (n.role === 'Master'),
       statusNote: !n.isConnected
         ? n.statusNote || 'Offline'
         : thermalStatus.state === 'EMERGENCY_OFFLOAD'
@@ -1374,12 +1377,75 @@ export function planStarCluster(
     cliArgs.push('--draft-max', String(effectiveConfig.draftMaxTokens ?? 8));
   }
 
-  return {
+  const computePlanHash = (input: string): string => {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < input.length; i++) {
+      const code = input.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= code + ((i << 5) ^ (h2 >>> 2));
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  };
+
+  const modelFingerprint = computePlanHash(
+    [
+      model.id,
+      model.localPath ?? '',
+      model.layers,
+      Math.round(model.sizeMb),
+      model.quant,
+      model.architecture,
+      model.vocabHash ?? '',
+      effectiveMmproj ?? '',
+    ].join('|')
+  );
+  const engineFingerprint = computePlanHash(
+    [
+      effectiveConfig.contextLength,
+      effectiveConfig.kvCacheQuant,
+      effectiveConfig.enableFlashAttn,
+      effectiveConfig.moeCpuOffload,
+      effectiveConfig.gpuOffloadLayers ?? 'auto',
+      effectiveConfig.threads ?? effectiveThreads,
+      effectiveBatch,
+      effectiveUbatch,
+      useNoMmap,
+    ].join('|')
+  );
+  const topologyFingerprint = computePlanHash(
+    evaluated
+      .map((n) => `${n.nodeId}:${n.ip}:${n.rpcPort ?? 0}:${n.pruned ? 'P' : 'A'}:${n.layerStart}-${n.layerEnd}:${Math.round(n.effectiveCapMb)}`)
+      .join(';')
+  );
+
+  const overflowMb = Math.max(0, Math.round(neededMb - totalSafePoolMb));
+  const fitsSafely = unassignedLayers === 0 && totalSafePoolMb >= neededMb;
+  const doesNotFitReason = fitsSafely
+    ? null
+    : unassignedLayers > 0
+      ? `Insufficient safe cluster memory: ${unassignedLayers}/${totalLayers} layers unassigned (${overflowMb} MB deficit)`
+      : `Cluster safe memory (${Math.round(totalSafePoolMb)} MB) below total requirement (${Math.round(neededMb)} MB; ${overflowMb} MB deficit)`;
+
+  const draftPlan: StarClusterPlan = {
     tierCode,
     tierLabel,
     masterId: masterNode?.label ?? 'Local Master',
     fitVerdict,
     fitsInMemory,
+    fitsSafely,
+    doesNotFitReason,
+    overflowMb,
+    degradedFallback: false,
+    degradedReason: null,
+    modelFingerprint,
+    engineFingerprint,
+    topologyFingerprint,
+    assignmentEpoch: 0,
+    workerEndpoints: workerRpcs,
+    invariantErrors: [],
     unassignedLayers,
     totalSafePoolMb,
     totalVramPoolMb,
@@ -1410,4 +1476,200 @@ export function planStarCluster(
     cliArgs,
     emaLearnedRuns: learned?.runs ?? 0,
   };
+  draftPlan.invariantErrors = validatePlanInvariants(draftPlan, totalLayers);
+  if (draftPlan.invariantErrors.length > 0) {
+    draftPlan.fitsSafely = false;
+    draftPlan.fitVerdict = 'Does Not Fit';
+    draftPlan.doesNotFitReason =
+      draftPlan.doesNotFitReason ?? draftPlan.invariantErrors.join('; ');
+  }
+  draftPlan.compatibility = validateModelNodeCompatibility(model, evaluated, effectiveConfig, draftPlan);
+  return draftPlan;
+}
+
+export function validateModelNodeCompatibility(
+  model: GgufModelPreset,
+  nodes: StarClusterNode[],
+  config: BackendTuningConfig,
+  plan?: StarClusterPlan | null,
+  opts?: { mmprojExists?: boolean }
+): CompatibilityReport {
+  const blockers: CompatibilityIssue[] = [];
+  const warnings: CompatibilityIssue[] = [];
+
+  if (!Number.isFinite(model.layers) || model.layers <= 0) {
+    blockers.push({
+      code: 'INVALID_LAYER_COUNT',
+      severity: 'blocker',
+      title: 'Invalid model layer count',
+      detail: `Model "${model.name}" declares ${model.layers} layers; at least 1 transformer layer is required.`,
+      nodeId: null,
+    });
+  }
+
+  if (config.contextLength <= 0) {
+    blockers.push({
+      code: 'INVALID_CONTEXT',
+      severity: 'blocker',
+      title: 'Invalid context window',
+      detail: `Requested context length (${config.contextLength}) must be greater than 0.`,
+      nodeId: null,
+    });
+  }
+
+  if (opts?.mmprojExists === false) {
+    blockers.push({
+      code: 'MMPROJ_NOT_FOUND',
+      severity: 'blocker',
+      title: 'Missing multimodal projector file',
+      detail: `Configured mmproj file "${model.mmprojPath || config.mmprojPath || ''}" does not exist on disk.`,
+      nodeId: 'master-host',
+    });
+  }
+
+  if (model.quant.toUpperCase().startsWith('TQ') && config.enableFlashAttn) {
+    blockers.push({
+      code: 'TERNARY_FLASH_ATTN',
+      severity: 'blocker',
+      title: 'Ternary quant incompatible with FlashAttention',
+      detail: `Quantization ${model.quant} cannot run with FlashAttention enabled (-fa on). Disable FlashAttention before loading.`,
+      nodeId: 'master-host',
+    });
+  }
+
+  const master = nodes.find((n) => n.role === 'Master') ?? nodes[0];
+  const masterVramTotal = master ? (master.vramTotalMb ?? master.vramFreeMb) : 0;
+  const gpuOffloadRequested = config.gpuOffloadLayers === null || config.gpuOffloadLayers === undefined || config.gpuOffloadLayers > 0;
+  if (
+    model.architecture === 'MoE' &&
+    masterVramTotal > 0 &&
+    masterVramTotal <= 4300 &&
+    !config.moeCpuOffload &&
+    gpuOffloadRequested &&
+    (model.expertCount ?? 0) >= 32 &&
+    model.sizeMb >= 9000
+  ) {
+    blockers.push({
+      code: 'LEGACY_VULKAN_MOE_OFFLOAD',
+      severity: 'blocker',
+      title: '4 GB GPU requires MoE expert CPU offload',
+      detail: `Large MoE (${model.sizeMb} MB, ${model.expertCount ?? 64} experts) on <=4 GB VRAM without moeCpuOffload risks Vulkan allocation failure.`,
+      nodeId: master?.nodeId ?? 'master-host',
+    });
+  }
+
+  if (plan?.invariantErrors && plan.invariantErrors.length > 0) {
+    blockers.push({
+      code: 'INVARIANT_VIOLATION',
+      severity: 'blocker',
+      title: 'Placement safety invariant failed',
+      detail: plan.invariantErrors.join('; '),
+      nodeId: null,
+    });
+  }
+
+  const workers = nodes.filter((n) => n.role === 'Worker' && n.isConnected);
+  for (const worker of workers) {
+    if (worker.rpcNativeReady === false) {
+      warnings.push({
+        code: 'WORKERS_NOT_NATIVE_READY',
+        severity: 'warning',
+        title: 'Handshake-only worker skipped for compute',
+        detail: `${worker.label} verified TCP/HMAC handshake but lacks native ggml RPC opcode support.`,
+        nodeId: worker.nodeId,
+      });
+    }
+    if (worker.bandwidthMeasured === false) {
+      warnings.push({
+        code: 'ESTIMATED_LINK_BANDWIDTH',
+        severity: 'warning',
+        title: 'Estimated link bandwidth in use',
+        detail: `${worker.label} link throughput (${Math.round(worker.bandwidthMbps ?? 0)} Mbps) is estimated from transport (${worker.linkType}) rather than live BWPR echo.`,
+        nodeId: worker.nodeId,
+      });
+    }
+  }
+
+  for (const planned of plan?.nodes ?? []) {
+    if (planned.thermalStatus && planned.thermalStatus.state !== 'COOL') {
+      warnings.push({
+        code: 'THERMAL_THROTTLE_ACTIVE',
+        severity: 'warning',
+        title: 'Thermal throttling active',
+        detail: `${planned.label} is in ${planned.thermalStatus.state} (${planned.tempC.toFixed(1)}°C).`,
+        nodeId: planned.nodeId,
+      });
+    }
+  }
+
+  return {
+    compatible: blockers.length === 0,
+    blockers,
+    warnings,
+    checkedAtMs: Date.now(),
+  };
+}
+
+export function validatePlanInvariants(plan: StarClusterPlan, totalLayers: number): string[] {
+  const errors: string[] = [];
+  const layerCount = Math.max(0, Math.round(totalLayers));
+  if (layerCount === 0) {
+    return ['Model must declare at least 1 layer'];
+  }
+  const covered = new Array<number>(layerCount).fill(0);
+  const activeEndpoints = new Set<string>();
+
+  for (const node of plan.nodes) {
+    if (node.allocatedLayers <= 0) {
+      continue;
+    }
+    if (node.pruned) {
+      errors.push(`Pruned node ${node.nodeId} cannot own ${node.allocatedLayers} layers`);
+    }
+    if (node.role === 'Worker') {
+      if (node.rpcNativeReady === false) {
+        errors.push(`Worker ${node.nodeId} owns layers without native RPC readiness`);
+      }
+      const cap = node.safeRamMb + node.safeVramMb;
+      if (node.allocatedMb > cap + 1) {
+        errors.push(`Worker ${node.nodeId} exceeds safe cap (${node.allocatedMb} MB > ${cap} MB)`);
+      }
+      const ep = `${node.ip || '127.0.0.1'}:${node.rpcPort || 50055}`;
+      if (activeEndpoints.has(ep)) {
+        errors.push(`Duplicate active worker RPC endpoint ${ep}`);
+      }
+      activeEndpoints.add(ep);
+    } else if (plan.fitsSafely) {
+      const cap = node.safeRamMb + node.safeVramMb;
+      if (node.allocatedMb > cap + 1) {
+        errors.push(`Master ${node.nodeId} exceeds safe cap (${node.allocatedMb} MB > ${cap} MB)`);
+      }
+    }
+
+    if (node.layerEnd < node.layerStart || node.layerEnd - node.layerStart + 1 !== node.allocatedLayers) {
+      errors.push(
+        `Non-contiguous layer span on ${node.nodeId} (${node.layerStart}..${node.layerEnd}, count=${node.allocatedLayers})`
+      );
+      continue;
+    }
+    if (node.layerStart < 0 || node.layerEnd >= layerCount) {
+      errors.push(`Out-of-range layers on ${node.nodeId} (${node.layerStart}..${node.layerEnd})`);
+      continue;
+    }
+    for (let l = node.layerStart; l <= node.layerEnd; l++) {
+      covered[l] += 1;
+    }
+  }
+
+  for (let l = 0; l < layerCount; l++) {
+    if (covered[l] > 1) {
+      errors.push(`Layer ${l} double-assigned (${covered[l]}x)`);
+      break;
+    }
+    if ((plan.fitsSafely ?? true) && (plan.unassignedLayers ?? 0) === 0 && covered[l] === 0) {
+      errors.push(`Layer ${l} unassigned while fitsSafely is true`);
+      break;
+    }
+  }
+  return errors;
 }

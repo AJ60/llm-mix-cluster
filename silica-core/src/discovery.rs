@@ -4,7 +4,7 @@
 //! - Strict Live-Only invariant: workers appear ONLINE only after verified TCP + 32-byte
 //!   GGUF/RPC v9/v1.0.0 handshake AND an active heartbeat (< 30s TTL).
 
-use crate::planner::{LinkTransport, LiveNodeInput, NodeOs};
+use crate::planner::{LinkTransport, LiveNodeInput, NodeOs, WorkerLoadState};
 use crate::protocol::{
     is_handshake_debug_enabled, probe_worker_bandwidth, probe_worker_handshake,
     probe_worker_link_quality,
@@ -114,6 +114,10 @@ pub struct WorkerRegisterRequest {
     pub secondary_cpu_rpc_port: Option<u16>,
     #[serde(alias = "secondaryCpuSafeCapMb", default)]
     pub secondary_cpu_safe_cap_mb: Option<f64>,
+    #[serde(alias = "controlPort", default)]
+    pub control_port: Option<u16>,
+    #[serde(alias = "loadState", default)]
+    pub load_state: Option<WorkerLoadState>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +214,7 @@ impl WorkerRegistry {
                             if let Some(rec) = map.get_mut(&bg_worker_id) {
                                 if rec.node.ip == bg_ip && rec.node.rpc_port == port {
                                     rec.node.bandwidth_mbps = measured_mbps;
+                                    rec.node.bandwidth_measured = true;
                                     rec.last_bw_probe = Instant::now();
                                 }
                             }
@@ -403,6 +408,7 @@ impl WorkerRegistry {
                     _ => 220.0,
                 })
             },
+            bandwidth_measured: browser_worker || link.bandwidth_mbps > 0.0,
             pkt_loss_pct: link.pkt_loss_pct.max(reported_loss_pct),
             temp_c: req.temp_c.unwrap_or(34.0),
             thermal_headroom: req.thermal_headroom.unwrap_or(0.25),
@@ -430,6 +436,16 @@ impl WorkerRegistry {
                 None
             },
             secondary_cpu_safe_cap_mb: req.secondary_cpu_safe_cap_mb.unwrap_or(0.0).max(0.0),
+            negotiated_protocol: Some(
+                if browser_worker {
+                    "webgpu"
+                } else {
+                    frame.negotiated_protocol()
+                }
+                .to_string(),
+            ),
+            control_port: req.control_port.filter(|&p| p > 0),
+            load_state: req.load_state.clone(),
         };
 
         let worker_id = req.id.trim();
@@ -451,22 +467,43 @@ impl WorkerRegistry {
                 ));
             }
         }
+        let mut stored_node = node;
+        if stored_node.load_state.is_none() {
+            stored_node.load_state = map
+                .get(worker_id)
+                .and_then(|rec| rec.node.load_state.clone());
+        }
         map.insert(
             worker_id.to_string(),
             VerifiedWorkerRecord {
-                node: node.clone(),
+                node: stored_node.clone(),
                 backend_type: req.backend_type.filter(|s| !s.trim().is_empty()),
                 last_seen: Instant::now(),
                 last_bw_probe: bw_probe_ts,
             },
         );
-        Ok(node)
+        Ok(stored_node)
     }
 
     /// Immediately removes a worker (invoked by Android onDestroy/onTaskRemoved or Linux/Win SIGTERM).
     pub async fn unregister(&self, node_id: &str) -> bool {
         let mut map = self.inner.write().await;
         map.remove(node_id).is_some()
+    }
+
+    pub async fn get_worker(&self, node_id: &str) -> Option<LiveNodeInput> {
+        let map = self.inner.read().await;
+        map.get(node_id).map(|rec| rec.node.clone())
+    }
+
+    pub async fn set_worker_load_state(&self, node_id: &str, load_state: WorkerLoadState) -> bool {
+        let mut map = self.inner.write().await;
+        if let Some(rec) = map.get_mut(node_id) {
+            rec.node.load_state = Some(load_state);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns verified workers whose heartbeat age < WORKER_TTL_SECS (75s), evicting stale entries.

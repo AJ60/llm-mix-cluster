@@ -8,6 +8,55 @@ export type GgufArchitecture = 'MoE' | 'Ternary' | 'TurboQuant' | 'Looped' | 'De
 
 export type SpeculativeMode = 'off' | 'native_mtp' | 'prompt_lookup' | 'external_draft';
 
+export type NegotiatedProtocol = 'v11_hmac' | 'v10_legacy' | 'webgpu' | 'local_ipc';
+
+export type WorkerLoadPhase =
+  | 'idle'
+  | 'preparing'
+  | 'loading'
+  | 'verifying'
+  | 'ready'
+  | 'failed'
+  | 'unloading';
+
+export interface WorkerLoadState {
+  assignmentEpoch: number;
+  modelFingerprint: string;
+  engineFingerprint: string;
+  modelId: string;
+  phase: WorkerLoadPhase;
+  layerStart: number;
+  layerEnd: number;
+  assignedLayers: number;
+  residentShardMb: number;
+  diskCacheMb: number;
+  residentLayersVerified: boolean;
+  nativeRpcReady: boolean;
+  errorCode?: string | null;
+  errorDetail?: string | null;
+  updatedAtMs: number;
+}
+
+export interface WorkerControlRequest {
+  assignmentEpoch: number;
+  modelFingerprint: string;
+  engineFingerprint: string;
+  modelId: string;
+  layerStart: number;
+  layerEnd: number;
+  assignedLayers: number;
+  expectedMb: number;
+  useNoMmap?: boolean;
+  reason?: string;
+}
+
+export interface WorkerStatusResponse {
+  ok: boolean;
+  nodeId: string;
+  controlPort?: number | null;
+  loadState: WorkerLoadState;
+}
+
 export interface ConnectedDeviceInfo {
   id: string;
   model: string;
@@ -34,12 +83,33 @@ export interface ConnectedDeviceInfo {
   rpcPort?: number;
   lastHeartbeatMs?: number;
   handshakeVerified?: boolean;
+  negotiatedProtocol?: NegotiatedProtocol;
+  controlPort?: number | null;
+  loadState?: WorkerLoadState | null;
+  bandwidthMeasured?: boolean;
   rpcNativeReady?: boolean;
   vulkanSupported?: boolean;
   activeBackend?: string;
   isOnline?: boolean;
   isWorkerRunning?: boolean;
   workerStatus?: 'Running' | 'Not Installed' | 'Stopped' | 'Offline';
+}
+
+export type CompatibilitySeverity = 'blocker' | 'warning';
+
+export interface CompatibilityIssue {
+  code: string;
+  severity: CompatibilitySeverity;
+  title: string;
+  detail: string;
+  nodeId?: string | null;
+}
+
+export interface CompatibilityReport {
+  compatible: boolean;
+  blockers: CompatibilityIssue[];
+  warnings: CompatibilityIssue[];
+  checkedAtMs: number;
 }
 
 export type ClusterLinkType =
@@ -529,6 +599,10 @@ export interface StarClusterNode {
   storageTotalMb?: number;
   storageFreeMb?: number;
   handshakeVerified?: boolean;
+  negotiatedProtocol?: NegotiatedProtocol;
+  controlPort?: number | null;
+  loadState?: WorkerLoadState | null;
+  bandwidthMeasured?: boolean;
   rpcNativeReady?: boolean;
   vulkanSupported?: boolean;
   accelerationProfile?: NodeAccelerationProfile;
@@ -566,6 +640,7 @@ export interface PlannedStarNode extends StarClusterNode {
   ramBoostMb?: number;
   ramBoostTier?: string | null;
   secondaryCpuRpcAddr?: string | null;
+  loadState?: WorkerLoadState | null;
 }
 
 export interface TierAllocation {
@@ -583,7 +658,7 @@ export interface TierAllocation {
   ramBoostMb: number;
 }
 
-export type FitVerdict = 'Fast' | 'Best Fit' | 'Streaming' | 'Does Not Fit';
+export type FitVerdict = 'Fast' | 'Best Fit' | 'Streaming' | 'Does Not Fit' | 'Degraded Fallback';
 
 export interface StarClusterPlan {
   tierCode: ClusterTierCode;
@@ -591,6 +666,17 @@ export interface StarClusterPlan {
   masterId: string;
   fitVerdict: FitVerdict;
   fitsInMemory?: boolean;
+  fitsSafely?: boolean;
+  doesNotFitReason?: string | null;
+  overflowMb?: number;
+  degradedFallback?: boolean;
+  degradedReason?: string | null;
+  modelFingerprint?: string;
+  engineFingerprint?: string;
+  topologyFingerprint?: string;
+  assignmentEpoch?: number;
+  workerEndpoints?: string[];
+  invariantErrors?: string[];
   unassignedLayers?: number;
   totalSafePoolMb: number;
   totalVramPoolMb: number;
@@ -620,6 +706,7 @@ export interface StarClusterPlan {
   masterMmprojPath?: string | null;
   deviceListArg?: string | null;
   tierAllocations?: TierAllocation[];
+  compatibility?: CompatibilityReport | null;
   cliArgs: string[];
   emaLearnedRuns?: number;
 }
@@ -730,6 +817,9 @@ export interface LearnedEmaProfile {
   emaTokPerSec: number;
   emaTtftMs: number;
   emaPeakVramMb: number;
+  emaLinkBandwidthMbps?: number;
+  emaLinkRttMs?: number;
+  measuredSamples?: number;
   recommendedBatch: number;
   recommendedUbatch: number;
   learnedKvOffload: boolean;
@@ -762,6 +852,10 @@ export interface ConnectedWorkerInfo {
   backendType?: string | null;
   connectionStatus?: 'online' | 'reconnecting';
   handshakeVerified: boolean;
+  negotiatedProtocol?: NegotiatedProtocol;
+  controlPort?: number | null;
+  loadState?: WorkerLoadState | null;
+  bandwidthMeasured?: boolean;
   nativeRpcReady?: boolean;
   heartbeatAgeS: number;
   swapTotalMb?: number;
@@ -988,6 +1082,9 @@ export interface EngineReloadQuery extends Record<string, string | string[] | un
 export interface ApiErrorResponse {
   ok?: false;
   error: string;
+  compatibility?: CompatibilityReport;
+  plan?: StarClusterPlan;
+  rolledBack?: boolean;
 }
 
 export interface HealthResponse {
@@ -1077,6 +1174,8 @@ export interface WorkerRegisterRequest {
   vulkanSupported?: boolean;
   nativeRpcReady?: boolean;
   ggmlRpcOpcodeReady?: boolean;
+  controlPort?: number;
+  loadState?: WorkerLoadState;
   shedLayers?: boolean;
 }
 
@@ -1084,6 +1183,9 @@ export interface WorkerRegisterResponse {
   ok: true;
   nodeId: string;
   handshakeVerified: boolean;
+  negotiatedProtocol?: NegotiatedProtocol;
+  controlPort?: number | null;
+  loadState?: WorkerLoadState | null;
   probeRttMs: number;
   probeBwMbps: number;
   assignmentEpoch: number;
@@ -1141,6 +1243,9 @@ export type TuningAutoApplyRequest = Partial<BackendTuningConfig> & {
 export interface TuningAutoApplyResponse {
   ok: true;
   reloaded: boolean;
+  degradedFallback?: boolean;
+  degradedReason?: string | null;
+  compatibility?: CompatibilityReport | null;
   snapshot: RuntimeClusterSnapshot;
 }
 
@@ -1170,6 +1275,7 @@ export interface ModelInspectRequest {
 export interface ModelInspectResponse {
   ok: true;
   model: GgufModelPreset;
+  compatibility?: CompatibilityReport;
 }
 
 export interface LocalModelsListResponse {
@@ -1199,6 +1305,7 @@ export interface EngineReloadRequest {
   modelPath?: string;
   tuningConfig?: Partial<BackendTuningConfig>;
   spawnLocalBinary?: boolean;
+  enforceFit?: boolean;
 }
 
 export interface ReloadJobRecord {
@@ -1215,6 +1322,11 @@ export interface EngineReloadResponse {
   status?: 'running' | 'ok' | 'error' | 'stopped';
   message: string;
   cliArgs: string[];
+  assignmentEpoch?: number;
+  degradedFallback?: boolean;
+  degradedReason?: string | null;
+  rolledBack?: boolean;
+  compatibility?: CompatibilityReport;
   snapshot: RuntimeClusterSnapshot;
 }
 

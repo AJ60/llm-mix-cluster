@@ -707,6 +707,26 @@ impl EngineSupervisor {
         has_mmproj: bool,
         drain_grace: Duration,
     ) -> Result<EngineStatus, String> {
+        self.hot_reload_llama_server_with_fallback(
+            binary,
+            cli_args,
+            model_name,
+            has_mmproj,
+            drain_grace,
+            None,
+        )
+        .await
+    }
+
+    pub async fn hot_reload_llama_server_with_fallback(
+        &self,
+        binary: &str,
+        cli_args: Vec<String>,
+        model_name: String,
+        has_mmproj: bool,
+        drain_grace: Duration,
+        rpc_fallback_reason: Option<String>,
+    ) -> Result<EngineStatus, String> {
         self.hot_reload_impl(
             binary,
             cli_args,
@@ -715,8 +735,8 @@ impl EngineSupervisor {
             ReloadPolicy {
                 drain_grace,
                 allow_safe_retry: true,
-                allow_master_only: true,
-                rpc_fallback_reason: None,
+                allow_master_only: rpc_fallback_reason.is_none(),
+                rpc_fallback_reason,
             },
         )
         .await

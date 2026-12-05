@@ -99,6 +99,17 @@ function formatGb(mb: number): string {
   return `${(mb / 1024).toFixed(1)} GB`;
 }
 
+function formatProtocolTag(
+  protocol: ConnectedWorkerInfo['negotiatedProtocol'] | PlannedStarNode['negotiatedProtocol'] | undefined,
+  role: 'Master' | 'Worker'
+): string {
+  if (role === 'Master') return 'LOCAL IPC';
+  if (protocol === 'v10_legacy') return 'V10 LEGACY';
+  if (protocol === 'webgpu') return 'WEBGPU';
+  if (protocol === 'local_ipc') return 'LOCAL IPC';
+  return 'V11 HMAC';
+}
+
 export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
   activeModel,
   availableModels,
@@ -253,12 +264,20 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
             </span>
             <span
               className={`text-xs font-semibold ${
-                clusterCoveragePct >= 100
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-amber-600 dark:text-amber-400'
+                plan.fitVerdict === 'Does Not Fit' || (!plan.fitsSafely && (plan.unassignedLayers ?? 0) > 0)
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : plan.degradedFallback
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : clusterCoveragePct >= 100
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
               }`}
             >
-              {clusterCoveragePct}% Fit
+              {plan.fitVerdict === 'Does Not Fit'
+                ? `Does Not Fit (${clusterCoveragePct}%)`
+                : plan.degradedFallback
+                  ? `Degraded (${clusterCoveragePct}%)`
+                  : `${clusterCoveragePct}% Fit`}
             </span>
           </div>
           <div className="mt-1 text-[11px] font-mono-num text-[var(--text-muted)]">
@@ -346,19 +365,80 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
         </div>
       </div>
 
-      {isEngineLive && engineStatus?.rpcFallbackActive && (
+      {(plan.degradedFallback || engineStatus?.rpcFallbackActive) && (
         <div
           role="status"
-          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200"
         >
-          <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-          <div className="min-w-0">
-            <span className="font-semibold">Master-Only RPC Fallback Active</span>
-            <span className="mx-1.5 opacity-60">·</span>
-            <span className="break-words text-amber-900/90 dark:text-amber-100/90">
-              {engineStatus.rpcFallbackReason ||
-                'Remote RPC worker failed during load or inference; running locally on Master without --rpc.'}
-            </span>
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <span className="font-semibold">
+                Degraded Fallback · Master-Only Mode
+                {(plan.assignmentEpoch ?? 0) > 0 ? ` (Epoch #${plan.assignmentEpoch})` : ''}
+              </span>
+              <span className="mx-1.5 opacity-60">·</span>
+              <span className="break-words text-amber-900/90 dark:text-amber-100/90">
+                {plan.degradedReason ||
+                  engineStatus?.rpcFallbackReason ||
+                  'Remote RPC worker failed during load or inference; rolled back workers and running locally on Master.'}
+              </span>
+            </div>
+          </div>
+          {onApplyAndReload && (
+            <button
+              type="button"
+              disabled={reloadingEngine}
+              onClick={handleStartOrReload}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-500/50 bg-white/80 dark:bg-slate-900/80 hover:bg-white dark:hover:bg-slate-900 text-xs font-semibold text-amber-800 dark:text-amber-200 whitespace-nowrap shrink-0 transition-colors disabled:opacity-50"
+            >
+              {reloadingEngine ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>Retry Distributed Reload</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {((!plan.fitsSafely && (plan.fitVerdict === 'Does Not Fit' || (plan.overflowMb ?? 0) > 0)) ||
+        (plan.compatibility?.blockers.length ?? 0) > 0 ||
+        (plan.invariantErrors?.length ?? 0) > 0) && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-3 text-xs text-rose-800 dark:text-rose-200"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-semibold">
+                {plan.compatibility?.blockers.length
+                  ? `Compatibility Gate Blocked (${plan.compatibility.blockers.length})`
+                  : `Does Not Fit · ${Math.round(plan.overflowMb ?? 0)} MB Memory Deficit`}
+              </div>
+              {plan.doesNotFitReason && (
+                <p className="text-[11px] break-words">{plan.doesNotFitReason}</p>
+              )}
+              {plan.compatibility?.blockers.map((b) => (
+                <p key={`${b.code}-${b.nodeId ?? 'cluster'}`} className="text-[11px] break-words">
+                  <strong>{b.title}:</strong> {b.detail}
+                </p>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenLoadConfig}
+              className="px-2.5 py-1.5 rounded-md border border-rose-500/40 bg-white/80 dark:bg-slate-900/80 text-xs font-medium text-rose-700 dark:text-rose-200 whitespace-nowrap"
+            >
+              Adjust Flags
+            </button>
+            <button
+              type="button"
+              onClick={onOpenModels}
+              className="px-2.5 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white whitespace-nowrap"
+            >
+              Choose Smaller Model
+            </button>
           </div>
         </div>
       )}
@@ -918,16 +998,25 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
               {plan.nodes.map((node) => {
                 const accel = node.accelerationProfile;
                 const cap = Math.max(1, node.safeRamMb + node.safeVramMb);
-                const usedPct = Math.min(100, Math.round((node.allocatedMb / cap) * 100));
+                const rawPct = Math.round((node.allocatedMb / cap) * 100);
+                const isOverCap = node.allocatedMb > cap + 1;
+                const usedPct = Math.min(100, Math.max(0, rawPct));
                 const isFallback =
                   accel?.tier === 'cpu_neon_avx_fallback' || accel?.tier === 'legacy_gpu_safe';
                 const is24Ghz = node.linkType.includes('2.4GHz');
+                const cw = connectedWorkers.find((w) => w.nodeId === node.nodeId);
+                const loadState = node.loadState ?? cw?.loadState ?? null;
+                const negotiatedProto = formatProtocolTag(
+                  node.negotiatedProtocol ?? cw?.negotiatedProtocol,
+                  node.role
+                );
+                const bwMeasured = (node.bandwidthMeasured ?? cw?.bandwidthMeasured) !== false;
 
                 return (
                   <tr
                     key={node.nodeId}
                     className={`h-[40px] hover:bg-[var(--surface-2)]/50 transition-colors ${
-                      node.pruned ? 'opacity-60' : ''
+                      node.pruned ? 'opacity-65' : ''
                     }`}
                   >
                     {/* Column 1: Node & Role */}
@@ -945,7 +1034,18 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                             {node.label}
                           </div>
                           <div className="text-[10px] text-[var(--text-muted)]">
-                            {node.role} · {node.osType.toUpperCase()} · {node.physicalCores}C
+                            <span>{node.role} · {node.osType.toUpperCase()} · {node.physicalCores}C · </span>
+                            <span
+                              className={
+                                negotiatedProto === 'V10 LEGACY'
+                                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                  : negotiatedProto === 'V11 HMAC'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                    : ''
+                              }
+                            >
+                              {negotiatedProto}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -994,29 +1094,47 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                       <div className="text-[10px] text-[var(--text-muted)]">
                         {node.role === 'Master'
                           ? `${node.memBwGbps} GB/s DMA`
-                          : `${Math.round(node.bandwidthMbps ?? 0)} Mbps · +${(node.estimatedHandoffMs ?? 0).toFixed(1)}ms`}
+                          : `${Math.round(node.bandwidthMbps ?? 0)} Mbps (${bwMeasured ? 'measured' : 'est'}) · +${(node.estimatedHandoffMs ?? 0).toFixed(1)}ms`}
                       </div>
                     </td>
 
                     {/* Column 5: Residency / Safe Cap */}
                     <td className="py-2 px-3 text-right">
-                      <div className="text-xs text-[var(--text-primary)]">
+                      <div className={`text-xs ${isOverCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-[var(--text-primary)]'}`}>
                         {formatGb(node.allocatedMb)} / {formatGb(cap)}
+                        {isOverCap ? ` (+${Math.round(node.allocatedMb - cap)} MB over)` : ''}
                       </div>
                       <div className="w-28 ml-auto mt-1 h-1.5 rounded-xs bg-[var(--surface-2)] overflow-hidden">
                         <div
                           className={`h-full ${
-                            usedPct > 88
-                              ? 'bg-amber-500'
-                              : node.role === 'Master'
-                                ? 'bg-emerald-500'
-                                : node.osType === 'android'
-                                  ? 'bg-sky-500'
-                                  : 'bg-violet-500'
+                            isOverCap
+                              ? 'bg-rose-500'
+                              : usedPct > 88
+                                ? 'bg-amber-500'
+                                : node.role === 'Master'
+                                  ? 'bg-emerald-500'
+                                  : node.osType === 'android'
+                                    ? 'bg-sky-500'
+                                    : 'bg-violet-500'
                           }`}
                           style={{ width: `${usedPct}%` }}
                         />
                       </div>
+                      {node.role === 'Worker' && loadState && (
+                        <div
+                          className={`mt-1 text-[10px] truncate max-w-[230px] ml-auto ${
+                            loadState.phase === 'failed'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : loadState.residentLayersVerified
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-[var(--text-muted)]'
+                          }`}
+                          title={loadState.errorDetail ?? undefined}
+                        >
+                          {loadState.phase.toUpperCase()} · E{loadState.assignmentEpoch} · {Math.round(loadState.residentShardMb)}MB RAM / {Math.round(loadState.diskCacheMb)}MB cache
+                          {loadState.residentLayersVerified ? ' · Verified' : ''}
+                        </div>
+                      )}
                     </td>
 
                     {/* Column 6: Contiguous Layer Slice */}

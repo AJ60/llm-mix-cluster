@@ -7,15 +7,278 @@
 
 use crate::discovery::{discover_master_udp, WorkerRegisterRequest};
 use crate::hardware::probe_real_host_hardware;
+use crate::planner::{WorkerLoadPhase, WorkerLoadState};
+use axum::{
+    extract::{Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
 use std::net::UdpSocket;
 use std::process::{Child, Command};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
+use tokio::sync::RwLock;
 
 pub struct WorkerCliOptions {
     pub master_override: Option<String>,
     pub bind_host: String,
     pub rpc_port: u16,
     pub rpc_binary: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerControlRequest {
+    pub assignment_epoch: u64,
+    pub model_fingerprint: String,
+    pub engine_fingerprint: String,
+    pub model_id: String,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub assigned_layers: u32,
+    pub expected_mb: f64,
+    #[serde(default)]
+    pub use_no_mmap: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone)]
+struct WorkerControlState {
+    node_id: String,
+    safe_cap_mb: Arc<RwLock<f64>>,
+    native_rpc_ready: Arc<AtomicBool>,
+    load_state: Arc<RwLock<WorkerLoadState>>,
+    api_token: Option<String>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn apply_prepare(
+    state: &mut WorkerLoadState,
+    req: &WorkerControlRequest,
+    safe_cap_mb: f64,
+) -> Result<(), (String, String)> {
+    if !state.model_fingerprint.is_empty() && state.model_fingerprint != req.model_fingerprint {
+        // Switching models must release prior shard ownership before preparing new shards.
+        state.resident_shard_mb = 0.0;
+        state.resident_layers_verified = false;
+        state.assigned_layers = 0;
+        state.layer_start = -1;
+        state.layer_end = -1;
+    }
+    if req.expected_mb > safe_cap_mb + 1.0 {
+        state.phase = WorkerLoadPhase::Failed;
+        state.resident_layers_verified = false;
+        state.resident_shard_mb = 0.0;
+        state.error_code = Some("SAFE_CAP_EXCEEDED".to_string());
+        state.error_detail = Some(format!(
+            "Shard requires {:.0} MB, exceeding worker safe cap {:.0} MB",
+            req.expected_mb, safe_cap_mb
+        ));
+        state.updated_at_ms = now_ms();
+        return Err((
+            "SAFE_CAP_EXCEEDED".to_string(),
+            state.error_detail.clone().unwrap_or_default(),
+        ));
+    }
+    state.assignment_epoch = req.assignment_epoch;
+    state.model_fingerprint = req.model_fingerprint.clone();
+    state.engine_fingerprint = req.engine_fingerprint.clone();
+    state.model_id = req.model_id.clone();
+    state.phase = WorkerLoadPhase::Preparing;
+    state.layer_start = req.layer_start;
+    state.layer_end = req.layer_end;
+    state.assigned_layers = req.assigned_layers;
+    state.resident_layers_verified = false;
+    state.error_code = None;
+    state.error_detail = None;
+    state.updated_at_ms = now_ms();
+    Ok(())
+}
+
+fn apply_load(
+    state: &mut WorkerLoadState,
+    req: &WorkerControlRequest,
+    native_ready: bool,
+    safe_cap_mb: f64,
+) -> Result<(), (String, String)> {
+    if !native_ready {
+        state.phase = WorkerLoadPhase::Failed;
+        state.native_rpc_ready = false;
+        state.resident_shard_mb = 0.0;
+        state.resident_layers_verified = false;
+        state.error_code = Some("NATIVE_RPC_UNAVAILABLE".to_string());
+        state.error_detail = Some("rpc-server process is not running or paused".to_string());
+        state.updated_at_ms = now_ms();
+        return Err((
+            "NATIVE_RPC_UNAVAILABLE".to_string(),
+            state.error_detail.clone().unwrap_or_default(),
+        ));
+    }
+    if req.expected_mb > safe_cap_mb + 1.0 {
+        state.phase = WorkerLoadPhase::Failed;
+        state.resident_shard_mb = 0.0;
+        state.resident_layers_verified = false;
+        state.error_code = Some("SAFE_CAP_EXCEEDED".to_string());
+        state.error_detail = Some(format!(
+            "Shard {:.0} MB exceeds safe cap {:.0} MB",
+            req.expected_mb, safe_cap_mb
+        ));
+        state.updated_at_ms = now_ms();
+        return Err((
+            "SAFE_CAP_EXCEEDED".to_string(),
+            state.error_detail.clone().unwrap_or_default(),
+        ));
+    }
+    state.phase = WorkerLoadPhase::Ready;
+    state.assignment_epoch = req.assignment_epoch;
+    state.model_fingerprint = req.model_fingerprint.clone();
+    state.engine_fingerprint = req.engine_fingerprint.clone();
+    state.model_id = req.model_id.clone();
+    state.layer_start = req.layer_start;
+    state.layer_end = req.layer_end;
+    state.assigned_layers = req.assigned_layers;
+    state.resident_shard_mb = req.expected_mb.max(0.0);
+    state.native_rpc_ready = true;
+    state.resident_layers_verified = req.assigned_layers > 0 && req.layer_end >= req.layer_start;
+    state.error_code = None;
+    state.error_detail = None;
+    state.updated_at_ms = now_ms();
+    Ok(())
+}
+
+fn apply_unload(state: &mut WorkerLoadState, native_ready: bool, reason: Option<&str>) {
+    state.phase = WorkerLoadPhase::Idle;
+    state.layer_start = -1;
+    state.layer_end = -1;
+    state.assigned_layers = 0;
+    state.resident_shard_mb = 0.0;
+    state.resident_layers_verified = false;
+    state.native_rpc_ready = native_ready;
+    state.error_code = None;
+    state.error_detail = reason.map(ToOwned::to_owned);
+    state.updated_at_ms = now_ms();
+}
+
+async fn worker_control_auth(
+    State(state): State<WorkerControlState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(ref expected) = state.api_token {
+        let authorized = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|token| token == expected)
+            .unwrap_or(false);
+        if !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "ok": false, "error": "Bearer token required" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(request).await
+}
+
+async fn worker_prepare_handler(
+    State(state): State<WorkerControlState>,
+    Json(req): Json<WorkerControlRequest>,
+) -> impl IntoResponse {
+    let safe_cap = *state.safe_cap_mb.read().await;
+    let mut ls = state.load_state.write().await;
+    match apply_prepare(&mut ls, &req, safe_cap) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        ),
+        Err((code, detail)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "ok": false,
+                "errorCode": code,
+                "error": detail,
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        ),
+    }
+}
+
+async fn worker_load_handler(
+    State(state): State<WorkerControlState>,
+    Json(req): Json<WorkerControlRequest>,
+) -> impl IntoResponse {
+    let safe_cap = *state.safe_cap_mb.read().await;
+    let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
+    let mut ls = state.load_state.write().await;
+    match apply_load(&mut ls, &req, native_ready, safe_cap) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        ),
+        Err((code, detail)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "errorCode": code,
+                "error": detail,
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        ),
+    }
+}
+
+async fn worker_status_handler(State(state): State<WorkerControlState>) -> impl IntoResponse {
+    let ls = state.load_state.read().await.clone();
+    Json(serde_json::json!({
+        "ok": true,
+        "nodeId": state.node_id,
+        "loadState": ls
+    }))
+}
+
+async fn worker_unload_handler(
+    State(state): State<WorkerControlState>,
+    payload: Option<Json<serde_json::Value>>,
+) -> impl IntoResponse {
+    let reason = payload
+        .as_ref()
+        .and_then(|Json(v)| v.get("reason"))
+        .and_then(|v| v.as_str());
+    let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
+    let mut ls = state.load_state.write().await;
+    apply_unload(&mut ls, native_ready, reason);
+    Json(serde_json::json!({
+        "ok": true,
+        "nodeId": state.node_id,
+        "loadState": *ls
+    }))
 }
 
 fn local_ip_for_master(master_ip: &str) -> String {
@@ -187,6 +450,52 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     } else {
         opts.bind_host.clone()
     };
+
+    let control_port = std::env::var("SILICA_WORKER_CONTROL_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or_else(|| opts.rpc_port.saturating_add(2000));
+    let safe_cap_state = Arc::new(RwLock::new(safe_cap_mb as f64));
+    let native_rpc_state = Arc::new(AtomicBool::new(rpc_child.is_some()));
+    let load_state = Arc::new(RwLock::new(WorkerLoadState {
+        layer_start: -1,
+        layer_end: -1,
+        native_rpc_ready: rpc_child.is_some(),
+        updated_at_ms: now_ms(),
+        ..Default::default()
+    }));
+    let control_state = WorkerControlState {
+        node_id: node_id.clone(),
+        safe_cap_mb: safe_cap_state.clone(),
+        native_rpc_ready: native_rpc_state.clone(),
+        load_state: load_state.clone(),
+        api_token: api_token.clone(),
+    };
+    let control_router = Router::new()
+        .route("/worker/prepare", post(worker_prepare_handler))
+        .route("/worker/load", post(worker_load_handler))
+        .route("/worker/status", get(worker_status_handler))
+        .route("/worker/unload", post(worker_unload_handler))
+        .with_state(control_state.clone())
+        .layer(middleware::from_fn_with_state(
+            control_state,
+            worker_control_auth,
+        ));
+    let bind_control_host = opts.bind_host.clone();
+    let active_control_port = match tokio::net::TcpListener::bind((bind_control_host.as_str(), control_port)).await {
+        Ok(listener) => {
+            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(control_port);
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, control_router).await;
+            });
+            Some(bound_port)
+        }
+        Err(e) => {
+            tracing::warn!("Worker control HTTP listener skipped on {}:{}: {}", bind_control_host, control_port, e);
+            None
+        }
+    };
     let mut interval = tokio::time::interval(Duration::from_secs(8));
 
     #[cfg(unix)]
@@ -243,11 +552,24 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                         let _ = c.wait();
                     }
                     paused = true;
+                    native_rpc_state.store(false, Ordering::Relaxed);
+                    let mut ls = load_state.write().await;
+                    apply_unload(&mut ls, false, Some("thermal_guard_paused"));
                 } else if paused && thermal_peak < 78.0 {
                     tracing::info!("Thermal guard cleared ({:.1}°C) — respawning rpc-server worker", thermal_peak);
                     rpc_child = spawn_rpc(&opts, snap.big_cores, safe_cap_mb);
                     paused = rpc_child.is_none();
+                    native_rpc_state.store(rpc_child.is_some(), Ordering::Relaxed);
                 }
+
+                let live_child = rpc_child
+                    .as_mut()
+                    .map(|c| matches!(c.try_wait(), Ok(None)))
+                    .unwrap_or(false);
+                native_rpc_state.store(live_child, Ordering::Relaxed);
+                let fresh_cap = ((snap.available_ram_mb * 0.80).min(snap.total_ram_mb * 0.72)).max(256.0);
+                *safe_cap_state.write().await = fresh_cap;
+                let current_load_state = load_state.read().await.clone();
 
                 let os_tag = if snap.is_raspberry_pi || snap.arch == "aarch64" {
                     "edge-arm"
@@ -280,11 +602,13 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     worker_kind: None,
                     rtt_ms: None,
                     safe_cap_mb: Some(safe_cap_mb as f64),
-                    native_rpc_ready: Some(true),
-                    ggml_rpc_opcode_ready: Some(true),
+                    native_rpc_ready: Some(live_child),
+                    ggml_rpc_opcode_ready: Some(live_child),
                     ggml_rpc_port: None,
                     calibration_score: Some(calibration_score),
                     backend_type: None,
+                    control_port: active_control_port,
+                    load_state: Some(current_load_state),
                     ..Default::default()
                 };
 
@@ -306,4 +630,65 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_load_lifecycle_transitions_and_unloads_on_model_switch() {
+        let mut state = WorkerLoadState {
+            layer_start: -1,
+            layer_end: -1,
+            ..Default::default()
+        };
+        let req_a = WorkerControlRequest {
+            assignment_epoch: 1,
+            model_fingerprint: "model-a".to_string(),
+            engine_fingerprint: "eng-1".to_string(),
+            model_id: "qwen-7b".to_string(),
+            layer_start: 10,
+            layer_end: 19,
+            assigned_layers: 10,
+            expected_mb: 1800.0,
+            use_no_mmap: false,
+            reason: None,
+        };
+        assert!(apply_prepare(&mut state, &req_a, 3000.0).is_ok());
+        assert_eq!(state.phase, WorkerLoadPhase::Preparing);
+        assert!(apply_load(&mut state, &req_a, true, 3000.0).is_ok());
+        assert_eq!(state.phase, WorkerLoadPhase::Ready);
+        assert!(state.resident_layers_verified);
+        assert_eq!(state.resident_shard_mb, 1800.0);
+
+        let req_b = WorkerControlRequest {
+            assignment_epoch: 2,
+            model_fingerprint: "model-b".to_string(),
+            engine_fingerprint: "eng-1".to_string(),
+            model_id: "llama-14b".to_string(),
+            layer_start: 8,
+            layer_end: 15,
+            assigned_layers: 8,
+            expected_mb: 2400.0,
+            use_no_mmap: false,
+            reason: None,
+        };
+        assert!(apply_prepare(&mut state, &req_b, 3000.0).is_ok());
+        assert_eq!(state.resident_shard_mb, 0.0);
+        assert!(!state.resident_layers_verified);
+
+        let too_big = WorkerControlRequest {
+            expected_mb: 4200.0,
+            ..req_b.clone()
+        };
+        assert!(apply_prepare(&mut state, &too_big, 3000.0).is_err());
+        assert_eq!(state.phase, WorkerLoadPhase::Failed);
+        assert_eq!(state.error_code.as_deref(), Some("SAFE_CAP_EXCEEDED"));
+
+        apply_unload(&mut state, true, Some("rollback"));
+        assert_eq!(state.phase, WorkerLoadPhase::Idle);
+        assert_eq!(state.assigned_layers, 0);
+        assert_eq!(state.layer_start, -1);
+    }
 }

@@ -62,6 +62,7 @@ import {
   HfModelsQuery,
   HistoryProfilesResponse,
   IdRouteParams,
+  LearnedEmaProfile,
   LiveHardwareProbe,
   LocalGpuDeviceInfo,
   LocalModelsListResponse,
@@ -99,8 +100,11 @@ import {
   WifiDirectQrResponse,
   WifiDirectStatusResponse,
   WorkerAutoConfigRecommendation,
+  WorkerControlRequest,
+  WorkerLoadState,
   WorkerRegisterRequest,
   WorkerRegisterResponse,
+  WorkerStatusResponse,
   WorkerUnregisterRequest,
   WorkerUnregisterResponse,
 } from './src/types/starCluster';
@@ -114,6 +118,7 @@ import {
   computeAndroidSafeCap,
   getTransportPriorityRank,
   planStarCluster,
+  validateModelNodeCompatibility,
 } from './src/domain/starClusterPlanner';
 import { analyzeClusterTuning } from './src/domain/tuningAdvisor';
 import { CURATED_HF_GGUF_CATALOG, inferHfModelMetadata } from './src/data/hfModelsCatalog';
@@ -153,6 +158,91 @@ const availableModels: GgufModelPreset[] = [...GGUF_MODEL_PRESETS];
 const reloadJobs = new Map<string, ReloadJobRecord>();
 const chatSessions = new Map<string, ChatSessionRecord>();
 const benchmarkHistory: ClusterBenchmarkResult[] = [];
+let currentAssignmentEpoch = 1;
+let rpcFallbackActive = false;
+let rpcFallbackReason: string | null = null;
+const workerControlPorts = new Map<string, number>();
+const workerLoadStates = new Map<string, WorkerLoadState>();
+const learnedProfiles = new Map<string, LearnedEmaProfile>();
+
+async function callWorkerControlEndpoint(
+  ip: string,
+  controlPort: number,
+  method: 'GET' | 'POST',
+  endpointPath: string,
+  payload?: WorkerControlRequest | { reason?: string },
+  timeoutMs = 1500
+): Promise<{
+  ok: boolean;
+  status: number;
+  loadState?: WorkerLoadState;
+  errorCode?: string;
+  error?: string;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const token = process.env.CLUSTER_API_TOKEN?.trim();
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (method === 'POST') {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    const res = await fetch(`http://${ip}:${controlPort}${endpointPath}`, {
+      method,
+      headers,
+      body: method === 'POST' ? JSON.stringify(payload ?? {}) : undefined,
+      signal: controller.signal,
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      loadState?: WorkerLoadState;
+      errorCode?: string;
+      error?: string;
+    };
+    return {
+      ok: res.ok && json.ok !== false,
+      status: res.status,
+      loadState: json.loadState,
+      errorCode: json.errorCode,
+      error: json.error || (!res.ok ? `HTTP ${res.status}` : undefined),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      errorCode: 'WORKER_UNREACHABLE',
+      error: err instanceof Error ? err.message : 'Worker control endpoint unreachable',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function defaultWorkerLoadState(node: StarClusterNode): WorkerLoadState {
+  return (
+    workerLoadStates.get(node.nodeId) ??
+    node.loadState ?? {
+      assignmentEpoch: currentAssignmentEpoch,
+      modelFingerprint: '',
+      engineFingerprint: '',
+      modelId: '',
+      phase: 'idle',
+      layerStart: -1,
+      layerEnd: -1,
+      assignedLayers: 0,
+      residentShardMb: 0,
+      diskCacheMb: 0,
+      residentLayersVerified: false,
+      nativeRpcReady: node.rpcNativeReady ?? true,
+      errorCode: null,
+      errorDetail: null,
+      updatedAtMs: Date.now(),
+    }
+  );
+}
 
 const SIM_DEFAULT_ENABLED = process.env.SILICA_SIMULATION_MODE === '1';
 
@@ -315,6 +405,7 @@ function probeSingleProtocolAndBwpr(
           status: decodedStatus,
           rttMs: Number(v10RttMs.toFixed(2)),
           bwMbps,
+          protocolVersion,
         });
       }
     });
@@ -329,6 +420,7 @@ function probeSingleProtocolAndBwpr(
           status: decodedStatus,
           rttMs: Number(v10RttMs.toFixed(2)),
           bwMbps: 0,
+          protocolVersion,
         });
       } else if (!settled) {
         finish({
@@ -339,7 +431,8 @@ function probeSingleProtocolAndBwpr(
           status: 2,
           rttMs: 0,
           bwMbps: 0,
-          error: 'HANDSHAKE_FAILED: Connection closed before 32-byte v10 reply',
+          protocolVersion,
+          error: `HANDSHAKE_FAILED: Connection closed before 32-byte v${protocolVersion} reply`,
         });
       }
     });
@@ -354,6 +447,7 @@ function probeSingleProtocolAndBwpr(
           status: decodedStatus,
           rttMs: Number(v10RttMs.toFixed(2)),
           bwMbps: 0,
+          protocolVersion,
         });
       } else {
         finish({
@@ -364,7 +458,8 @@ function probeSingleProtocolAndBwpr(
           status: 2,
           rttMs: timeoutMs,
           bwMbps: 0,
-          error: `HANDSHAKE_FAILED: TCP v10 handshake timed out (${host}:${port})`,
+          protocolVersion,
+          error: `HANDSHAKE_FAILED: TCP v${protocolVersion} handshake timed out (${host}:${port})`,
         });
       }
     });
@@ -382,6 +477,7 @@ function probeSingleProtocolAndBwpr(
           status: decodedStatus,
           rttMs: Number(v10RttMs.toFixed(2)),
           bwMbps: 0,
+          protocolVersion,
         });
         return;
       }
@@ -393,6 +489,7 @@ function probeSingleProtocolAndBwpr(
         status: 2,
         rttMs: 0,
         bwMbps: 0,
+        protocolVersion,
         error: `HANDSHAKE_FAILED: ${err.message}`,
       });
     });
@@ -1865,7 +1962,10 @@ function applySimulationScenarioPreset(patch: Partial<ClusterSimulationConfig>) 
   };
 }
 
-function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
+function collectLiveClusterNodes(): {
+  hw: LiveHardwareProbe;
+  nodes: StarClusterNode[];
+} {
   const hw = probeHostHardware();
   const fallbackTelemetry = {
     deviceModel: hw.hostname || 'Master Host',
@@ -1930,7 +2030,74 @@ function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
     nodes = buildStarClusterNodes(fallbackTelemetry, clusterMode, 0, tuningConfig, hw);
   }
 
-  const plan = planStarCluster(nodes, activeModel, DEFAULT_THERMAL_LIMITS, tuningConfig, null);
+  nodes = nodes.map((n) => {
+    if (n.role === 'Master') {
+      return { ...n, bandwidthMeasured: n.bandwidthMeasured ?? true };
+    }
+    const ctrl = workerControlPorts.get(n.nodeId) ?? n.controlPort ?? null;
+    const ls = workerLoadStates.get(n.nodeId) ?? n.loadState ?? null;
+    return {
+      ...n,
+      controlPort: ctrl,
+      loadState: ls,
+      bandwidthMeasured: n.bandwidthMeasured ?? true,
+    };
+  });
+
+  return { hw, nodes };
+}
+
+function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
+  const { hw, nodes } = collectLiveClusterNodes();
+  const profileKey = `${activeModel.architecture}:${nodes.length}nodes`;
+  const learned = learnedProfiles.get(profileKey) ?? null;
+
+  const planNodes = rpcFallbackActive
+    ? nodes.filter((n) => n.role === 'Master')
+    : nodes;
+  const plan = planStarCluster(planNodes, activeModel, DEFAULT_THERMAL_LIMITS, tuningConfig, learned);
+  plan.assignmentEpoch = currentAssignmentEpoch;
+  if (rpcFallbackActive) {
+    plan.degradedFallback = true;
+    plan.degradedReason = rpcFallbackReason || 'Worker RPC failed; running master-only degraded fallback';
+    if (plan.fitsSafely !== false && (!plan.invariantErrors || plan.invariantErrors.length === 0)) {
+      plan.fitVerdict = 'Degraded Fallback';
+    }
+    const existingIds = new Set(plan.nodes.map((pn) => pn.nodeId));
+    for (const worker of nodes) {
+      if (worker.role !== 'Worker' || existingIds.has(worker.nodeId)) continue;
+      plan.nodes.push({
+        ...worker,
+        safeRamMb: worker.safeRamMb ?? 0,
+        safeVramMb: worker.vramFreeMb ?? 0,
+        effectiveCapMb: (worker.safeRamMb ?? 0) + (worker.vramFreeMb ?? 0),
+        score: 0,
+        thermalStatus: { state: 'COOL', capacityScale: 1, reason: 'Degraded fallback offline', cooldownRemainingS: 0 },
+        allocatedMb: 0,
+        allocatedLayers: 0,
+        layerStart: -1,
+        layerEnd: -1,
+        activeParamsB: activeModel.activeParamsB,
+        totalParamsB: activeModel.totalParamsB,
+        kvCacheMb: 0,
+        estimatedTokPerSec: 0,
+        nglLayers: 0,
+        tuningFlags: plan.cliArgs,
+        sharePct: 0,
+        pruned: true,
+        pruneReason: plan.degradedReason || 'Degraded fallback active',
+        statusNote: plan.degradedReason || 'Degraded fallback active',
+        isConnected: false,
+        loadState: workerLoadStates.get(worker.nodeId) ?? worker.loadState ?? null,
+      });
+    }
+  }
+  plan.nodes = plan.nodes.map((pn) => ({
+    ...pn,
+    controlPort: workerControlPorts.get(pn.nodeId) ?? pn.controlPort ?? null,
+    loadState: workerLoadStates.get(pn.nodeId) ?? pn.loadState ?? null,
+    bandwidthMeasured: pn.bandwidthMeasured ?? true,
+  }));
   const tuningAdvice = analyzeClusterTuning(plan, activeModel, tuningConfig, hw);
 
   const activeWorkerInfos: ConnectedWorkerInfo[] = plan.nodes
@@ -1956,6 +2123,10 @@ function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
       cpuUsagePct: n.cpuUsagePct ?? 25,
       gpuUsagePct: n.gpuUsagePct ?? 0,
       handshakeVerified: n.handshakeVerified ?? true,
+      negotiatedProtocol: n.negotiatedProtocol ?? (n.osType === 'webgpu' ? 'webgpu' : 'v11_hmac'),
+      controlPort: workerControlPorts.get(n.nodeId) ?? n.controlPort ?? null,
+      loadState: workerLoadStates.get(n.nodeId) ?? n.loadState ?? null,
+      bandwidthMeasured: n.bandwidthMeasured ?? true,
       nativeRpcReady: n.rpcNativeReady ?? true,
       heartbeatAgeS: 1,
     }));
@@ -1977,8 +2148,10 @@ function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
       upstreamUrl: upstreamBaseUrl || null,
       cliArgs: plan.cliArgs,
       activeRpcEndpoints: rpcEndpoints,
+      rpcFallbackActive,
+      rpcFallbackReason,
     },
-    learnedProfile: null,
+    learnedProfile: learned,
     tuningAdvice,
     connectedWorkers:
       externalRegisteredWorkers.size > 0 || simulationConfig.enabled
@@ -2699,7 +2872,10 @@ async function startServer() {
           rpcPort: w.rpcPort,
           lastHeartbeatMs: nowMs - Math.round((w.heartbeatAgeS ?? 0) * 1000),
           handshakeVerified: true,
-          rpcNativeReady: true,
+          negotiatedProtocol: w.negotiatedProtocol ?? 'v11_hmac',
+          controlPort: workerControlPorts.get(w.nodeId) ?? w.controlPort ?? null,
+          loadState: workerLoadStates.get(w.nodeId) ?? w.loadState ?? null,
+          rpcNativeReady: w.rpcNativeReady ?? true,
           isOnline: true,
           isWorkerRunning: true,
           workerStatus: 'Running' as const,
@@ -2936,6 +3112,22 @@ async function startServer() {
                 ? 35.0
                 : 46.0;
 
+      const controlPort =
+        typeof body.controlPort === 'number' &&
+        Number.isFinite(body.controlPort) &&
+        body.controlPort >= 1 &&
+        body.controlPort <= 65535
+          ? Math.round(body.controlPort)
+          : null;
+      if (controlPort !== null) {
+        workerControlPorts.set(id, controlPort);
+      }
+      if (isRecord(body.loadState)) {
+        workerLoadStates.set(id, body.loadState as unknown as WorkerLoadState);
+      }
+
+      const existingLoadState = workerLoadStates.get(id) ?? null;
+
       const node: StarClusterNode = {
         nodeId: id,
         label: String(body.label || id),
@@ -2969,6 +3161,13 @@ async function startServer() {
         storageTotalMb: Number(body.storageTotalMb ?? 131072),
         storageFreeMb: Number(body.storageFreeMb ?? 65536),
         handshakeVerified: true,
+        negotiatedProtocol: probe.protocolVersion === 10 ? 'v10_legacy' : 'v11_hmac',
+        controlPort,
+        loadState: existingLoadState,
+        bandwidthMeasured:
+          body.linkBandwidthMbps !== undefined ||
+          body.bandwidthMbps !== undefined ||
+          probe.bwMbps > 0,
         rpcNativeReady: body.nativeRpcReady ?? true,
         vulkanSupported: body.vulkanSupported ?? (isAndroid ? vulkanFlag : vramTotalMb > 0),
         accelerationProfile: accel,
@@ -2979,7 +3178,7 @@ async function startServer() {
       externalRegisteredWorkers.set(id, node);
       const snapshot = buildRuntimeSnapshot();
       const plannedNode = snapshot.plan.nodes.find((n) => n.nodeId === id);
-      const assignmentEpoch = Math.floor(Date.now() / 1000);
+      const assignmentEpoch = currentAssignmentEpoch;
       const fallbackConfig: WorkerAutoConfigRecommendation = {
         nodeId: id,
         label: node.label,
@@ -2998,12 +3197,15 @@ async function startServer() {
         layerEnd: plannedNode?.layerEnd ?? -1,
         allocatedMb: Math.round(plannedNode?.allocatedMb ?? 0),
         thermalPolicy: 'performance',
-        reason: 'Auto-configured from live GGUF_PROBE_V10 handshake telemetry',
+        reason: `Auto-configured from live ${node.negotiatedProtocol} handshake telemetry`,
       };
       return res.json({
         ok: true,
         nodeId: id,
         handshakeVerified: true,
+        negotiatedProtocol: node.negotiatedProtocol,
+        controlPort: node.controlPort ?? null,
+        loadState: existingLoadState,
         probeRttMs: probe.rttMs,
         probeBwMbps: probe.bwMbps,
         assignmentEpoch,
@@ -3033,10 +3235,52 @@ async function startServer() {
       }
       const id = String(req.body?.id || req.body?.nodeId || '').trim();
       const removed = externalRegisteredWorkers.delete(id);
+      workerControlPorts.delete(id);
+      workerLoadStates.delete(id);
       return res.json({
         ok: true,
         removed,
         snapshot: buildRuntimeSnapshot(),
+      });
+    }
+  );
+
+  app.get(
+    '/api/cluster/workers/:id/status',
+    checkBearerAuth,
+    async (
+      req: express.Request<IdRouteParams, WorkerStatusResponse | ApiErrorResponse>,
+      res: express.Response<WorkerStatusResponse | ApiErrorResponse>
+    ) => {
+      const id = paramId(req.params.id).trim();
+      const extNode = externalRegisteredWorkers.get(id);
+      const snap = buildRuntimeSnapshot();
+      const plannedNode = snap.plan.nodes.find((n) => n.nodeId === id && n.role === 'Worker');
+      const node = extNode ?? plannedNode;
+      if (!node) {
+        return res.status(404).json({ ok: false, error: `Unknown worker '${id}'` });
+      }
+      const ctrlPort = workerControlPorts.get(id) ?? node.controlPort ?? null;
+      if (ctrlPort && ctrlPort > 0) {
+        const live = await callWorkerControlEndpoint(node.ip, ctrlPort, 'GET', '/worker/status');
+        if (live.ok && live.loadState) {
+          workerLoadStates.set(id, live.loadState);
+          if (extNode) {
+            extNode.loadState = live.loadState;
+          }
+          return res.json({
+            ok: true,
+            nodeId: id,
+            controlPort: ctrlPort,
+            loadState: live.loadState,
+          });
+        }
+      }
+      return res.json({
+        ok: true,
+        nodeId: id,
+        controlPort: ctrlPort,
+        loadState: defaultWorkerLoadState(node),
       });
     }
   );
@@ -3182,7 +3426,7 @@ async function startServer() {
   app.post(
     '/api/cluster/tuning/auto-apply',
     checkBearerAuth,
-    (
+    async (
       req: express.Request<
         EmptyRouteParams,
         TuningAutoApplyResponse | ApiErrorResponse,
@@ -3196,10 +3440,31 @@ async function startServer() {
       const patch: TuningAutoApplyRequest = isRecord(req.body) ? { ...req.body } : {};
       const reloadIfRunning = Boolean(patch.reloadIfRunning);
       delete patch.reloadIfRunning;
-      tuningConfig = { ...tuningConfig, ...patch };
+      const candidateConfig: BackendTuningConfig = { ...tuningConfig, ...patch };
+      if (reloadIfRunning && (Boolean(upstreamBaseUrl) || engineStatus.running)) {
+        const result = await executeTransactionalReloadServer(
+          activeModel,
+          candidateConfig,
+          false,
+          false
+        );
+        if (result.httpStatus !== 200) {
+          return res.status(result.httpStatus).json(result.payload as ApiErrorResponse);
+        }
+        const okPayload = result.payload as EngineReloadResponse;
+        return res.json({
+          ok: true,
+          reloaded: true,
+          degradedFallback: okPayload.degradedFallback,
+          degradedReason: okPayload.degradedReason ?? null,
+          compatibility: okPayload.compatibility ?? null,
+          snapshot: okPayload.snapshot,
+        });
+      }
+      tuningConfig = candidateConfig;
       return res.json({
         ok: true,
-        reloaded: reloadIfRunning && engineStatus.running,
+        reloaded: false,
         snapshot: buildRuntimeSnapshot(),
       });
     }
@@ -3344,7 +3609,19 @@ async function startServer() {
           }
         }
 
-        return res.json({ ok: true, model });
+        const { nodes } = collectLiveClusterNodes();
+        const learned = learnedProfiles.get(`${model.architecture}:${nodes.length}nodes`) ?? null;
+        const previewPlan = planStarCluster(nodes, model, DEFAULT_THERMAL_LIMITS, tuningConfig, learned);
+        const mmPath = model.mmprojPath?.trim();
+        const mmprojExists = mmPath ? fsSync.existsSync(mmPath) : undefined;
+        const compatibility = validateModelNodeCompatibility(
+          model,
+          nodes,
+          tuningConfig,
+          previewPlan,
+          { mmprojExists }
+        );
+        return res.json({ ok: true, model, compatibility });
       } catch {
         return res.status(404).json({ ok: false, error: `Could not read GGUF file at "${filePath}".` });
       }
@@ -3478,6 +3755,375 @@ async function startServer() {
     }
   );
 
+  async function executeTransactionalReloadServer(
+    targetModel: GgufModelPreset,
+    candidateConfig: BackendTuningConfig,
+    spawnLocalBinary: boolean,
+    enforceFit: boolean
+  ): Promise<{
+    httpStatus: number;
+    payload: EngineReloadResponse | ApiErrorResponse;
+  }> {
+    const { nodes } = collectLiveClusterNodes();
+    const profileKey = `${targetModel.architecture}:${nodes.length}nodes`;
+    const learned = learnedProfiles.get(profileKey) ?? null;
+    const previewPlan = planStarCluster(
+      nodes,
+      targetModel,
+      DEFAULT_THERMAL_LIMITS,
+      candidateConfig,
+      learned
+    );
+    const mmprojPathTrimmed = (targetModel.mmprojPath ?? candidateConfig.mmprojPath ?? '').trim();
+    const mmprojExists = mmprojPathTrimmed ? fsSync.existsSync(mmprojPathTrimmed) : undefined;
+    const compatibility = validateModelNodeCompatibility(
+      targetModel,
+      nodes,
+      candidateConfig,
+      previewPlan,
+      { mmprojExists }
+    );
+    const workerOverflow = previewPlan.nodes.some(
+      (n) =>
+        n.role === 'Worker' &&
+        !n.pruned &&
+        n.allocatedLayers > 0 &&
+        n.allocatedMb > n.safeRamMb + n.safeVramMb + 1
+    );
+
+    if (
+      !compatibility.compatible ||
+      (previewPlan.invariantErrors?.length ?? 0) > 0 ||
+      (!previewPlan.fitsSafely && (previewPlan.useNoMmap || enforceFit || workerOverflow))
+    ) {
+      const errMsg = compatibility.blockers[0]
+        ? `${compatibility.blockers[0].title}: ${compatibility.blockers[0].detail}`
+        : previewPlan.doesNotFitReason || 'Model/node compatibility check failed';
+      return {
+        httpStatus: 422,
+        payload: {
+          ok: false,
+          error: errMsg,
+          compatibility,
+          plan: previewPlan,
+        },
+      };
+    }
+
+    const prevModel = activeModel;
+    const prevConfig = tuningConfig;
+    currentAssignmentEpoch += 1;
+    const epoch = currentAssignmentEpoch;
+    rpcFallbackActive = false;
+    rpcFallbackReason = null;
+
+    const assignedControlWorkers = previewPlan.nodes
+      .filter((n) => n.role === 'Worker' && !n.pruned && n.allocatedLayers > 0)
+      .map((alloc) => ({
+        alloc,
+        ctrlPort: workerControlPorts.get(alloc.nodeId) ?? alloc.controlPort ?? 0,
+      }))
+      .filter((item) => item.ctrlPort > 0);
+
+    const preparedWorkers: Array<{ alloc: (typeof previewPlan.nodes)[number]; ctrlPort: number }> = [];
+    let workerFailure: { nodeId: string; reason: string } | null = null;
+
+    const setFailedLoadState = (
+      alloc: (typeof previewPlan.nodes)[number],
+      code: string,
+      detail: string,
+      existingState?: WorkerLoadState
+    ) => {
+      const failState: WorkerLoadState = existingState ?? {
+        assignmentEpoch: epoch,
+        modelFingerprint: previewPlan.modelFingerprint ?? '',
+        engineFingerprint: previewPlan.engineFingerprint ?? '',
+        modelId: targetModel.id,
+        phase: 'failed',
+        layerStart: alloc.layerStart,
+        layerEnd: alloc.layerEnd,
+        assignedLayers: alloc.allocatedLayers,
+        residentShardMb: 0,
+        diskCacheMb: 0,
+        residentLayersVerified: false,
+        nativeRpcReady: alloc.rpcNativeReady ?? true,
+        errorCode: code,
+        errorDetail: detail,
+        updatedAtMs: Date.now(),
+      };
+      workerLoadStates.set(alloc.nodeId, failState);
+      const ext = externalRegisteredWorkers.get(alloc.nodeId);
+      if (ext) {
+        ext.loadState = failState;
+      }
+    };
+
+    for (const { alloc, ctrlPort } of assignedControlWorkers) {
+      preparedWorkers.push({ alloc, ctrlPort });
+      const ctrlReq: WorkerControlRequest = {
+        assignmentEpoch: epoch,
+        modelFingerprint: previewPlan.modelFingerprint ?? '',
+        engineFingerprint: previewPlan.engineFingerprint ?? '',
+        modelId: targetModel.id,
+        layerStart: alloc.layerStart,
+        layerEnd: alloc.layerEnd,
+        assignedLayers: alloc.allocatedLayers,
+        expectedMb: alloc.allocatedMb,
+        useNoMmap: Boolean(previewPlan.useNoMmap),
+      };
+
+      const prepRes = await callWorkerControlEndpoint(
+        alloc.ip,
+        ctrlPort,
+        'POST',
+        '/worker/prepare',
+        ctrlReq,
+        5000
+      );
+      if (!prepRes.ok) {
+        const msg = prepRes.error || `HTTP ${prepRes.status}`;
+        setFailedLoadState(alloc, prepRes.errorCode || 'PREPARE_FAILED', msg, prepRes.loadState);
+        workerFailure = {
+          nodeId: alloc.nodeId,
+          reason: `Worker ${alloc.nodeId} prepare failed: ${msg}`,
+        };
+        break;
+      }
+      if (prepRes.loadState) {
+        workerLoadStates.set(alloc.nodeId, prepRes.loadState);
+        const ext = externalRegisteredWorkers.get(alloc.nodeId);
+        if (ext) ext.loadState = prepRes.loadState;
+      }
+
+      const loadRes = await callWorkerControlEndpoint(
+        alloc.ip,
+        ctrlPort,
+        'POST',
+        '/worker/load',
+        ctrlReq,
+        20000
+      );
+      if (!loadRes.ok) {
+        const msg = loadRes.error || `HTTP ${loadRes.status}`;
+        setFailedLoadState(alloc, loadRes.errorCode || 'LOAD_FAILED', msg, loadRes.loadState);
+        workerFailure = {
+          nodeId: alloc.nodeId,
+          reason: `Worker ${alloc.nodeId} load failed: ${msg}`,
+        };
+        break;
+      }
+      if (loadRes.loadState) {
+        workerLoadStates.set(alloc.nodeId, loadRes.loadState);
+        const ext = externalRegisteredWorkers.get(alloc.nodeId);
+        if (ext) ext.loadState = loadRes.loadState;
+      }
+
+      const statusRes = await callWorkerControlEndpoint(
+        alloc.ip,
+        ctrlPort,
+        'GET',
+        '/worker/status',
+        undefined,
+        2500
+      );
+      const ls = statusRes.loadState;
+      if (ls) {
+        workerLoadStates.set(alloc.nodeId, ls);
+        const ext = externalRegisteredWorkers.get(alloc.nodeId);
+        if (ext) ext.loadState = ls;
+      }
+      const verified =
+        statusRes.ok &&
+        Boolean(ls) &&
+        ls?.phase === 'ready' &&
+        ls.residentLayersVerified &&
+        ls.assignmentEpoch === epoch &&
+        ls.modelFingerprint === (previewPlan.modelFingerprint ?? '');
+      if (!verified) {
+        const msg =
+          statusRes.error ||
+          `Worker ${alloc.nodeId} failed readiness verification for epoch ${epoch} / ${previewPlan.modelFingerprint ?? ''}`;
+        if (!ls) {
+          setFailedLoadState(alloc, 'READINESS_FAILED', msg);
+        }
+        workerFailure = { nodeId: alloc.nodeId, reason: msg };
+        break;
+      }
+    }
+
+    if (workerFailure) {
+      const rollbackTargets = new Map<string, { alloc: (typeof previewPlan.nodes)[number]; ctrlPort: number }>();
+      for (const item of preparedWorkers) {
+        if (item.alloc.nodeId !== workerFailure.nodeId) {
+          rollbackTargets.set(item.alloc.nodeId, item);
+        }
+      }
+      for (const item of assignedControlWorkers) {
+        if (item.alloc.nodeId === workerFailure.nodeId) continue;
+        const prevState = workerLoadStates.get(item.alloc.nodeId);
+        if (
+          prevState &&
+          (prevState.residentLayersVerified ||
+            prevState.phase === 'ready' ||
+            prevState.phase === 'preparing' ||
+            prevState.phase === 'loading' ||
+            prevState.phase === 'verifying')
+        ) {
+          rollbackTargets.set(item.alloc.nodeId, item);
+        }
+      }
+      for (const { alloc, ctrlPort } of rollbackTargets.values()) {
+        const unloadRes = await callWorkerControlEndpoint(
+          alloc.ip,
+          ctrlPort,
+          'POST',
+          '/worker/unload',
+          { reason: 'reload_rollback' },
+          3000
+        );
+        if (unloadRes.loadState) {
+          workerLoadStates.set(alloc.nodeId, unloadRes.loadState);
+          const ext = externalRegisteredWorkers.get(alloc.nodeId);
+          if (ext) ext.loadState = unloadRes.loadState;
+        }
+      }
+
+      const masterNodes = nodes.filter((n) => n.role === 'Master');
+      const masterPlan = planStarCluster(
+        masterNodes,
+        targetModel,
+        DEFAULT_THERMAL_LIMITS,
+        candidateConfig,
+        learned
+      );
+      const canMasterFallback =
+        Boolean(masterPlan.fitsSafely) || (!masterPlan.useNoMmap && !enforceFit);
+
+      if (canMasterFallback) {
+        activeModel = targetModel;
+        tuningConfig = candidateConfig;
+        rpcFallbackActive = true;
+        rpcFallbackReason = workerFailure.reason;
+        const snap = buildRuntimeSnapshot();
+        const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        engineStatus = {
+          ...engineStatus,
+          running: Boolean(upstreamBaseUrl),
+          hasMmproj: Boolean(activeModel.mmprojPath),
+          mmprojPath: activeModel.mmprojPath ?? null,
+          lastEvent: workerFailure.reason,
+          rpcFallbackActive: true,
+          rpcFallbackReason: workerFailure.reason,
+          reloadProgressPct: 100,
+        };
+        reloadJobs.set(jobId, {
+          id: jobId,
+          status: 'ok',
+          phase: 'ready',
+          pct: 100,
+          message: workerFailure.reason,
+        });
+        return {
+          httpStatus: 200,
+          payload: {
+            ok: true,
+            jobId,
+            status: 'ok',
+            message: workerFailure.reason,
+            cliArgs: snap.plan.cliArgs,
+            assignmentEpoch: epoch,
+            degradedFallback: true,
+            degradedReason: workerFailure.reason,
+            rolledBack: true,
+            compatibility,
+            snapshot: snap,
+          },
+        };
+      }
+
+      activeModel = prevModel;
+      tuningConfig = prevConfig;
+      rpcFallbackActive = false;
+      rpcFallbackReason = null;
+      return {
+        httpStatus: 503,
+        payload: {
+          ok: false,
+          rolledBack: true,
+          error: workerFailure.reason,
+          compatibility,
+          plan: masterPlan,
+        },
+      };
+    }
+
+    activeModel = targetModel;
+    tuningConfig = candidateConfig;
+    const snap = buildRuntimeSnapshot();
+    const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    if (spawnLocalBinary && !upstreamBaseUrl) {
+      const msg =
+        'Configuration validated and applied. No local llama-server binary is installed in this web sandbox — set UPSTREAM_LLAMA_URL to connect a running engine.';
+      engineStatus = {
+        ...engineStatus,
+        running: false,
+        hasMmproj: Boolean(activeModel.mmprojPath),
+        mmprojPath: activeModel.mmprojPath ?? null,
+        lastEvent: msg,
+        rpcFallbackActive: false,
+        rpcFallbackReason: null,
+        reloadProgressPct: 100,
+      };
+      reloadJobs.set(jobId, { id: jobId, status: 'ok', phase: 'ready', pct: 100, message: msg });
+      return {
+        httpStatus: 200,
+        payload: {
+          ok: true,
+          jobId,
+          status: 'ok',
+          message: msg,
+          cliArgs: snap.plan.cliArgs,
+          assignmentEpoch: epoch,
+          degradedFallback: false,
+          degradedReason: null,
+          compatibility,
+          snapshot: snap,
+        },
+      };
+    }
+
+    const msg = upstreamBaseUrl
+      ? `Model configuration applied and synced with ${upstreamBaseUrl}.`
+      : 'Model configuration validated and applied.';
+    engineStatus = {
+      ...engineStatus,
+      running: Boolean(upstreamBaseUrl),
+      hasMmproj: Boolean(activeModel.mmprojPath),
+      mmprojPath: activeModel.mmprojPath ?? null,
+      lastEvent: msg,
+      rpcFallbackActive: false,
+      rpcFallbackReason: null,
+      reloadProgressPct: 100,
+    };
+    reloadJobs.set(jobId, { id: jobId, status: 'ok', phase: 'ready', pct: 100, message: msg });
+    return {
+      httpStatus: 200,
+      payload: {
+        ok: true,
+        jobId,
+        status: 'ok',
+        message: msg,
+        cliArgs: snap.plan.cliArgs,
+        assignmentEpoch: epoch,
+        degradedFallback: false,
+        degradedReason: null,
+        compatibility,
+        snapshot: snap,
+      },
+    };
+  }
+
   app.post(
     '/api/engine/reload',
     checkBearerAuth,
@@ -3587,52 +4233,13 @@ async function startServer() {
         }
       }
 
-      activeModel = targetModel;
-      tuningConfig = candidateConfig;
-      const spawnLocalBinary = Boolean(body.spawnLocalBinary);
-      const snap = buildRuntimeSnapshot();
-
-      const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      if (spawnLocalBinary && !upstreamBaseUrl) {
-        const msg =
-          'Configuration validated and applied. No local llama-server binary is installed in this web sandbox — set UPSTREAM_LLAMA_URL to connect a running engine.';
-        engineStatus = {
-          ...engineStatus,
-          running: false,
-          lastEvent: msg,
-          reloadProgressPct: 100,
-        };
-        reloadJobs.set(jobId, { id: jobId, status: 'ok', phase: 'ready', pct: 100, message: msg });
-        return res.json({
-          ok: true,
-          jobId,
-          status: 'ok',
-          message: msg,
-          cliArgs: snap.plan.cliArgs,
-          snapshot: snap,
-        });
-      }
-
-      const msg = upstreamBaseUrl
-        ? `Model configuration applied and synced with ${upstreamBaseUrl}.`
-        : 'Model configuration validated and applied.';
-      engineStatus = {
-        ...engineStatus,
-        running: Boolean(upstreamBaseUrl),
-        hasMmproj: Boolean(activeModel.mmprojPath),
-        mmprojPath: activeModel.mmprojPath ?? null,
-        lastEvent: msg,
-        reloadProgressPct: 100,
-      };
-      reloadJobs.set(jobId, { id: jobId, status: 'ok', phase: 'ready', pct: 100, message: msg });
-      return res.json({
-        ok: true,
-        jobId,
-        status: 'ok',
-        message: msg,
-        cliArgs: snap.plan.cliArgs,
-        snapshot: snap,
-      });
+      const result = await executeTransactionalReloadServer(
+        targetModel,
+        candidateConfig,
+        Boolean(body.spawnLocalBinary),
+        Boolean(body.enforceFit)
+      );
+      return res.status(result.httpStatus).json(result.payload);
     }
   );
 
@@ -3659,12 +4266,16 @@ async function startServer() {
       _req: express.Request<EmptyRouteParams, EngineStopResponse>,
       res: express.Response<EngineStopResponse>
     ) => {
+      rpcFallbackActive = false;
+      rpcFallbackReason = null;
       engineStatus = {
         ...engineStatus,
         running: false,
         draining: false,
         activeTurns: 0,
         serverType: 'offline',
+        rpcFallbackActive: false,
+        rpcFallbackReason: null,
         lastEvent: 'Engine stopped cleanly.',
         reloadProgressPct: 0,
       };
@@ -4020,6 +4631,7 @@ async function startServer() {
       issuedAtEpochS: ticket.createdAtEpochS,
       singleUseConsumed: true,
       apiToken: process.env.CLUSTER_API_TOKEN?.trim() || null,
+      clusterSecret: CLUSTER_SECRET,
     });
   });
 
@@ -4086,7 +4698,119 @@ async function startServer() {
       _req: express.Request<EmptyRouteParams, HistoryProfilesResponse>,
       res: express.Response<HistoryProfilesResponse>
     ) => {
-      res.json({ profiles: {} });
+      res.json({ profiles: Object.fromEntries(learnedProfiles.entries()) });
+    }
+  );
+
+  app.post(
+    '/api/history/record',
+    checkBearerAuth,
+    (
+      req: express.Request<EmptyRouteParams, { ok: true; profile: LearnedEmaProfile } | ApiErrorResponse>,
+      res: express.Response<{ ok: true; profile: LearnedEmaProfile } | ApiErrorResponse>
+    ) => {
+      if (!isRecord(req.body)) {
+        return res.status(400).json({ ok: false, error: 'Observation payload must be a JSON object' });
+      }
+      const b = req.body;
+      const profileKey = String(b.profileKey ?? b.profile_key ?? '').trim();
+      if (!profileKey) {
+        return res.status(400).json({ ok: false, error: 'Missing profileKey' });
+      }
+      const alpha = 0.3;
+      const obsTok = Number(b.observedTokPerSec ?? b.observed_tok_per_sec ?? 0);
+      const obsTtft = Number(b.observedTtftMs ?? b.observed_ttft_ms ?? 0);
+      const obsVram = Number(b.peakVramMb ?? b.peak_vram_mb ?? 0);
+      const rawBw = b.observedLinkBandwidthMbps ?? b.observed_link_bandwidth_mbps;
+      const obsBw = rawBw !== undefined && rawBw !== null ? Number(rawBw) : NaN;
+      const rawRtt = b.observedLinkRttMs ?? b.observed_link_rtt_ms;
+      const obsRtt = rawRtt !== undefined && rawRtt !== null ? Number(rawRtt) : NaN;
+      const batchSize = Math.min(2048, Math.max(128, Math.round(Number(b.batchSize ?? b.batch_size ?? 1024))));
+      const ubatchSize = Math.min(512, Math.max(64, Math.round(Number(b.ubatchSize ?? b.ubatch_size ?? 256))));
+      const usedNkvo = Boolean(b.usedNkvo ?? b.used_nkvo ?? false);
+      const throttled = Boolean(b.throttled ?? false);
+      const oomOrFail = Boolean(b.oomOrFail ?? b.oom_or_fail ?? false);
+      const tsEpochS = Math.round(Number(b.timestampEpochS ?? b.timestamp_epoch_s ?? Math.floor(Date.now() / 1000)));
+      const rawNodeEff = (isRecord(b.nodeObservedEfficiency) ? b.nodeObservedEfficiency : isRecord(b.node_observed_efficiency) ? b.node_observed_efficiency : {}) as Record<string, unknown>;
+
+      if (learnedProfiles.size >= 256 && !learnedProfiles.has(profileKey)) {
+        const firstKey = learnedProfiles.keys().next().value;
+        if (firstKey) learnedProfiles.delete(firstKey);
+      }
+
+      let entry = learnedProfiles.get(profileKey);
+      if (!entry) {
+        entry = {
+          runs: 0,
+          emaTokPerSec: Math.max(0.1, Number.isFinite(obsTok) ? obsTok : 0.1),
+          emaTtftMs: Math.max(1.0, Number.isFinite(obsTtft) ? obsTtft : 1.0),
+          emaPeakVramMb: Math.max(0.0, Number.isFinite(obsVram) ? obsVram : 0.0),
+          emaLinkBandwidthMbps: 0,
+          emaLinkRttMs: 0,
+          measuredSamples: 0,
+          recommendedBatch: batchSize,
+          recommendedUbatch: ubatchSize,
+          learnedKvOffload: usedNkvo,
+          nodeEfficiency: {},
+          throttleEvents: 0,
+          oomEvents: 0,
+          lastUpdatedEpochS: tsEpochS,
+        };
+      }
+
+      entry.runs += 1;
+      if (entry.runs === 1) {
+        entry.emaTokPerSec = Math.max(0.1, obsTok);
+        entry.emaTtftMs = Math.max(1.0, obsTtft);
+        entry.emaPeakVramMb = Math.max(0.0, obsVram);
+      } else {
+        entry.emaTokPerSec = alpha * obsTok + (1 - alpha) * entry.emaTokPerSec;
+        entry.emaTtftMs = alpha * obsTtft + (1 - alpha) * entry.emaTtftMs;
+        entry.emaPeakVramMb = alpha * obsVram + (1 - alpha) * entry.emaPeakVramMb;
+      }
+
+      const validBw = Number.isFinite(obsBw) && obsBw > 0;
+      const validRtt = Number.isFinite(obsRtt) && obsRtt > 0;
+      if (validBw) {
+        entry.emaLinkBandwidthMbps =
+          (entry.measuredSamples ?? 0) === 0 || (entry.emaLinkBandwidthMbps ?? 0) <= 0
+            ? obsBw
+            : alpha * obsBw + (1 - alpha) * (entry.emaLinkBandwidthMbps ?? obsBw);
+      }
+      if (validRtt) {
+        entry.emaLinkRttMs =
+          (entry.measuredSamples ?? 0) === 0 || (entry.emaLinkRttMs ?? 0) <= 0
+            ? obsRtt
+            : alpha * obsRtt + (1 - alpha) * (entry.emaLinkRttMs ?? obsRtt);
+      }
+      if (validBw || validRtt) {
+        entry.measuredSamples = (entry.measuredSamples ?? 0) + 1;
+      }
+
+      if (throttled) {
+        entry.throttleEvents += 1;
+        entry.recommendedUbatch = Math.max(128, Math.floor(entry.recommendedUbatch / 2));
+      } else if (obsTok > entry.emaTokPerSec * 1.05 && !oomOrFail) {
+        entry.recommendedBatch = batchSize;
+        entry.recommendedUbatch = ubatchSize;
+      }
+
+      entry.learnedKvOffload = usedNkvo;
+      if (oomOrFail) {
+        entry.oomEvents += 1;
+        entry.learnedKvOffload = true;
+        entry.recommendedBatch = Math.max(256, Math.floor(entry.recommendedBatch / 2));
+      }
+
+      for (const [nid, rawVal] of Object.entries(rawNodeEff)) {
+        const val = Math.min(2.0, Math.max(0.25, Number(rawVal)));
+        if (!Number.isFinite(val)) continue;
+        const prev = entry.nodeEfficiency[nid];
+        entry.nodeEfficiency[nid] = prev === undefined ? val : alpha * val + (1 - alpha) * prev;
+      }
+      entry.lastUpdatedEpochS = tsEpochS;
+      learnedProfiles.set(profileKey, entry);
+      return res.json({ ok: true, profile: entry });
     }
   );
 

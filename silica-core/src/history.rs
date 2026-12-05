@@ -15,6 +15,12 @@ pub struct LearnedProfile {
     pub ema_tok_per_sec: f64,
     pub ema_ttft_ms: f64,
     pub ema_peak_vram_mb: f64,
+    #[serde(default)]
+    pub ema_link_bandwidth_mbps: f64,
+    #[serde(default)]
+    pub ema_link_rtt_ms: f64,
+    #[serde(default)]
+    pub measured_samples: u32,
     pub recommended_batch: u32,
     pub recommended_ubatch: u32,
     pub learned_kv_offload: bool,
@@ -25,17 +31,32 @@ pub struct LearnedProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunObservation {
+    #[serde(alias = "profile_key")]
     pub profile_key: String,
+    #[serde(alias = "observed_tok_per_sec")]
     pub observed_tok_per_sec: f64,
+    #[serde(alias = "observed_ttft_ms")]
     pub observed_ttft_ms: f64,
+    #[serde(alias = "peak_vram_mb")]
     pub peak_vram_mb: f64,
+    #[serde(default, alias = "observed_link_bandwidth_mbps")]
+    pub observed_link_bandwidth_mbps: Option<f64>,
+    #[serde(default, alias = "observed_link_rtt_ms")]
+    pub observed_link_rtt_ms: Option<f64>,
+    #[serde(alias = "batch_size")]
     pub batch_size: u32,
+    #[serde(alias = "ubatch_size")]
     pub ubatch_size: u32,
+    #[serde(alias = "used_nkvo")]
     pub used_nkvo: bool,
     pub throttled: bool,
+    #[serde(alias = "oom_or_fail")]
     pub oom_or_fail: bool,
+    #[serde(alias = "node_observed_efficiency")]
     pub node_observed_efficiency: HashMap<String, f64>,
+    #[serde(alias = "timestamp_epoch_s")]
     pub timestamp_epoch_s: u64,
 }
 
@@ -81,6 +102,9 @@ impl ClusterHistoryStore {
                 ema_tok_per_sec: obs.observed_tok_per_sec.max(0.1),
                 ema_ttft_ms: obs.observed_ttft_ms.max(1.0),
                 ema_peak_vram_mb: obs.peak_vram_mb.max(0.0),
+                ema_link_bandwidth_mbps: 0.0,
+                ema_link_rtt_ms: 0.0,
+                measured_samples: 0,
                 recommended_batch: obs.batch_size.clamp(128, 2048),
                 recommended_ubatch: obs.ubatch_size.clamp(64, 512),
                 learned_kv_offload: obs.used_nkvo,
@@ -101,6 +125,37 @@ impl ClusterHistoryStore {
             entry.ema_ttft_ms = alpha * obs.observed_ttft_ms + (1.0 - alpha) * entry.ema_ttft_ms;
             entry.ema_peak_vram_mb =
                 alpha * obs.peak_vram_mb + (1.0 - alpha) * entry.ema_peak_vram_mb;
+        }
+
+        if let Some(bw) = obs
+            .observed_link_bandwidth_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            if entry.measured_samples == 0 || entry.ema_link_bandwidth_mbps <= 0.0 {
+                entry.ema_link_bandwidth_mbps = bw;
+            } else {
+                entry.ema_link_bandwidth_mbps =
+                    alpha * bw + (1.0 - alpha) * entry.ema_link_bandwidth_mbps;
+            }
+        }
+        if let Some(rtt) = obs
+            .observed_link_rtt_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            if entry.measured_samples == 0 || entry.ema_link_rtt_ms <= 0.0 {
+                entry.ema_link_rtt_ms = rtt;
+            } else {
+                entry.ema_link_rtt_ms = alpha * rtt + (1.0 - alpha) * entry.ema_link_rtt_ms;
+            }
+        }
+        if obs
+            .observed_link_bandwidth_mbps
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+            || obs
+                .observed_link_rtt_ms
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        {
+            entry.measured_samples = entry.measured_samples.saturating_add(1);
         }
 
         if obs.throttled {
@@ -153,6 +208,8 @@ mod tests {
             observed_tok_per_sec: 20.0,
             observed_ttft_ms: 400.0,
             peak_vram_mb: 3400.0,
+            observed_link_bandwidth_mbps: Some(450.0),
+            observed_link_rtt_ms: Some(4.0),
             batch_size: 1024,
             ubatch_size: 256,
             used_nkvo: false,
@@ -162,6 +219,9 @@ mod tests {
             timestamp_epoch_s: 1000,
         });
         assert!((p1.ema_tok_per_sec - 20.0).abs() < 1e-6);
+        assert!((p1.ema_link_bandwidth_mbps - 450.0).abs() < 1e-6);
+        assert!((p1.ema_link_rtt_ms - 4.0).abs() < 1e-6);
+        assert_eq!(p1.measured_samples, 1);
         assert!(!p1.learned_kv_offload);
 
         let mut eff2 = HashMap::new();
@@ -171,6 +231,8 @@ mod tests {
             observed_tok_per_sec: 30.0,
             observed_ttft_ms: 300.0,
             peak_vram_mb: 3900.0,
+            observed_link_bandwidth_mbps: Some(550.0),
+            observed_link_rtt_ms: Some(14.0),
             batch_size: 1024,
             ubatch_size: 256,
             used_nkvo: false,
@@ -181,6 +243,9 @@ mod tests {
         });
         // 0.3 * 30 + 0.7 * 20 = 23.0
         assert!((p2.ema_tok_per_sec - 23.0).abs() < 1e-6);
+        assert!((p2.ema_link_bandwidth_mbps - 480.0).abs() < 1e-6);
+        assert!((p2.ema_link_rtt_ms - 7.0).abs() < 1e-6);
+        assert_eq!(p2.measured_samples, 2);
         assert!(p2.learned_kv_offload);
         assert_eq!(p2.recommended_batch, 512);
         // 0.3 * 1.2 + 0.7 * 0.8 = 0.92

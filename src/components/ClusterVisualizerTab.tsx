@@ -85,6 +85,8 @@ interface WorkerLatencyTelemetry {
   jitterMs: number | null;
   pktLossPct: number;
   bandwidthMbps: number;
+  bandwidthMeasured: boolean;
+  negotiatedProtocol: string;
   activationRttMs: number | null;
   samples: number[];
   grade: LatencyGrade;
@@ -387,6 +389,18 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         pktLossPct
       );
 
+      const bandwidthMeasured =
+        (node.bandwidthMeasured ?? cw?.bandwidthMeasured) !== false;
+      const rawProto = node.negotiatedProtocol ?? cw?.negotiatedProtocol;
+      const negotiatedProtocol =
+        rawProto === 'v10_legacy'
+          ? 'V10 LEGACY'
+          : rawProto === 'webgpu'
+            ? 'WEBGPU'
+            : rawProto === 'local_ipc'
+              ? 'LOCAL IPC'
+              : 'V11 HMAC';
+
       return {
         nodeId: node.nodeId,
         label: hwDev?.model || node.label,
@@ -414,6 +428,8 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         jitterMs: summary.jitterMs,
         pktLossPct,
         bandwidthMbps,
+        bandwidthMeasured,
+        negotiatedProtocol,
         activationRttMs,
         samples: historyEntry?.samples ?? [],
         grade,
@@ -799,6 +815,56 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         )}
       </div>
 
+      {/* Degraded Fallback or Compatibility / Fit Deficit Strip */}
+      {(plan.degradedFallback ||
+        (!plan.fitsSafely && (plan.fitVerdict === 'Does Not Fit' || (plan.overflowMb ?? 0) > 0)) ||
+        (plan.compatibility?.blockers.length ?? 0) > 0) && (
+        <div
+          role="status"
+          className={`rounded-lg border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            plan.degradedFallback
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <div className="min-w-0">
+            <span className="font-semibold">
+              {plan.degradedFallback
+                ? `Degraded Fallback · Master-Only Mode${(plan.assignmentEpoch ?? 0) > 0 ? ` (Epoch #${plan.assignmentEpoch})` : ''}`
+                : plan.compatibility?.blockers.length
+                  ? `Compatibility Blocker: ${plan.compatibility.blockers[0].title}`
+                  : `Does Not Fit · ${Math.round(plan.overflowMb ?? 0)} MB Memory Deficit`}
+            </span>
+            <span className="mx-1.5 opacity-60">·</span>
+            <span className="break-words">
+              {plan.degradedFallback
+                ? plan.degradedReason || 'Remote worker failed verification; workers rolled back cleanly.'
+                : plan.compatibility?.blockers[0]?.detail || plan.doesNotFitReason || ''}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {plan.degradedFallback && onAutoBalance && (
+              <button
+                type="button"
+                onClick={onAutoBalance}
+                className="px-2.5 py-1 rounded border border-amber-500/50 bg-white/80 dark:bg-slate-900/80 text-xs font-semibold whitespace-nowrap"
+              >
+                Retry Distributed Load
+              </button>
+            )}
+            {onOpenModels && (
+              <button
+                type="button"
+                onClick={onOpenModels}
+                className="px-2.5 py-1 rounded border border-current/30 text-xs font-medium whitespace-nowrap"
+              >
+                Models Catalog
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* PC Alone vs. Multi-Node Cluster Capacity Bar (70B-120B Proof Strip) */}
       <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="space-y-0.5">
@@ -819,9 +885,25 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               {masterOnlyPct}%
             </span>
           </div>
-          <div className="px-2.5 py-1 rounded border border-emerald-500/30 bg-emerald-500/10">
+          <div
+            className={`px-2.5 py-1 rounded border ${
+              plan.fitVerdict === 'Does Not Fit'
+                ? 'border-rose-500/40 bg-rose-500/10'
+                : plan.degradedFallback
+                  ? 'border-amber-500/40 bg-amber-500/10'
+                  : 'border-emerald-500/30 bg-emerald-500/10'
+            }`}
+          >
             <span className="text-[var(--text-muted)]">Cluster Fit: </span>
-            <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+            <span
+              className={`font-bold ${
+                plan.fitVerdict === 'Does Not Fit'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : plan.degradedFallback
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
               {plan.coveragePct}% ({plan.fitVerdict})
             </span>
           </div>
@@ -1212,17 +1294,27 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                             {w.label}
                           </span>
                           <span
-                            className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide ${
+                            className={`text-[10px] font-semibold ${
                               w.telemetrySource === 'live'
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
                             }`}
                           >
-                            {w.telemetrySource === 'live' ? 'Live' : 'Estimated'}
+                            · {w.telemetrySource === 'live' ? 'Live' : 'Est.'}
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-500 dark:text-slate-400">
                           {w.ip}:{w.rpcPort} ·{' '}
+                          <span
+                            className={
+                              w.negotiatedProtocol === 'V10 LEGACY'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : ''
+                            }
+                          >
+                            {w.negotiatedProtocol}
+                          </span>
+                          {' · '}
                           {w.isStandby
                             ? 'STANDBY (0L)'
                             : `L${w.layerStart}–L${w.layerEnd} (${w.allocatedLayers}L)`}
@@ -1330,7 +1422,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                           {formatRttMs(w.currentRttMs)}
                         </div>
                         <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                          {Math.round(w.bandwidthMbps)} Mbps
+                          {Math.round(w.bandwidthMbps)} Mbps ({w.bandwidthMeasured ? 'measured' : 'est'})
                         </div>
                       </td>
 
@@ -1437,7 +1529,9 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         {allCardNodes.map((node, i) => {
           const cap = Math.max(1, node.safeRamMb + node.safeVramMb);
           const used = node.allocatedMb || 0;
-          const pct = Math.min(100, Math.round((used / cap) * 100));
+          const rawPct = Math.round((used / cap) * 100);
+          const isOverCap = used > cap + 1;
+          const pct = Math.min(100, Math.max(0, rawPct));
           const color = NODE_COLORS[i % NODE_COLORS.length];
           const accel = node.accelerationProfile;
           const cw = connectedWorkers.find((w) => w.nodeId === node.nodeId);
@@ -1445,6 +1539,17 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
           const liveRttMs =
             node.role === 'Master' ? 0.1 : (latencyInfo?.currentRttMs ?? node.rttMs);
           const isSelected = selectedWorkerId === node.nodeId;
+          const loadState = node.loadState ?? cw?.loadState ?? null;
+          const rawProto = node.negotiatedProtocol ?? cw?.negotiatedProtocol;
+          const protoText =
+            node.role === 'Master'
+              ? 'LOCAL IPC'
+              : rawProto === 'v10_legacy'
+                ? 'V10 LEGACY'
+                : rawProto === 'webgpu'
+                  ? 'WEBGPU'
+                  : 'V11 HMAC';
+          const bwMeasured = (node.bandwidthMeasured ?? cw?.bandwidthMeasured) !== false;
 
           return (
             <div
@@ -1473,7 +1578,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                   </span>
                 </div>
                 <span className="text-[10px] text-[var(--text-muted)] shrink-0">
-                  {node.allocatedLayers > 0 ? `L${node.layerStart}–L${node.layerEnd}` : 'STANDBY'}
+                  {protoText} · {node.allocatedLayers > 0 ? `L${node.layerStart}–L${node.layerEnd}` : 'STANDBY'}
                 </span>
               </div>
 
@@ -1487,8 +1592,8 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-[var(--text-muted)]">Safe Cap Residency</span>
-                  <span className="text-[var(--text-primary)] font-semibold">
-                    {formatMem(used)} / {formatMem(cap)} ({pct}%)
+                  <span className={`font-semibold ${isOverCap ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--text-primary)]'}`}>
+                    {formatMem(used)} / {formatMem(cap)} ({rawPct}%{isOverCap ? ' OVER' : ''})
                   </span>
                 </div>
                 <div className="h-1.5 w-full rounded-xs bg-[var(--surface-2)] overflow-hidden">
@@ -1496,21 +1601,31 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     className="h-full transition-all duration-300"
                     style={{
                       width: `${pct}%`,
-                      backgroundColor: pct > 88 ? '#F59E0B' : color.stroke,
+                      backgroundColor: isOverCap ? '#E11D48' : pct > 88 ? '#F59E0B' : color.stroke,
                     }}
                   />
                 </div>
+                {node.role === 'Worker' && loadState && (
+                  <div
+                    className={`text-[10px] truncate ${
+                      loadState.phase === 'failed'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : loadState.residentLayersVerified
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-[var(--text-muted)]'
+                    }`}
+                    title={loadState.errorDetail ?? undefined}
+                  >
+                    {loadState.phase.toUpperCase()} (E{loadState.assignmentEpoch}) · {Math.round(loadState.residentShardMb)} MB RAM · {Math.round(loadState.diskCacheMb)} MB Disk Cache
+                    {loadState.residentLayersVerified ? ' · Verified' : ''}
+                  </div>
+                )}
               </div>
 
               {/* Footer Telemetry */}
               <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between text-[10px] text-[var(--text-muted)] tabular-nums">
                 <span>
-                  {latencyInfo?.linkType || node.linkType} · {formatRttMs(liveRttMs)}
-                  {latencyInfo?.p95RttMs !== null && latencyInfo?.p95RttMs !== undefined
-                    ? ` (p95 ${formatRttMs(latencyInfo.p95RttMs)})`
-                    : latencyInfo?.telemetrySource === 'estimated'
-                      ? ' (est)'
-                      : ''}
+                  {latencyInfo?.linkType || node.linkType} · {formatRttMs(liveRttMs)} · {Math.round(node.bandwidthMbps ?? 0)} Mbps ({node.role === 'Master' || bwMeasured ? 'meas' : 'est'})
                 </span>
                 <span>
                   {(node.tempC ?? 0).toFixed(1)}°C · {cw ? `${Math.round(cw.cpuUsagePct || 0)}% CPU` : `${Math.round(masterHardware?.cpuUsagePct || 18)}% CPU`}

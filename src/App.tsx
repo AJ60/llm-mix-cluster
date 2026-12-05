@@ -73,6 +73,18 @@ const EMPTY_PLAN: StarClusterPlan = {
   tierLabel: 'Waiting for coordinator',
   masterId: '',
   fitVerdict: 'Streaming',
+  fitsInMemory: false,
+  fitsSafely: false,
+  doesNotFitReason: null,
+  overflowMb: 0,
+  degradedFallback: false,
+  degradedReason: null,
+  modelFingerprint: '',
+  engineFingerprint: '',
+  topologyFingerprint: '',
+  assignmentEpoch: 0,
+  workerEndpoints: [],
+  invariantErrors: [],
   totalSafePoolMb: 0,
   totalVramPoolMb: 0,
   neededMb: 0,
@@ -656,18 +668,31 @@ export function App() {
         });
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
+          status?: string;
           error?: string;
           message?: string;
           jobId?: string;
+          degradedFallback?: boolean;
+          degradedReason?: string | null;
+          compatibility?: {
+            compatible?: boolean;
+            blockers?: Array<{ title?: string; detail?: string }>;
+          };
           snapshot?: RuntimeClusterSnapshot;
         };
         if (!res.ok || data.ok === false) {
-          const message = data.error || 'Model reload failed.';
+          if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
+          const firstBlocker = data.compatibility?.blockers?.[0];
+          const message =
+            data.error ||
+            (firstBlocker?.title
+              ? `${firstBlocker.title}: ${firstBlocker.detail ?? ''}`
+              : 'Model reload failed.');
           toast('error', message);
           return { ok: false, message };
         }
 
-        if (data.jobId) {
+        if (data.jobId && data.status === 'running') {
           let job: { status: string; pct: number; message: string } | null = null;
           for (let attempt = 0; attempt < 600; attempt += 1) {
             await new Promise((resolve) => window.setTimeout(resolve, 250));
@@ -703,8 +728,10 @@ export function App() {
 
         if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
         markConfigDirty(false);
-        const message = data.message || 'Model configuration applied and validated.';
-        toast('success', message);
+        const message = data.degradedFallback
+          ? `Degraded Fallback active: ${data.degradedReason || data.message || 'Running on Master only after worker rollback.'}`
+          : data.message || 'Model configuration applied and validated.';
+        toast(data.degradedFallback ? 'error' : 'success', message);
         return { ok: true, message };
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to reach coordinator.';

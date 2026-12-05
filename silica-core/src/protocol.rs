@@ -38,6 +38,21 @@ pub struct GgufHandshakeFrame {
     pub status: WorkerHandshakeStatus,
 }
 
+pub fn protocol_label(rpc_version: u32) -> &'static str {
+    match rpc_version {
+        HANDSHAKE_VERSION_V11 => "v11_hmac",
+        HANDSHAKE_VERSION_V10 => "v10_legacy",
+        9 => "v9_legacy",
+        _ => "webgpu",
+    }
+}
+
+impl GgufHandshakeFrame {
+    pub fn negotiated_protocol(&self) -> &'static str {
+        protocol_label(self.rpc_version)
+    }
+}
+
 /// Bit-exact Rust reference implementation of the 32-byte keyed auth token.
 pub fn compute_cluster_auth_token(secret: &str, challenge: &[u8]) -> [u8; 32] {
     let mut state: [u64; 4] = [
@@ -522,15 +537,17 @@ pub fn format_v10_probe_debug_dump(
     rtt_ms: f64,
 ) -> String {
     let reply_version = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+    let negotiated = protocol_label(reply_version);
     let verified = decoded.is_some();
     let mut out = format!(
         "[silica-v10-handshake-debug] coordinator_probe addr={} result={} \
-         handshakeVerified={} rtt_ms={:.2}\n\
+         handshakeVerified={} negotiated_protocol={} rtt_ms={:.2}\n\
          \x20 request.raw_hex={} nonce_hex={} mac_hex={}\n\
          \x20 reply.raw_hex={} rpc_version={} nonce_echo_hex={} cap_mac_hex={}",
         addr,
         verdict,
         verified,
+        negotiated,
         rtt_ms,
         hex_bytes(request),
         hex_bytes(expected_nonce),
@@ -1088,5 +1105,60 @@ mod tests {
             tampered[24] ^= 1;
             assert!(verify_v11_reply(secret, &tampered, &nonce_arr).is_none());
         }
+    }
+
+    #[test]
+    fn probe_automatically_falls_back_from_v11_to_legacy_v10() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let secret = "clusterd-default-hmac-key";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_secret = secret.to_string();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut head = [0u8; 4];
+                if stream.read_exact(&mut head).is_err() {
+                    continue;
+                }
+                if head[0] == 14 {
+                    // ggml HELLO liveness packet: ignore rest and wait for next probe
+                    continue;
+                }
+                let mut rest = [0u8; 28];
+                if stream.read_exact(&mut rest).is_err() {
+                    continue;
+                }
+                let mut frame = [0u8; 32];
+                frame[0..4].copy_from_slice(&head);
+                frame[4..32].copy_from_slice(&rest);
+                if &head == HANDSHAKE_MAGIC_V11 {
+                    // Simulate legacy worker that refuses v11 and closes immediately
+                    continue;
+                }
+                if let Some(req) = decode_v10_request(&server_secret, &frame) {
+                    let reply = encode_v10_reply(
+                        &server_secret,
+                        &req.nonce,
+                        3072,
+                        4,
+                        FLAG_PLATFORM_ANDROID as u16,
+                        WorkerHandshakeStatus::Ready,
+                    );
+                    stream.write_all(&reply).expect("write v10 reply");
+                    break;
+                }
+            }
+        });
+
+        let (frame, _rtt) =
+            probe_worker_handshake(addr, secret, Duration::from_secs(2)).expect("v10 fallback");
+        assert_eq!(frame.rpc_version, HANDSHAKE_VERSION_V10);
+        assert_eq!(frame.negotiated_protocol(), "v10_legacy");
+        assert_eq!(frame.safe_cap_mb, 3072);
+        server.join().expect("server");
     }
 }

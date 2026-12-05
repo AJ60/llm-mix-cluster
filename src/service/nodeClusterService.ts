@@ -74,10 +74,10 @@ export function parseQrPairingPayload(raw: string): {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  if (trimmed.toLowerCase().startsWith('clusterd://')) {
+  if (trimmed.toLowerCase().startsWith('clusterd://') || trimmed.toLowerCase().startsWith('silica://')) {
     const qIdx = trimmed.indexOf('?');
     const query = qIdx >= 0 ? trimmed.slice(qIdx + 1) : '';
-    let master = '127.0.0.1:8080';
+    let master = '127.0.0.1:3000';
     let secret = 'clusterd-default-hmac-key';
     for (const part of query.split('&')) {
       const eq = part.indexOf('=');
@@ -251,7 +251,8 @@ export const ClusterQrCodec = {
         ? new TextDecoder().decode(packet.subarray(10, 10 + secretLen))
         : 'clusterd-default-secret';
 
-    return `clusterd://pair?master=${packet[1]}.${packet[2]}.${packet[3]}.${packet[4]}:${masterPort}&rpc=${rpcPort}&secret=${secret}`;
+    const baseUri = `clusterd://pair?master=${packet[1]}.${packet[2]}.${packet[3]}.${packet[4]}:${masterPort}&rpc=${rpcPort}`;
+    return secretLen > 0 ? `${baseUri}&secret=${secret}` : baseUri;
   },
 };
 
@@ -668,7 +669,7 @@ export function createInitialTelemetryState(developerModeEnabled: boolean): Devi
     lastTrimLevel: 0,
     pairedMasterAddress: 'Not Paired (USB 127.0.0.1:50052 Ready)',
     isScanningMaster: false,
-    pairingQrPayload: `clusterd://pair?master=127.0.0.1:8080&rpc=50052&secret=${secret}`,
+    pairingQrPayload: 'clusterd://pair?master=127.0.0.1:3000&rpc=50055',
     calibration: {
       isCalibrated: false,
       isCalibrating: false,

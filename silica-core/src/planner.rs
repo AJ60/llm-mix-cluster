@@ -53,6 +53,39 @@ pub enum ThermalState {
     EmergencyOffload,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerLoadPhase {
+    #[default]
+    Idle,
+    Preparing,
+    Loading,
+    Verifying,
+    Ready,
+    Failed,
+    Unloading,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerLoadState {
+    pub assignment_epoch: u64,
+    pub model_fingerprint: String,
+    pub engine_fingerprint: String,
+    pub model_id: String,
+    pub phase: WorkerLoadPhase,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub assigned_layers: u32,
+    pub resident_shard_mb: f64,
+    pub disk_cache_mb: f64,
+    pub resident_layers_verified: bool,
+    pub native_rpc_ready: bool,
+    pub error_code: Option<String>,
+    pub error_detail: Option<String>,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveNodeInput {
     pub node_id: String,
@@ -98,6 +131,14 @@ pub struct LiveNodeInput {
     pub secondary_cpu_rpc_port: Option<u16>,
     #[serde(default)]
     pub secondary_cpu_safe_cap_mb: f64,
+    #[serde(default)]
+    pub negotiated_protocol: Option<String>,
+    #[serde(default)]
+    pub bandwidth_measured: bool,
+    #[serde(default)]
+    pub control_port: Option<u16>,
+    #[serde(default)]
+    pub load_state: Option<WorkerLoadState>,
 }
 
 fn serialize_manual_tensor_split<S>(
@@ -320,6 +361,40 @@ pub struct PlannedNodeAllocation {
     pub ram_boost_tier: Option<String>,
     #[serde(default)]
     pub secondary_cpu_rpc_addr: Option<String>,
+    #[serde(default)]
+    pub negotiated_protocol: Option<String>,
+    #[serde(default)]
+    pub bandwidth_measured: bool,
+    #[serde(default)]
+    pub control_port: Option<u16>,
+    #[serde(default)]
+    pub load_state: Option<WorkerLoadState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibilitySeverity {
+    Blocker,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityIssue {
+    pub code: String,
+    pub severity: CompatibilitySeverity,
+    pub title: String,
+    pub detail: String,
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityReport {
+    pub compatible: bool,
+    pub blockers: Vec<CompatibilityIssue>,
+    pub warnings: Vec<CompatibilityIssue>,
+    pub checked_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,8 +434,132 @@ pub struct ClusterPlanOutput {
     pub device_list_arg: Option<String>,
     #[serde(default)]
     pub tier_allocations: Vec<TierAllocation>,
+    #[serde(default)]
+    pub fits_safely: bool,
+    #[serde(default)]
+    pub does_not_fit_reason: Option<String>,
+    #[serde(default)]
+    pub overflow_mb: f64,
+    #[serde(default)]
+    pub degraded_fallback: bool,
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub model_fingerprint: String,
+    #[serde(default)]
+    pub engine_fingerprint: String,
+    #[serde(default)]
+    pub topology_fingerprint: String,
+    #[serde(default)]
+    pub worker_endpoints: Vec<String>,
+    #[serde(default)]
+    pub invariant_errors: Vec<String>,
     pub nodes: Vec<PlannedNodeAllocation>,
     pub cli_args: Vec<String>,
+}
+
+fn short_sha256_hex(input: &str) -> String {
+    let digest = crate::protocol::sha256_bytes(input.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        hex.push_str(&format!("{:02x}", byte));
+    }
+    hex
+}
+
+/// Verifies placement safety invariants across active spans, caps, RPC readiness, and CLI args.
+pub fn validate_plan_invariants(
+    plan: &ClusterPlanOutput,
+    total_layers: u32,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if total_layers == 0 {
+        errors.push("Model must declare at least 1 layer".to_string());
+        return Err(errors);
+    }
+    if let Err(err) = validate_stock_llama_cpp_flags(&plan.cli_args) {
+        errors.push(err);
+    }
+
+    let mut covered = vec![0u8; total_layers as usize];
+    let mut active_endpoints = std::collections::HashSet::new();
+
+    for node in &plan.nodes {
+        if node.layer_count == 0 {
+            if node.layer_start.is_some() || node.layer_end.is_some() {
+                errors.push(format!(
+                    "Node {} has layer_count=0 but non-empty layer span",
+                    node.node_id
+                ));
+            }
+            continue;
+        }
+        if node.pruned {
+            errors.push(format!(
+                "Pruned node {} cannot hold {} layers",
+                node.node_id, node.layer_count
+            ));
+        }
+        if !node.is_master {
+            if !node.native_rpc_ready {
+                errors.push(format!(
+                    "Worker {} assigned layers without native_rpc_ready",
+                    node.node_id
+                ));
+            }
+            let cap = node.safe_cap_mb + node.vram_safe_mb;
+            if node.alloc_mb > cap + 1.0 {
+                errors.push(format!(
+                    "Worker {} exceeds safe cap ({:.1} MB > {:.1} MB)",
+                    node.node_id, node.alloc_mb, cap
+                ));
+            }
+            if let Some(ref ep) = node.rpc_addr {
+                if !active_endpoints.insert(ep.clone()) {
+                    errors.push(format!("Duplicate active worker RPC endpoint {}", ep));
+                }
+            }
+        } else if plan.fits_safely {
+            let cap = node.safe_cap_mb + node.vram_safe_mb;
+            if node.alloc_mb > cap + 1.0 {
+                errors.push(format!(
+                    "Master {} exceeds safe cap ({:.1} MB > {:.1} MB)",
+                    node.node_id, node.alloc_mb, cap
+                ));
+            }
+        }
+
+        match (node.layer_start, node.layer_end) {
+            (Some(start), Some(end))
+                if end >= start
+                    && (end - start + 1) == node.layer_count
+                    && end < total_layers =>
+            {
+                for layer in start..=end {
+                    covered[layer as usize] = covered[layer as usize].saturating_add(1);
+                }
+            }
+            _ => {
+                errors.push(format!(
+                    "Invalid contiguous layer span on {} ({:?}..{:?}, count={})",
+                    node.node_id, node.layer_start, node.layer_end, node.layer_count
+                ));
+            }
+        }
+    }
+
+    for (layer, &count) in covered.iter().enumerate() {
+        if count != 1 {
+            errors.push(format!("Layer {} coverage count is {} (expected 1)", layer, count));
+            break;
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 /// Evaluates non-root safe physical memory cap:
@@ -874,6 +1073,10 @@ pub fn compute_cluster_plan(
                 .secondary_cpu_rpc_port
                 .filter(|&p| p > 0)
                 .map(|p| format!("{}:{}", node.ip, p)),
+            negotiated_protocol: node.negotiated_protocol.clone(),
+            bandwidth_measured: node.bandwidth_measured || node.is_master,
+            control_port: node.control_port,
+            load_state: node.load_state.clone(),
         });
     }
 
@@ -1133,6 +1336,7 @@ pub fn compute_cluster_plan(
     let total_kv_mb: f64 = profiles.iter().map(|l| l.kv_cache_mb).sum();
     let total_layer_weights_mb: f64 = profiles.iter().map(|l| l.total_weight_mb).sum();
     let total_model_need_mb = card.master_pinned_overhead_mb + total_layer_weights_mb + total_kv_mb;
+    let used_fallback_counts = counts.is_none();
     let counts = counts.unwrap_or_else(|| fallback_counts(&final_layer_costs, &pinned, &caps));
 
     let mut cursor = 0u32;
@@ -1975,7 +2179,69 @@ pub fn compute_cluster_plan(
         }
     }
 
-    ClusterPlanOutput {
+    let model_fingerprint = short_sha256_hex(&format!(
+        "{}|{}|{}|{:.0}|{}|{}|{:?}|{}",
+        card.basename,
+        card.path,
+        card.block_count,
+        card.file_size_mb,
+        card.quant_label,
+        card.vocab_hash,
+        card.arch_mode,
+        card.mmproj_path.as_deref().unwrap_or("")
+    ));
+    let engine_fingerprint = short_sha256_hex(&format!(
+        "{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}",
+        effective_context,
+        cfg.kv_cache_quant,
+        cfg.flash_attn,
+        cfg.moe_cpu_offload,
+        cfg.gpu_offload_layers,
+        effective_threads,
+        cfg.batch_size,
+        cfg.ubatch_size,
+        use_no_mmap
+    ));
+    let topology_fingerprint = short_sha256_hex(
+        &allocations
+            .iter()
+            .map(|a| {
+                format!(
+                    "{}:{}:{:?}..{:?}:{:.0}",
+                    a.node_id, a.pruned, a.layer_start, a.layer_end, a.safe_cap_mb + a.vram_safe_mb
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
+    );
+
+    let worker_overflow_mb: f64 = allocations
+        .iter()
+        .filter(|a| !a.is_master && !a.pruned && a.layer_count > 0)
+        .map(|a| (a.alloc_mb - (a.safe_cap_mb + a.vram_safe_mb)).max(0.0))
+        .sum();
+    let master_overflow_mb: f64 = (allocations[master_idx].alloc_mb
+        - (allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb))
+        .max(0.0);
+    let overflow_mb = (master_overflow_mb + worker_overflow_mb)
+        .max((total_model_need_mb - total_safe_pool_mb).max(0.0));
+    let mut fits_safely = !used_fallback_counts && overflow_mb <= 1.0;
+    let mut does_not_fit_reason = if fits_safely {
+        None
+    } else {
+        Some(format!(
+            "Cluster safe pool ({:.0} MB) cannot fit {:.0} MB model within safe caps ({:.0} MB deficit)",
+            total_safe_pool_mb, total_model_need_mb, overflow_mb
+        ))
+    };
+
+    let worker_endpoints: Vec<String> = allocations
+        .iter()
+        .filter(|a| !a.is_master && !a.pruned && a.layer_count > 0)
+        .filter_map(|a| a.rpc_addr.clone())
+        .collect();
+
+    let mut plan = ClusterPlanOutput {
         total_safe_pool_mb,
         total_model_need_mb,
         effective_context,
@@ -1993,8 +2259,163 @@ pub fn compute_cluster_plan(
         rpc_endpoints_csv,
         device_list_arg,
         tier_allocations,
+        fits_safely,
+        does_not_fit_reason: does_not_fit_reason.clone(),
+        overflow_mb: overflow_mb.round(),
+        degraded_fallback: false,
+        degraded_reason: None,
+        model_fingerprint,
+        engine_fingerprint,
+        topology_fingerprint,
+        worker_endpoints,
+        invariant_errors: Vec::new(),
         nodes: allocations,
         cli_args,
+    };
+    if let Err(errors) = validate_plan_invariants(&plan, card.block_count) {
+        fits_safely = false;
+        if does_not_fit_reason.is_none() {
+            does_not_fit_reason = Some(errors.join("; "));
+        }
+        plan.fits_safely = fits_safely;
+        plan.does_not_fit_reason = does_not_fit_reason;
+        plan.invariant_errors = errors;
+    }
+    plan
+}
+
+pub fn validate_model_node_compatibility(
+    card: &GgufModelCard,
+    nodes: &[LiveNodeInput],
+    cfg: &ModelLoadConfig,
+    plan: &ClusterPlanOutput,
+    mmproj_missing: bool,
+) -> CompatibilityReport {
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+
+    if card.block_count == 0 {
+        blockers.push(CompatibilityIssue {
+            code: "INVALID_LAYER_COUNT".to_string(),
+            severity: CompatibilitySeverity::Blocker,
+            title: "Invalid model layer count".to_string(),
+            detail: format!("Model \"{}\" declares 0 layers; at least 1 transformer layer is required.", card.name),
+            node_id: None,
+        });
+    }
+    if cfg.context_length == 0 {
+        blockers.push(CompatibilityIssue {
+            code: "INVALID_CONTEXT".to_string(),
+            severity: CompatibilitySeverity::Blocker,
+            title: "Invalid context window".to_string(),
+            detail: "Requested context length must be greater than 0.".to_string(),
+            node_id: None,
+        });
+    }
+    if mmproj_missing {
+        blockers.push(CompatibilityIssue {
+            code: "MMPROJ_NOT_FOUND".to_string(),
+            severity: CompatibilitySeverity::Blocker,
+            title: "Missing multimodal projector file".to_string(),
+            detail: format!(
+                "Configured mmproj file \"{}\" does not exist on disk.",
+                card.mmproj_path.as_deref().unwrap_or("")
+            ),
+            node_id: Some("master-host".to_string()),
+        });
+    }
+    if card.quant_label.to_ascii_uppercase().starts_with("TQ") && cfg.flash_attn {
+        blockers.push(CompatibilityIssue {
+            code: "TERNARY_FLASH_ATTN".to_string(),
+            severity: CompatibilitySeverity::Blocker,
+            title: "Ternary quant incompatible with FlashAttention".to_string(),
+            detail: format!(
+                "Quantization {} cannot run with FlashAttention enabled (-fa on). Disable FlashAttention before loading.",
+                card.quant_label
+            ),
+            node_id: Some("master-host".to_string()),
+        });
+    }
+
+    let master_vram_total = nodes
+        .iter()
+        .find(|n| n.is_master)
+        .map(|n| n.vram_total_mb)
+        .unwrap_or(0.0);
+    let gpu_offload_requested = cfg.gpu_offload_layers.unwrap_or(1) > 0;
+    if card.arch_mode == ModelArchMode::MoE
+        && master_vram_total > 0.0
+        && master_vram_total <= 4300.0
+        && !cfg.moe_cpu_offload
+        && gpu_offload_requested
+        && card.expert_count >= 32
+        && card.file_size_mb >= 9000.0
+    {
+        blockers.push(CompatibilityIssue {
+            code: "LEGACY_VULKAN_MOE_OFFLOAD".to_string(),
+            severity: CompatibilitySeverity::Blocker,
+            title: "4 GB GPU requires MoE expert CPU offload".to_string(),
+            detail: format!(
+                "Large MoE ({:.0} MB, {} experts) on <=4 GB VRAM without moeCpuOffload risks Vulkan allocation failure.",
+                card.file_size_mb, card.expert_count
+            ),
+            node_id: Some("master-host".to_string()),
+        });
+    }
+    if !plan.invariant_errors.is_empty() {
+        blockers.push(CompatibilityIssue {
+            code: "INVARIANT_VIOLATION".to_string(),
+            severity: CompatibilitySeverity::Blocker,
+            title: "Placement safety invariant failed".to_string(),
+            detail: plan.invariant_errors.join("; "),
+            node_id: None,
+        });
+    }
+
+    for node in nodes.iter().filter(|n| !n.is_master) {
+        if !node.native_rpc_ready {
+            warnings.push(CompatibilityIssue {
+                code: "WORKERS_NOT_NATIVE_READY".to_string(),
+                severity: CompatibilitySeverity::Warning,
+                title: "Handshake-only worker skipped for compute".to_string(),
+                detail: format!("{} verified TCP/HMAC handshake but lacks native ggml RPC opcode support.", node.label),
+                node_id: Some(node.node_id.clone()),
+            });
+        }
+        if !node.bandwidth_measured {
+            warnings.push(CompatibilityIssue {
+                code: "ESTIMATED_LINK_BANDWIDTH".to_string(),
+                severity: CompatibilitySeverity::Warning,
+                title: "Estimated link bandwidth in use".to_string(),
+                detail: format!(
+                    "{} link throughput ({:.0} Mbps) is estimated from transport rather than live BWPR echo.",
+                    node.label, node.bandwidth_mbps
+                ),
+                node_id: Some(node.node_id.clone()),
+            });
+        }
+    }
+    for alloc in &plan.nodes {
+        if alloc.thermal_state != ThermalState::Cool {
+            warnings.push(CompatibilityIssue {
+                code: "THERMAL_THROTTLE_ACTIVE".to_string(),
+                severity: CompatibilitySeverity::Warning,
+                title: "Thermal throttling active".to_string(),
+                detail: format!("{} is in {:?} thermal state.", alloc.label, alloc.thermal_state),
+                node_id: Some(alloc.node_id.clone()),
+            });
+        }
+    }
+
+    let checked_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    CompatibilityReport {
+        compatible: blockers.is_empty(),
+        blockers,
+        warnings,
+        checked_at_ms,
     }
 }
 
@@ -3105,5 +3526,35 @@ mod tests {
             off_ngl < on_ngl,
             "expected full-layer cost ({off_ngl}) < attention-only cost ({on_ngl})"
         );
+    }
+
+    #[test]
+    fn overflowing_model_flags_fits_safely_false_and_validates_invariants() {
+        let card = sample_card(48, 800.0, ModelArchMode::Dense, None);
+        let nodes = vec![master_node(8192.0, 2048.0)];
+        let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+        assert!(!plan.fits_safely);
+        assert!(plan.overflow_mb > 0.0);
+        assert!(plan.does_not_fit_reason.is_some());
+        assert!(plan.invariant_errors.is_empty(), "{:?}", plan.invariant_errors);
+        assert!(!plan.model_fingerprint.is_empty());
+        assert!(!plan.engine_fingerprint.is_empty());
+        assert!(!plan.topology_fingerprint.is_empty());
+    }
+
+    #[test]
+    fn validate_compatibility_flags_ternary_flash_attn_and_missing_mmproj() {
+        let mut card = sample_card(24, 200.0, ModelArchMode::Ternary, Some("/missing/mmproj.gguf"));
+        card.quant_label = "TQ1_0".to_string();
+        let nodes = vec![master_node(16384.0, 8192.0)];
+        let cfg = ModelLoadConfig {
+            flash_attn: true,
+            ..Default::default()
+        };
+        let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
+        let report = validate_model_node_compatibility(&card, &nodes, &cfg, &plan, true);
+        assert!(!report.compatible);
+        assert!(report.blockers.iter().any(|b| b.code == "TERNARY_FLASH_ATTN"));
+        assert!(report.blockers.iter().any(|b| b.code == "MMPROJ_NOT_FOUND"));
     }
 }

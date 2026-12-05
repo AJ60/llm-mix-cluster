@@ -32,7 +32,10 @@ data class LayerResidency(
     val allCached: Boolean,
     val missingLayers: List<Int>,
     val cachedBytes: Long,
-    val capability: String
+    val capability: String,
+    val diskCacheMb: Double = cachedBytes / (1024.0 * 1024.0),
+    val residentShardMb: Double = 0.0,
+    val residentLayersVerified: Boolean = capability == "resident_rpc" && allCached
 )
 
 /**
@@ -168,6 +171,8 @@ object TensorCacheManager {
         capability: String
     ): LayerResidency {
         val result = checkLayerRangeCached(context, modelHash, layerStart, layerEnd)
+        val diskMb = result.cachedBytes / (1024.0 * 1024.0)
+        val isNativeResident = capability == "resident_rpc"
         return LayerResidency(
             modelHash = modelHash,
             layerStart = layerStart,
@@ -176,7 +181,10 @@ object TensorCacheManager {
             allCached = result.allCached,
             missingLayers = result.missingLayers,
             cachedBytes = result.cachedBytes,
-            capability = capability
+            capability = capability,
+            diskCacheMb = diskMb,
+            residentShardMb = 0.0,
+            residentLayersVerified = isNativeResident && result.allCached
         )
     }
 

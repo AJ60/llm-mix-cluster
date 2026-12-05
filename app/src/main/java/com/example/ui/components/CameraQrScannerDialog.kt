@@ -217,13 +217,13 @@ object ClusterQrCodec {
         val masterPort = ((packet[5].toInt() and 0xFF) shl 8) or (packet[6].toInt() and 0xFF)
         val rpcPort = ((packet[7].toInt() and 0xFF) shl 8) or (packet[8].toInt() and 0xFF)
         val secretLen = (packet[9].toInt() and 0xFF).coerceIn(0, 17)
-        val secret = if (secretLen > 0) {
-            String(packet, 10, secretLen, Charsets.UTF_8)
+        val baseUri = "clusterd://pair?master=$ip0.$ip1.$ip2.$ip3:$masterPort&rpc=$rpcPort"
+        return if (secretLen > 0) {
+            val secret = String(packet, 10, secretLen, Charsets.UTF_8)
+            "$baseUri&secret=$secret"
         } else {
-            "clusterd-default-secret"
+            baseUri
         }
-
-        return "clusterd://pair?master=$ip0.$ip1.$ip2.$ip3:$masterPort&rpc=$rpcPort&secret=$secret"
     }
 
     private fun verifyFinderCores(matrix: Array<BooleanArray>): Boolean {
@@ -368,7 +368,7 @@ fun CameraQrScannerDialog(
     }
 
     var qrInput by remember {
-        mutableStateOf("clusterd://pair?master=192.168.1.10:8080&rpc=50052&secret=${telemetry.clusterSecret}")
+        mutableStateOf("clusterd://pair?master=192.168.1.10:3000&rpc=50055")
     }
     var scannedBanner by remember { mutableStateOf<String?>(null) }
 
@@ -503,7 +503,7 @@ fun CameraQrScannerDialog(
                     FilterChip(
                         selected = qrInput.contains("127.0.0.1"),
                         onClick = {
-                            qrInput = "clusterd://pair?master=127.0.0.1:3000&rpc=50052&secret=${telemetry.clusterSecret}"
+                            qrInput = "clusterd://pair?master=127.0.0.1:3000&rpc=50055"
                         },
                         label = { Text("USB Master") },
                         modifier = Modifier
@@ -513,7 +513,7 @@ fun CameraQrScannerDialog(
                     FilterChip(
                         selected = qrInput.contains("192.168."),
                         onClick = {
-                            qrInput = "clusterd://pair?master=192.168.1.10:3000&rpc=50052&secret=${telemetry.clusterSecret}"
+                            qrInput = "clusterd://pair?master=192.168.1.10:3000&rpc=50055"
                         },
                         label = { Text("LAN Wi-Fi Master") },
                         modifier = Modifier

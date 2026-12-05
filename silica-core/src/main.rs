@@ -44,7 +44,10 @@ use futures_util::StreamExt;
 use gguf::{inspect_gguf_file, GgufModelCard};
 use hardware::probe_real_host_hardware;
 use history::{ClusterHistoryStore, RunObservation};
-use planner::{compute_cluster_plan, LinkTransport, LiveNodeInput, ModelLoadConfig, NodeOs};
+use planner::{
+    compute_cluster_plan, validate_model_node_compatibility, LinkTransport, LiveNodeInput,
+    ModelLoadConfig, NodeOs,
+};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use speculative::{validate_draft_vocab, SpeculativeMode};
@@ -109,6 +112,7 @@ struct AppState {
     assignment_epoch: Arc<AtomicU64>,
     baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
     pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
+    cluster_secret: String,
     port: u16,
 }
 
@@ -134,6 +138,8 @@ struct ReloadModelRequest {
     model_path: serde_json::Value,
     #[serde(alias = "tuningConfig")]
     config: Option<serde_json::Value>,
+    #[serde(default, alias = "enforceFit")]
+    enforce_fit: Option<bool>,
 }
 
 fn resolve_model_path(value: &serde_json::Value) -> Result<String, String> {
@@ -355,6 +361,7 @@ async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
             "isOnline": true,
             "isWorkerRunning": true,
             "handshakeVerified": n.handshake_verified,
+            "negotiatedProtocol": n.negotiated_protocol.as_deref().unwrap_or("v11_hmac"),
             "totalRamMb": n.total_ram_mb,
             "availableRamMb": n.available_ram_mb,
             "vramMb": n.vram_total_mb,
@@ -365,10 +372,13 @@ async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
             "storageFreeMb": n.storage_free_mb,
             "computeTflops": n.compute_tflops,
             "bandwidthMbps": n.bandwidth_mbps,
+            "bandwidthMeasured": n.bandwidth_measured,
             "rttMs": n.rtt_p95_ms,
             "pktLossPct": n.pkt_loss_pct,
             "platformLabel": format!("{:?}", n.os),
             "linkType": format!("{:?}", n.transport),
+            "controlPort": n.control_port,
+            "loadState": n.load_state,
         })).collect::<Vec<_>>(),
         "host": hw,
         "verifiedWorkers": workers,
@@ -429,6 +439,7 @@ fn build_register_worker_payload(
         "ok": true,
         "nodeId": node.node_id,
         "handshakeVerified": node.handshake_verified,
+        "negotiatedProtocol": node.negotiated_protocol.as_deref().unwrap_or("v11_hmac"),
         "probeRttMs": node.rtt_p95_ms,
         "probeBwMbps": node.bandwidth_mbps,
         "node": node,
@@ -439,6 +450,8 @@ fn build_register_worker_payload(
         "layerStart": layer_start,
         "layerEnd": layer_end,
         "allocatedMb": allocated_mb,
+        "controlPort": node.control_port,
+        "loadState": node.load_state,
         "recommendedConfig": recommended_config
     })
 }
@@ -491,6 +504,58 @@ async fn unregister_worker_handler(
     Json(serde_json::json!({ "ok": true, "removed": removed }))
 }
 
+async fn query_worker_control_status(
+    state: &AppState,
+    worker: &LiveNodeInput,
+) -> Option<planner::WorkerLoadState> {
+    let ctrl_port = worker.control_port.filter(|p| *p > 0)?;
+    let url = format!("http://{}:{}/worker/status", worker.ip, ctrl_port);
+    let mut req = state
+        .http_client
+        .get(&url)
+        .timeout(Duration::from_millis(1200));
+    if let Some(ref token) = state.api_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let ls_val = json.get("loadState")?.clone();
+    serde_json::from_value::<planner::WorkerLoadState>(ls_val).ok()
+}
+
+async fn worker_status_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(worker) = state.registry.get_worker(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": format!("Unknown worker '{}'", id) })),
+        )
+            .into_response();
+    };
+    let live_ls = query_worker_control_status(&state, &worker).await;
+    let load_state = if let Some(ls) = live_ls {
+        state.registry.set_worker_load_state(&id, ls.clone()).await;
+        ls
+    } else {
+        worker.load_state.clone().unwrap_or_default()
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "nodeId": worker.node_id,
+            "controlPort": worker.control_port,
+            "loadState": load_state,
+        })),
+    )
+        .into_response()
+}
+
 async fn inspect_gguf_handler(
     State(state): State<AppState>,
     Json(req): Json<InspectRequest>,
@@ -513,12 +578,30 @@ async fn inspect_gguf_handler(
     match inspected {
         Ok(card) => {
             let model = model_card_to_preset(&card);
+            let nodes = collect_nodes(&state).await;
+            let mut cfg = state.load_config.read().await.clone();
+            if req.context_length.is_some() {
+                cfg.context_length = ctx;
+            }
+            if req.kv_cache_quant.is_some() {
+                cfg.kv_cache_quant = kvq;
+            }
+            let preview_plan = compute_cluster_plan(&card, &nodes, &cfg, None);
+            let mmproj_missing = card
+                .mmproj_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .is_some_and(|p| !PathBuf::from(p).exists());
+            let compat =
+                validate_model_node_compatibility(&card, &nodes, &cfg, &preview_plan, mmproj_missing);
             *state.active_card.write().await = Some(card.clone());
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true, "model": model, "modelCard": card,
-                    "architecture": format!("{:?}", card.arch_mode), "layers": card.block_count
+                    "architecture": format!("{:?}", card.arch_mode), "layers": card.block_count,
+                    "compatibility": compat
                 })),
             )
         }
@@ -526,6 +609,95 @@ async fn inspect_gguf_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e })),
         ),
+    }
+}
+
+async fn post_worker_control(
+    state: &AppState,
+    ip: &str,
+    ctrl_port: u16,
+    endpoint: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+) -> Result<planner::WorkerLoadState, (String, String, Option<planner::WorkerLoadState>)> {
+    let url = format!("http://{}:{}{}", ip, ctrl_port, endpoint);
+    let mut req = state.http_client.post(&url).timeout(timeout).json(payload);
+    if let Some(ref token) = state.api_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(|e| {
+        (
+            "WORKER_UNREACHABLE".to_string(),
+            format!("{} unreachable: {}", url, e),
+            None,
+        )
+    })?;
+    let status = resp.status();
+    let json: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    let load_state = json
+        .get("loadState")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<planner::WorkerLoadState>(v).ok());
+    if !status.is_success() || json.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let err_code = json
+            .get("errorCode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("WORKER_CONTROL_ERROR")
+            .to_string();
+        let err_msg = json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{} returned HTTP {}", endpoint, status));
+        return Err((err_code, err_msg, load_state));
+    }
+    load_state.ok_or_else(|| {
+        (
+            "WORKER_INVALID_RESPONSE".to_string(),
+            format!("{} omitted loadState", endpoint),
+            None,
+        )
+    })
+}
+
+async fn rollback_worker_allocations(
+    state: &AppState,
+    prepared: &[(LiveNodeInput, planner::PlannedNodeAllocation)],
+    card: &GgufModelCard,
+    plan: &planner::ClusterPlanOutput,
+    epoch: u64,
+    failed_node_id: Option<&str>,
+    reason: &str,
+) {
+    for (node, alloc) in prepared {
+        let Some(ctrl_port) = node.control_port.filter(|p| *p > 0) else {
+            continue;
+        };
+        let payload = serde_json::json!({
+            "assignmentEpoch": epoch,
+            "modelFingerprint": plan.model_fingerprint,
+            "engineFingerprint": plan.engine_fingerprint,
+            "modelId": card.basename,
+            "layerStart": alloc.layer_start.map(|v| v as i32).unwrap_or(-1),
+            "layerEnd": alloc.layer_end.map(|v| v as i32).unwrap_or(-1),
+            "assignedLayers": 0,
+            "expectedMb": 0.0,
+            "reason": reason,
+        });
+        if let Ok(ls) = post_worker_control(
+            state,
+            &node.ip,
+            ctrl_port,
+            "/worker/unload",
+            &payload,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            if failed_node_id != Some(node.node_id.as_str()) {
+                state.registry.set_worker_load_state(&node.node_id, ls).await;
+            }
+        }
     }
 }
 
@@ -752,59 +924,59 @@ async fn perform_reload(
         }
     }
 
-    let hw = cached_hardware(&state).await;
-    let master_os = match hw.os_name.as_str() {
-        "windows" => NodeOs::Windows,
-        _ => NodeOs::Linux,
-    };
-    let mut nodes = vec![LiveNodeInput {
-        node_id: "master-host".to_string(),
-        label: format!("{} (Master)", hw.hostname),
-        is_master: true,
-        os: master_os,
-        ip: "127.0.0.1".to_string(),
-        rpc_port: 50052,
-        transport: LinkTransport::Local,
-        total_ram_mb: hw.total_ram_mb,
-        available_ram_mb: hw.available_ram_mb,
-        vram_total_mb: hw.vram_total_mb,
-        vram_free_mb: hw.vram_free_mb,
-        mem_bw_gbps: measured_mem_bw_gbps(),
-        big_cores: hw.big_cores,
-        rtt_p95_ms: 0.2,
-        bandwidth_mbps: 10000.0,
-        pkt_loss_pct: 0.0,
-        temp_c: hw.gpu_temp_c.max(hw.cpu_temp_c),
-        thermal_headroom: 0.2,
-        cpu_usage_pct: hw.cpu_usage_pct,
-        gpu_usage_pct: hw.gpu_usage_pct,
-        storage_total_mb: hw.storage_total_mb,
-        storage_free_mb: hw.storage_free_mb,
-        compute_tflops: if hw.vram_total_mb > 0.0 { 24.0 } else { 7.8 },
-        handshake_verified: true,
-        native_rpc_ready: true,
-        ggml_rpc_port: None,
-        heartbeat_age_s: 0,
-        local_gpus: {
-            let mut gpus = hw.local_gpus.clone();
-            if gpus.is_empty() && !cfg.binary_path.as_deref().unwrap_or("").trim().is_empty() {
-                gpus = crate::hardware::probe_llama_local_devices(
-                    cfg.binary_path.as_deref(),
-                    hw.total_ram_mb,
-                );
-            }
-            gpus
-        },
-        ..Default::default()
-    }];
-    nodes.extend(state.registry.active_verified_workers().await);
+    let enforce_fit = req.enforce_fit.unwrap_or(false);
+    execute_transactional_reload(state, card, cfg, enforce_fit).await
+}
 
+async fn execute_transactional_reload(
+    state: AppState,
+    card: GgufModelCard,
+    cfg: ModelLoadConfig,
+    enforce_fit: bool,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let nodes = collect_nodes(&state).await;
     let history_guard = state.history.read().await;
     let profile_key = format!("{}:{}nodes", card.architecture, nodes.len());
     let learned = history_guard.profiles.get(&profile_key).cloned();
     drop(history_guard);
 
-    let plan = compute_cluster_plan(&card, &nodes, &cfg, learned.as_ref());
+    let mut plan = compute_cluster_plan(&card, &nodes, &cfg, learned.as_ref());
+    let mmproj_missing = card
+        .mmproj_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|p| !PathBuf::from(p).exists());
+    let compat = validate_model_node_compatibility(&card, &nodes, &cfg, &plan, mmproj_missing);
+    let worker_overflow = plan
+        .nodes
+        .iter()
+        .filter(|n| !n.is_master && !n.pruned && n.layer_count > 0)
+        .any(|n| n.alloc_mb > n.safe_cap_mb + n.vram_safe_mb + 1.0);
+
+    if !compat.compatible
+        || !plan.invariant_errors.is_empty()
+        || (!plan.fits_safely && (plan.use_no_mmap || enforce_fit || worker_overflow))
+    {
+        let err_msg = compat
+            .blockers
+            .first()
+            .map(|b| format!("{}: {}", b.title, b.detail))
+            .or_else(|| plan.does_not_fit_reason.clone())
+            .unwrap_or_else(|| "Model/node compatibility check failed".to_string());
+        report_reload_progress(&state, None, "error", 100, &err_msg).await;
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err_msg,
+                "compatibility": compat,
+                "plan": plan,
+                "modelCard": card,
+            })),
+        );
+    }
+
     let binary = cfg
         .binary_path
         .as_deref()
@@ -817,14 +989,234 @@ async fn perform_reload(
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| "llama-server".to_string());
-    *state.active_card.write().await = Some(card.clone());
-    *state.load_config.write().await = cfg;
-    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
-    invalidate_snapshot_cache(&state).await;
-    save_cluster_state(&state).await;
+    let epoch = state.assignment_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     report_reload_progress(&state, None, "planning", 45, "Layer placement planned").await;
-    report_reload_progress(&state, None, "spawning", 65, "Starting llama-server").await;
 
+    let assigned_control_workers: Vec<(LiveNodeInput, planner::PlannedNodeAllocation)> = plan
+        .nodes
+        .iter()
+        .filter(|alloc| !alloc.is_master && !alloc.pruned && alloc.layer_count > 0)
+        .filter_map(|alloc| {
+            nodes
+                .iter()
+                .find(|n| n.node_id == alloc.node_id && n.control_port.is_some())
+                .cloned()
+                .map(|node| (node, alloc.clone()))
+        })
+        .collect();
+
+    let mut prepared_workers: Vec<(LiveNodeInput, planner::PlannedNodeAllocation)> = Vec::new();
+    let mut worker_failure: Option<(String, String)> = None;
+    if !assigned_control_workers.is_empty() {
+        report_reload_progress(
+            &state,
+            None,
+            "workers",
+            55,
+            "Preparing and loading distributed worker shards",
+        )
+        .await;
+    }
+    for (node, alloc) in &assigned_control_workers {
+        let Some(ctrl_port) = node.control_port.filter(|p| *p > 0) else {
+            continue;
+        };
+        let layer_start = alloc.layer_start.map(|v| v as i32).unwrap_or(-1);
+        let layer_end = alloc.layer_end.map(|v| v as i32).unwrap_or(-1);
+        let control_req = serde_json::json!({
+            "assignmentEpoch": epoch,
+            "modelFingerprint": plan.model_fingerprint,
+            "engineFingerprint": plan.engine_fingerprint,
+            "modelId": card.basename,
+            "layerStart": layer_start,
+            "layerEnd": layer_end,
+            "assignedLayers": alloc.layer_count,
+            "expectedMb": alloc.alloc_mb,
+            "useNoMmap": plan.use_no_mmap,
+        });
+        prepared_workers.push((node.clone(), alloc.clone()));
+
+        let prep_res = post_worker_control(
+            &state,
+            &node.ip,
+            ctrl_port,
+            "/worker/prepare",
+            &control_req,
+            Duration::from_secs(5),
+        )
+        .await;
+        match prep_res {
+            Ok(ls) => {
+                state.registry.set_worker_load_state(&node.node_id, ls).await;
+            }
+            Err((code, msg, maybe_ls)) => {
+                let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
+                    assignment_epoch: epoch,
+                    model_fingerprint: plan.model_fingerprint.clone(),
+                    engine_fingerprint: plan.engine_fingerprint.clone(),
+                    model_id: card.basename.clone(),
+                    phase: planner::WorkerLoadPhase::Failed,
+                    layer_start,
+                    layer_end,
+                    assigned_layers: alloc.layer_count,
+                    resident_shard_mb: 0.0,
+                    disk_cache_mb: 0.0,
+                    resident_layers_verified: false,
+                    native_rpc_ready: node.native_rpc_ready,
+                    error_code: Some(code.clone()),
+                    error_detail: Some(msg.clone()),
+                    updated_at_ms: 0,
+                });
+                state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                worker_failure = Some((node.node_id.clone(), format!("Worker {} prepare failed: {}", node.node_id, msg)));
+                break;
+            }
+        }
+
+        let load_res = post_worker_control(
+            &state,
+            &node.ip,
+            ctrl_port,
+            "/worker/load",
+            &control_req,
+            Duration::from_secs(20),
+        )
+        .await;
+        match load_res {
+            Ok(ls) => {
+                state.registry.set_worker_load_state(&node.node_id, ls).await;
+            }
+            Err((code, msg, maybe_ls)) => {
+                let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
+                    assignment_epoch: epoch,
+                    model_fingerprint: plan.model_fingerprint.clone(),
+                    engine_fingerprint: plan.engine_fingerprint.clone(),
+                    model_id: card.basename.clone(),
+                    phase: planner::WorkerLoadPhase::Failed,
+                    layer_start,
+                    layer_end,
+                    assigned_layers: alloc.layer_count,
+                    resident_shard_mb: 0.0,
+                    disk_cache_mb: 0.0,
+                    resident_layers_verified: false,
+                    native_rpc_ready: node.native_rpc_ready,
+                    error_code: Some(code.clone()),
+                    error_detail: Some(msg.clone()),
+                    updated_at_ms: 0,
+                });
+                state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                worker_failure = Some((node.node_id.clone(), format!("Worker {} load failed: {}", node.node_id, msg)));
+                break;
+            }
+        }
+
+        let verified_ls = query_worker_control_status(&state, node).await;
+        let valid = verified_ls.as_ref().is_some_and(|ls| {
+            ls.phase == planner::WorkerLoadPhase::Ready
+                && ls.resident_layers_verified
+                && ls.assignment_epoch == epoch
+                && ls.model_fingerprint == plan.model_fingerprint
+        });
+        if let Some(ls) = verified_ls {
+            state.registry.set_worker_load_state(&node.node_id, ls).await;
+        }
+        if !valid {
+            worker_failure = Some((
+                node.node_id.clone(),
+                format!(
+                    "Worker {} failed readiness verification for epoch {} / {}",
+                    node.node_id, epoch, plan.model_fingerprint
+                ),
+            ));
+            break;
+        }
+    }
+
+    if let Some((failed_id, reason)) = worker_failure {
+        rollback_worker_allocations(
+            &state,
+            &prepared_workers,
+            &card,
+            &plan,
+            epoch,
+            Some(&failed_id),
+            "reload_rollback",
+        )
+        .await;
+        let mut fallback_nodes = collect_nodes(&state).await;
+        for n in &mut fallback_nodes {
+            if !n.is_master {
+                n.native_rpc_ready = false;
+            }
+        }
+        let mut fallback_plan = compute_cluster_plan(&card, &fallback_nodes, &cfg, learned.as_ref());
+        fallback_plan.degraded_fallback = true;
+        fallback_plan.degraded_reason = Some(reason.clone());
+        for alloc in &mut fallback_plan.nodes {
+            if !alloc.is_master {
+                if let Some(orig) = nodes.iter().find(|n| n.node_id == alloc.node_id) {
+                    alloc.native_rpc_ready = orig.native_rpc_ready;
+                }
+                alloc.prune_reason = Some(reason.clone());
+            }
+        }
+        let can_master_fallback = fallback_plan.fits_safely || (!fallback_plan.use_no_mmap && !enforce_fit);
+        if can_master_fallback {
+            if let Ok(status) = state
+                .engine
+                .hot_reload_llama_server_with_fallback(
+                    &binary,
+                    fallback_plan.cli_args.clone(),
+                    card.name.clone(),
+                    card.mmproj_path.is_some(),
+                    Duration::from_secs(30),
+                    Some(reason.clone()),
+                )
+                .await
+            {
+                *state.active_card.write().await = Some(card.clone());
+                *state.load_config.write().await = cfg;
+                invalidate_snapshot_cache(&state).await;
+                save_cluster_state(&state).await;
+                report_reload_progress(&state, None, "ready", 100, &reason).await;
+                let snapshot = build_snapshot(&state).await;
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "degradedFallback": true,
+                        "degradedReason": reason,
+                        "rolledBack": true,
+                        "assignmentEpoch": epoch,
+                        "compatibility": compat,
+                        "message": status.last_event,
+                        "status": status,
+                        "snapshot": snapshot,
+                        "cliArgs": fallback_plan.cli_args,
+                        "spawned": status.running,
+                        "plan": fallback_plan,
+                        "modelCard": card,
+                    })),
+                );
+            }
+        }
+        invalidate_snapshot_cache(&state).await;
+        report_reload_progress(&state, None, "error", 100, &reason).await;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "rolledBack": true,
+                "error": reason,
+                "compatibility": compat,
+                "plan": fallback_plan,
+                "modelCard": card,
+                "snapshot": build_snapshot(&state).await,
+            })),
+        );
+    }
+
+    report_reload_progress(&state, None, "spawning", 65, "Starting llama-server").await;
     let rpc_worker_count = plan
         .cli_args
         .windows(2)
@@ -856,27 +1248,65 @@ async fn perform_reload(
         .await
     {
         Ok(status) => {
+            if status.rpc_fallback_active {
+                rollback_worker_allocations(
+                    &state,
+                    &prepared_workers,
+                    &card,
+                    &plan,
+                    epoch,
+                    None,
+                    "engine_rpc_fallback",
+                )
+                .await;
+                plan.degraded_fallback = true;
+                plan.degraded_reason = status.rpc_fallback_reason.clone();
+            }
+            *state.active_card.write().await = Some(card.clone());
+            *state.load_config.write().await = cfg;
             invalidate_snapshot_cache(&state).await;
+            save_cluster_state(&state).await;
             report_reload_progress(&state, None, "ready", 100, "Engine ready").await;
             let snapshot = build_snapshot(&state).await;
             let spawned = status.running;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "ok": true, "message": status.last_event, "status": status,
-                    "snapshot": snapshot, "cliArgs": plan.cli_args,
-                    "spawned": spawned, "plan": plan, "modelCard": card
+                    "ok": true,
+                    "assignmentEpoch": epoch,
+                    "degradedFallback": status.rpc_fallback_active,
+                    "degradedReason": status.rpc_fallback_reason,
+                    "compatibility": compat,
+                    "message": status.last_event,
+                    "status": status,
+                    "snapshot": snapshot,
+                    "cliArgs": plan.cli_args,
+                    "spawned": spawned,
+                    "plan": plan,
+                    "modelCard": card
                 })),
             )
         }
         Err(e) => {
+            rollback_worker_allocations(
+                &state,
+                &prepared_workers,
+                &card,
+                &plan,
+                epoch,
+                None,
+                "engine_spawn_failed",
+            )
+            .await;
             invalidate_snapshot_cache(&state).await;
             report_reload_progress(&state, None, "error", 100, &e).await;
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "ok": false,
+                    "rolledBack": true,
                     "error": e,
+                    "compatibility": compat,
                     "plan": plan,
                     "modelCard": card,
                     "snapshot": build_snapshot(&state).await
@@ -1347,6 +1777,7 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         native_rpc_ready: true,
         ggml_rpc_port: None,
         heartbeat_age_s: 0,
+        negotiated_protocol: Some("local_ipc".to_string()),
         local_gpus: {
             let mut gpus = hw.local_gpus.clone();
             for gpu in &mut gpus {
@@ -1399,6 +1830,7 @@ fn plan_to_ui(
     plan: &planner::ClusterPlanOutput,
     nodes: &[LiveNodeInput],
     card: &GgufModelCard,
+    assignment_epoch: u64,
 ) -> serde_json::Value {
     let kv_per_layer_mb = plan.kv_per_layer_mb;
     let layer_weight_mb = plan.layer_weight_mb / card.block_count.max(1) as f64;
@@ -1457,8 +1889,10 @@ fn plan_to_ui(
                 "rttMs": input.map(|i| i.rtt_p95_ms).unwrap_or(0.0),
                 "pktLossPct": input.map(|i| i.pkt_loss_pct).unwrap_or(0.0),
                 "bandwidthMbps": input.map(|i| i.bandwidth_mbps).unwrap_or(0.0),
+                "bandwidthMeasured": n.bandwidth_measured,
                 "tempC": input.map(|i| i.temp_c).unwrap_or(0.0),
                 "handshakeVerified": input.map(|i| i.handshake_verified).unwrap_or(n.is_master),
+                "negotiatedProtocol": n.negotiated_protocol.as_deref().or_else(|| input.and_then(|i| i.negotiated_protocol.as_deref())).unwrap_or(if n.is_master { "local_ipc" } else { "v11_hmac" }),
                 "rpcNativeReady": n.native_rpc_ready,
                 "isConnected": !n.pruned,
                 "safeRamMb": n.safe_cap_mb,
@@ -1490,17 +1924,20 @@ fn plan_to_ui(
                 "ramBoostMb": n.ram_boost_mb,
                 "ramBoostTier": n.ram_boost_tier,
                 "secondaryCpuRpcAddr": n.secondary_cpu_rpc_addr,
+                "controlPort": n.control_port,
+                "loadState": n.load_state,
             })
         })
         .collect::<Vec<_>>();
-    let node_sum: f64 = node_values
-        .iter()
-        .map(|n| n["allocatedMb"].as_f64().unwrap_or(0.0))
-        .sum();
-    let coverage = if plan.total_model_need_mb > 0.0 {
-        (node_sum / plan.total_model_need_mb * 100.0).min(100.0)
+    let raw_pool_coverage = if plan.total_model_need_mb > 0.0 {
+        (plan.total_safe_pool_mb / plan.total_model_need_mb * 100.0).min(100.0)
     } else {
         0.0
+    };
+    let coverage = if !plan.fits_safely {
+        raw_pool_coverage.min(99.0)
+    } else {
+        raw_pool_coverage
     };
     let thermal_rank = |state: planner::ThermalState| match state {
         planner::ThermalState::Cool => 0u8,
@@ -1515,7 +1952,7 @@ fn plan_to_ui(
         .max()
         .unwrap_or(0);
     let overall_thermal = ["COOL", "WARN", "SHED_25", "EMERGENCY_OFFLOAD"][worst_thermal as usize];
-    let tier_code = if coverage >= 99.0 {
+    let tier_code = if coverage >= 99.0 && plan.fits_safely {
         "S"
     } else if coverage >= 75.0 {
         "A"
@@ -1524,9 +1961,13 @@ fn plan_to_ui(
     } else {
         "C"
     };
-    let fit_verdict = if coverage >= 99.0 {
+    let fit_verdict = if plan.degraded_fallback {
+        "Degraded Fallback"
+    } else if !plan.fits_safely || !plan.invariant_errors.is_empty() {
+        "Does Not Fit"
+    } else if plan.use_no_mmap {
         "Fast"
-    } else if coverage >= 60.0 {
+    } else if coverage >= 99.0 {
         "Best Fit"
     } else {
         "Streaming"
@@ -1536,6 +1977,18 @@ fn plan_to_ui(
         "tierLabel": format!("Rust clusterd plan ({:.0}%)", coverage),
         "masterId": "master-host",
         "fitVerdict": fit_verdict,
+        "fitsInMemory": plan.fits_safely,
+        "fitsSafely": plan.fits_safely,
+        "doesNotFitReason": plan.does_not_fit_reason,
+        "overflowMb": plan.overflow_mb,
+        "degradedFallback": plan.degraded_fallback,
+        "degradedReason": plan.degraded_reason,
+        "modelFingerprint": plan.model_fingerprint,
+        "engineFingerprint": plan.engine_fingerprint,
+        "topologyFingerprint": plan.topology_fingerprint,
+        "assignmentEpoch": assignment_epoch,
+        "workerEndpoints": plan.worker_endpoints,
+        "invariantErrors": plan.invariant_errors,
         "totalSafePoolMb": plan.total_safe_pool_mb,
         "totalVramPoolMb": nodes.iter().map(|n| n.vram_free_mb).sum::<f64>(),
         "neededMb": plan.total_model_need_mb,
@@ -1735,6 +2188,8 @@ fn compute_snapshot_plan(
         let reason = rpc_fallback_reason
             .unwrap_or("RPC fallback active — running master-only")
             .to_string();
+        fallback_plan.degraded_fallback = true;
+        fallback_plan.degraded_reason = Some(reason.clone());
         for alloc in &mut fallback_plan.nodes {
             if !alloc.is_master {
                 if let Some(orig) = nodes.iter().find(|n| n.node_id == alloc.node_id) {
@@ -1787,6 +2242,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             .as_ref()
             .map(|p| serde_json::to_value(p).unwrap_or(serde_json::Value::Null))
             .unwrap_or(serde_json::Value::Null);
+        let assignment_epoch = state.assignment_epoch.load(Ordering::Relaxed);
         let computed = compute_snapshot_plan(
             card,
             &nodes,
@@ -1796,7 +2252,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             eng.rpc_fallback_active,
             eng.rpc_fallback_reason.as_deref(),
         );
-        plan = plan_to_ui(&computed, &nodes, card);
+        plan = plan_to_ui(&computed, &nodes, card, assignment_epoch);
         tuning_advice = tuning_advisor::analyze(&plan, card, &cfg, &nodes);
     }
     // Always report live workers even when no model is loaded, so the UI can
@@ -1850,6 +2306,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
                 "memBwGbps": node.mem_bw_gbps,
                 "computeTflops": node.compute_tflops,
                 "bandwidthMbps": node.bandwidth_mbps,
+                "bandwidthMeasured": node.bandwidth_measured,
                 "rttMs": node.rtt_p95_ms,
                 "pktLossPct": node.pkt_loss_pct,
                 "cpuUsagePct": node.cpu_usage_pct,
@@ -1857,6 +2314,7 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
                 "backendType": backend_type,
                 "connectionStatus": connection_status,
                 "handshakeVerified": node.handshake_verified,
+                "negotiatedProtocol": node.negotiated_protocol.as_deref().unwrap_or("v11_hmac"),
                 "nativeRpcReady": node.native_rpc_ready,
                 "heartbeatAgeS": node.heartbeat_age_s,
                 "swapTotalMb": node.swap_total_mb,
@@ -1866,6 +2324,8 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
                 "ramBoostTier": node.ram_boost_tier,
                 "secondaryCpuRpcPort": node.secondary_cpu_rpc_port,
                 "secondaryCpuSafeCapMb": node.secondary_cpu_safe_cap_mb,
+                "controlPort": node.control_port,
+                "loadState": node.load_state,
             })
         })
         .collect();
@@ -2383,51 +2843,35 @@ async fn tuning_auto_apply_handler(
         .or_else(|| payload.get("patch"))
         .unwrap_or(&payload);
     cfg = merge_load_config(&cfg, patch_source);
-    *state.load_config.write().await = cfg.clone();
-    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
-    invalidate_snapshot_cache(&state).await;
-
     let reload_requested = payload
         .get("reloadIfRunning")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let status = state.engine.status().await;
-    let reloaded = if reload_requested && status.running {
-        let active_card = state.active_card.read().await.clone();
-        match active_card {
-            Some(card) => {
-                let nodes = collect_nodes(&state).await;
-                let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
-                let binary = std::env::var("SILICA_LLAMA_SERVER_BINARY")
-                    .unwrap_or_else(|_| "llama-server".to_string());
-                state
-                    .engine
-                    .hot_reload_llama_server(
-                        &binary,
-                        plan.cli_args,
-                        card.name.clone(),
-                        card.mmproj_path.is_some(),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .is_ok()
-            }
-            None => false,
-        }
-    } else {
-        false
-    };
 
-    Json(serde_json::json!({
-        "ok": true,
-        "reloaded": reloaded,
-        "message": if reloaded {
-            "Rust planner tuning applied and engine reloaded"
-        } else {
-            "Rust planner tuning configuration applied"
-        },
-        "snapshot": build_snapshot(&state).await
-    }))
+    if reload_requested && status.running {
+        if let Some(card) = state.active_card.read().await.clone() {
+            let (code, Json(mut body)) =
+                execute_transactional_reload(state.clone(), card, cfg, false).await;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("reloaded".to_string(), serde_json::json!(code.is_success()));
+            }
+            return (code, Json(body));
+        }
+    }
+
+    *state.load_config.write().await = cfg;
+    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+    invalidate_snapshot_cache(&state).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "reloaded": false,
+            "message": "Rust planner tuning configuration applied",
+            "snapshot": build_snapshot(&state).await
+        })),
+    )
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -2895,6 +3339,7 @@ async fn pairing_claim_handler(
         "issuedAtEpochS": created_at,
         "singleUseConsumed": true,
         "apiToken": state.api_token,
+        "clusterSecret": state.cluster_secret,
     }))
     .into_response()
 }
@@ -3199,6 +3644,7 @@ async fn main() {
         assignment_epoch: Arc::new(AtomicU64::new(1)),
         baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
         pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        cluster_secret,
         port,
     };
 
@@ -3309,6 +3755,7 @@ async fn main() {
             "/api/cluster/nodes/unregister",
             post(unregister_worker_handler),
         )
+        .route("/api/cluster/workers/:id/status", get(worker_status_handler))
         .route("/api/models/inspect", post(inspect_gguf_handler))
         .route("/api/engine/reload", post(reload_model_handler))
         .route("/api/engine/jobs/:id", get(reload_job_handler))
@@ -3424,10 +3871,74 @@ mod tests {
 
     #[test]
     fn pairing_payload_never_contains_cluster_secret() {
-        let payload = pairing_payload(3000);
+        let payload = pairing_payload(3000, "test-code");
         assert!(!payload.contains("secret"));
         assert!(!payload.contains("clusterd-default-hmac-key"));
         assert!(payload.contains("master=127.0.0.1:3000"));
+        assert!(payload.contains("code=test-code"));
+    }
+
+    #[tokio::test]
+    async fn pairing_claim_returns_credentials_once_and_rejects_replay() {
+        use axum::http::StatusCode;
+        use http_body_util::BodyExt;
+
+        let test_secret = "test-qr-cluster-secret-42".to_string();
+        let state = AppState {
+            registry: WorkerRegistry::new(test_secret.clone()),
+            engine: Arc::new(EngineSupervisor::new()),
+            history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
+            chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
+            active_card: Arc::new(RwLock::new(None)),
+            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
+            http_client: reqwest::Client::new(),
+            stream_http_client: reqwest::Client::new(),
+            api_token: Some("lan-bearer-token-99".to_string()),
+            benchmarks: Arc::new(RwLock::new(Vec::new())),
+            failover_url: Arc::new(RwLock::new(None)),
+            hw_cache: Arc::new(RwLock::new(None)),
+            adb_cache: Arc::new(RwLock::new(None)),
+            snapshot_cache: Arc::new(RwLock::new(None)),
+            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            reload_active_job: Arc::new(RwLock::new(None)),
+            reload_job_seq: Arc::new(AtomicU64::new(1)),
+            assignment_epoch: Arc::new(AtomicU64::new(1)),
+            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
+            pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            cluster_secret: test_secret.clone(),
+            port: 3000,
+        };
+
+        let qr_resp = wifi_qr_handler(State(state.clone())).await.into_response();
+        assert_eq!(qr_resp.status(), StatusCode::OK);
+        let qr_bytes = qr_resp.into_body().collect().await.unwrap().to_bytes();
+        let qr_json: serde_json::Value = serde_json::from_slice(&qr_bytes).unwrap();
+        let raw_payload = qr_json["qr"]["rawPayload"].as_str().unwrap();
+        let code = qr_json["qr"]["pairingCode"].as_str().unwrap().to_string();
+        assert!(!raw_payload.contains(&test_secret));
+        assert!(!raw_payload.contains("lan-bearer-token-99"));
+
+        let first = pairing_claim_handler(
+            State(state.clone()),
+            Json(serde_json::json!({ "code": code })),
+        )
+        .await
+        .into_response();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_bytes = first.into_body().collect().await.unwrap().to_bytes();
+        let first_json: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+        assert_eq!(first_json["apiToken"], "lan-bearer-token-99");
+        assert_eq!(first_json["clusterSecret"], test_secret);
+        assert_eq!(first_json["singleUseConsumed"], true);
+
+        let replay = pairing_claim_handler(
+            State(state),
+            Json(serde_json::json!({ "code": code })),
+        )
+        .await
+        .into_response();
+        assert_eq!(replay.status(), StatusCode::GONE);
     }
 
     #[test]

@@ -1365,4 +1365,114 @@ class RpcServiceWorkerTest {
         assertEquals(-1, shed52_5.assignedLayerEnd)
         assertEquals(0L, shed52_5.assignedRamMb)
     }
+
+    @Test
+    fun qrPairingParserAcceptsClusterdAndSilicaSchemesWithoutEmbeddedSecret() {
+        val clusterdUri = "clusterd://pair?master=192.168.1.25:3000&rpc=50055&code=pair-abc-123"
+        val silicaUri = "silica://pair?master=10.0.0.4:3000&rpc=50056&code=pair-xyz-789&token=tok1"
+
+        val parsedClusterd = RpcService.parseQrPairingDetails(clusterdUri)
+        assertNotNull(parsedClusterd)
+        assertEquals("192.168.1.25:3000", parsedClusterd?.masterAddress)
+        assertEquals("pair-abc-123", parsedClusterd?.pairingCode)
+        assertEquals("", parsedClusterd?.secret)
+        assertEquals(clusterdUri.let { "192.168.1.25:3000" to "" }, RpcService.parseQrPairingPayload(clusterdUri))
+
+        val parsedSilica = RpcService.parseQrPairingDetails(silicaUri)
+        assertNotNull(parsedSilica)
+        assertEquals("10.0.0.4:3000", parsedSilica?.masterAddress)
+        assertEquals("pair-xyz-789", parsedSilica?.pairingCode)
+        assertEquals("tok1", RpcService.parseQrApiToken(silicaUri))
+
+        val legacyP2p = "SILICA_P2P_V1|SILICA-P2P|pass|192.168.49.1:3000|ephemeral-code|AA"
+        assertEquals("192.168.49.1:3000", RpcService.parseQrPairingDetails(legacyP2p)?.masterAddress)
+    }
+
+    @Test
+    fun workerLoadControllerSeparatesDiskCacheFromResidentShardAndUnloadsOnModelSwitch() {
+        WorkerLoadController.reset()
+
+        val manifestOnly = WorkerLoadController.recordDiskManifest(
+            modelId = "qwen-70b",
+            layerStart = 0,
+            layerEnd = 7,
+            diskCacheMb = 512.0,
+            nativeRpcReady = false
+        )
+        assertEquals(512.0, manifestOnly.diskCacheMb, 0.01)
+        assertEquals(0.0, manifestOnly.residentShardMb, 0.01)
+        assertFalse(manifestOnly.residentLayersVerified)
+
+        val deniedNative = WorkerLoadController.load(
+            assignmentEpoch = 2L,
+            modelFingerprint = "fp-a",
+            engineFingerprint = "eng-1",
+            modelId = "qwen-70b",
+            layerStart = 0,
+            layerEnd = 7,
+            assignedLayers = 8,
+            expectedMb = 1200.0,
+            safeCapMb = 2400.0,
+            nativeRpcReady = false
+        )
+        assertFalse(deniedNative.ok)
+        assertEquals("failed", deniedNative.loadState.phase)
+        assertEquals("NATIVE_RPC_UNAVAILABLE", deniedNative.errorCode)
+        assertFalse(deniedNative.loadState.residentLayersVerified)
+
+        val prep = WorkerLoadController.prepare(
+            assignmentEpoch = 3L,
+            modelFingerprint = "fp-a",
+            engineFingerprint = "eng-1",
+            modelId = "qwen-70b",
+            layerStart = 0,
+            layerEnd = 7,
+            assignedLayers = 8,
+            expectedMb = 1200.0,
+            safeCapMb = 2400.0
+        )
+        assertTrue(prep.ok)
+        assertEquals("preparing", prep.loadState.phase)
+
+        val loaded = WorkerLoadController.load(
+            assignmentEpoch = 3L,
+            modelFingerprint = "fp-a",
+            engineFingerprint = "eng-1",
+            modelId = "qwen-70b",
+            layerStart = 0,
+            layerEnd = 7,
+            assignedLayers = 8,
+            expectedMb = 1200.0,
+            safeCapMb = 2400.0,
+            nativeRpcReady = true
+        )
+        assertTrue(loaded.ok)
+        assertEquals("ready", loaded.loadState.phase)
+        assertEquals(1200.0, loaded.loadState.residentShardMb, 0.01)
+        assertEquals(512.0, loaded.loadState.diskCacheMb, 0.01)
+        assertTrue(loaded.loadState.residentLayersVerified)
+
+        // Model switch releases prior shard before preparing the next model
+        val switched = WorkerLoadController.prepare(
+            assignmentEpoch = 4L,
+            modelFingerprint = "fp-b",
+            engineFingerprint = "eng-1",
+            modelId = "bitnet-27b",
+            layerStart = 0,
+            layerEnd = 3,
+            assignedLayers = 4,
+            expectedMb = 4800.0, // > 2400 safeCap
+            safeCapMb = 2400.0
+        )
+        assertFalse(switched.ok)
+        assertEquals("SAFE_CAP_EXCEEDED", switched.errorCode)
+        assertEquals(0.0, switched.loadState.residentShardMb, 0.01)
+        assertFalse(switched.loadState.residentLayersVerified)
+
+        val unloaded = WorkerLoadController.unload(reason = "test_cleanup", nativeRpcReady = true)
+        assertEquals("idle", unloaded.phase)
+        assertEquals(0, unloaded.assignedLayers)
+        assertEquals(0.0, unloaded.residentShardMb, 0.01)
+        assertFalse(unloaded.residentLayersVerified)
+    }
 }

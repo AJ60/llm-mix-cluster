@@ -168,6 +168,55 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
             )}
           </div>
 
+          {/* Compatibility & Fit Gate */}
+          {(plan.degradedFallback || engineStatus?.rpcFallbackActive) && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold">
+                  Degraded Fallback · Master-Only Mode
+                </div>
+                <p className="text-[11px] break-words">
+                  {plan.degradedReason ||
+                    engineStatus?.rpcFallbackReason ||
+                    'Remote worker load failed; running locally on Master.'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {(!plan.fitsSafely || plan.fitVerdict === 'Does Not Fit' || (plan.overflowMb ?? 0) > 0) && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-800 dark:text-rose-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold">
+                  Does Not Fit · {Math.round(plan.overflowMb ?? 0)} MB Deficit
+                  {(plan.unassignedLayers ?? 0) > 0 ? ` (${plan.unassignedLayers} unassigned layers)` : ''}
+                </div>
+                <p className="text-[11px] break-words">
+                  {plan.doesNotFitReason ||
+                    `Required ${Math.round(plan.neededMb)} MB exceeds safe pool ${Math.round(plan.totalSafePoolMb)} MB.`}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {plan.compatibility && plan.compatibility.blockers.length > 0 && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-800 dark:text-rose-300 space-y-1.5">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Compatibility Blockers ({plan.compatibility.blockers.length})</span>
+              </div>
+              <ul className="space-y-1 text-[11px] list-disc pl-4">
+                {plan.compatibility.blockers.map((b) => (
+                  <li key={`${b.code}-${b.nodeId ?? 'cluster'}`}>
+                    <strong>{b.title}:</strong> {b.detail}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {(() => {
             const advice = tuningAdvice;
             if (!advice?.hasActionableChanges) return null;
@@ -227,7 +276,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
                   {handshakeOnlyWorkers.map((w) => w.label).join(', ')} is connected but not native-RPC
-                  ready (v10 handshake: {handshakeOnlyWorkers.some((w) => w.handshakeVerified) ? 'verified' : 'unverified'}).
+                  ready (handshake: {handshakeOnlyWorkers.some((w) => w.handshakeVerified) ? 'verified' : 'unverified'}).
                   No layers will be assigned until ggml RPC opcode dispatch is available on its configured port.
                 </span>
               </div>
