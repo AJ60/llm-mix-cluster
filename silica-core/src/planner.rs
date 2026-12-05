@@ -604,20 +604,15 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             let avail_cap = (node.available_ram_mb * 0.80 - reserve).max(0.0);
             let total_cap = (node.total_ram_mb * 0.50).max(0.0);
             let phys_cap = avail_cap.min(total_cap);
-            let boost = if node.ram_boost_enabled && node.ram_boost_bonus_mb > 0.0 {
-                node.ram_boost_bonus_mb.min(6144.0)
-            } else {
-                0.0
-            };
-            // Android SoCs use unified RAM; when Vulkan reports VRAM it shares the same
-            // physical pool as available_ram_mb. Partition the pool instead of double-counting.
+            // RAM-Boost/zram is telemetry only: a resident worker shard must fit in
+            // physical RAM, otherwise the Android process is LMK-killed mid-load.
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
                 (node.vram_free_mb - vram_reserve).clamp(0.0, phys_cap)
             } else {
                 0.0
             };
-            let ram_cap = (phys_cap + boost - vram_cap).max(0.0);
+            let ram_cap = (phys_cap - vram_cap).max(0.0);
             (ram_cap, vram_cap)
         }
         NodeOs::Windows => {

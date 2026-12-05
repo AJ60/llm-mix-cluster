@@ -192,14 +192,19 @@ def run_fault_tests(
     first = baseline_workers[0]
 
     # 1. Duplicate registration idempotency
+    dup_id = first.get("nodeId") or first.get("node_id") or first.get("id")
     dup_payload = {
-        "nodeId": first.get("nodeId") or first.get("node_id"),
+        "id": dup_id,
+        "nodeId": dup_id,
         "label": first.get("label") or "Android Duplicate Check",
-        "ip": first.get("ip", "127.0.0.1"),
+        "ip": first.get("ip") or first.get("ipAddress") or "127.0.0.1",
         "rpcPort": first.get("rpcPort") or first.get("rpc_port") or port_base,
         "platform": first.get("platform", "Android"),
         "osType": "android",
-        "linkType": first.get("linkType") or "USB-C ADB",
+        "linkType": first.get("linkType") or first.get("link_type") or "USB-C ADB",
+        "totalRamMb": first.get("totalRamMb") or first.get("total_ram_mb") or 0,
+        "availableRamMb": first.get("availableRamMb") or first.get("available_ram_mb") or 0,
+        "safeCapMb": first.get("safeCapMb") or first.get("safe_cap_mb") or 2048,
         "safeRamMb": first.get("safeRamMb") or 2048,
         "safeVramMb": 0,
     }
@@ -208,6 +213,7 @@ def run_fault_tests(
         method="POST",
         payload=dup_payload,
         api_token=api_token,
+        timeout=30.0,
     )
     if status >= 400:
         raise RuntimeError(f"fault-test 1 duplicate re-register failed with HTTP {status}")
@@ -224,6 +230,7 @@ def run_fault_tests(
         f"{base_url}/api/cluster/nodes/register",
         method="POST",
         payload={
+            "id": "stale-unreachable-probe",
             "nodeId": "stale-unreachable-probe",
             "label": "Stale Unreachable Worker",
             "ip": "127.0.0.1",
@@ -231,10 +238,12 @@ def run_fault_tests(
             "platform": "Android",
             "osType": "android",
             "linkType": "USB-C ADB",
+            "safeCapMb": 2048,
             "safeRamMb": 2048,
             "safeVramMb": 0,
         },
         api_token=api_token,
+        timeout=30.0,
     )
     if stale_status < 400:
         raise RuntimeError(

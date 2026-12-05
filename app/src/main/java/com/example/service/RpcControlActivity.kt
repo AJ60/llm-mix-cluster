@@ -89,6 +89,7 @@ class RpcControlActivity : Activity() {
                 !incoming.getBooleanExtra(RpcService.EXTRA_NATIVE_RPC, false)
             )
             putExtra(RpcService.EXTRA_RPC_PORT, rpcPort)
+            putExtra(RpcService.EXTRA_HEADLESS, true)
         }
         startForegroundService(serviceIntent)
         finish()

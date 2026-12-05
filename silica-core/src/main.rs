@@ -1103,6 +1103,7 @@ async fn execute_transactional_reload(
             "layerEnd": layer_end,
             "assignedLayers": alloc.layer_count,
             "expectedMb": alloc.alloc_mb,
+            "safeCapMb": alloc.safe_cap_mb + alloc.vram_safe_mb,
             "useNoMmap": plan.use_no_mmap,
         });
         prepared_workers.push((node.clone(), alloc.clone()));

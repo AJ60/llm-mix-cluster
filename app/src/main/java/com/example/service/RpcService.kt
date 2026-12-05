@@ -923,6 +923,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         const val EXTRA_NATIVE_RPC = "extra_native_rpc"
         const val EXTRA_RPC_PORT = "extra_rpc_port"
         const val EXTRA_QR_URI = "extra_qr_uri"
+        const val EXTRA_HEADLESS = "extra_headless"
 
         const val FLAG_VULKAN_FP16 = 1 shl 0
         const val FLAG_ARM_DOTPROD = 1 shl 1
@@ -1640,6 +1641,7 @@ class RpcService : Service(), ComponentCallbacks2 {
     private var heartbeatJob: Job? = null
     @Volatile private var forceEmbeddedRpc: Boolean = false
     @Volatile private var rpcPortOverride: Int = 0
+    @Volatile private var headlessProvisioning: Boolean = false
     @Volatile private var ggmlRpcOpcodeReady: Boolean = false
     @Volatile private var ggmlRpcPort: Int = 0
     @Volatile private var secondaryCpuProcess: Process? = null
@@ -1661,6 +1663,11 @@ class RpcService : Service(), ComponentCallbacks2 {
     @Volatile private var measuredMemBwGbps: Double = 0.0
     @Volatile private var lastAppliedAssignmentEpoch: Long = 0L
     @Volatile private var lastResidency: LayerResidency? = null
+
+    private fun hasResidentWorkerShard(): Boolean {
+        val ls = WorkerLoadController.snapshot()
+        return ls.assignedLayers > 0 && ls.phase != "idle" && ls.phase != "failed"
+    }
     @Volatile private var lastSampledTempC: Float = Float.NaN
     @Volatile private var lastSampledTempEpochMs: Long = 0L
 
@@ -1774,6 +1781,9 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
         if (intent?.hasExtra(EXTRA_RPC_PORT) == true) {
             rpcPortOverride = intent.getIntExtra(EXTRA_RPC_PORT, 0)
+        }
+        if (intent?.getBooleanExtra(EXTRA_HEADLESS, false) == true) {
+            headlessProvisioning = true
         }
         when (intent?.action) {
             ACTION_STOP_FREE_RAM -> {
@@ -2135,6 +2145,14 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val reqJson = runCatching {
                     if (bodyText.isNotBlank()) org.json.JSONObject(bodyText) else org.json.JSONObject()
                 }.getOrDefault(org.json.JSONObject())
+                val requestedSafeCapMb = reqJson.optDouble("safeCapMb", Double.NaN)
+                val localMaxSafeCapMb = safeCapMb +
+                    if (curTel.ramBoostEnabled) curTel.ramBoostBonusMb.toDouble() else 0.0
+                val guardSafeCapMb = if (requestedSafeCapMb.isFinite() && requestedSafeCapMb > 0.0) {
+                    minOf(requestedSafeCapMb, localMaxSafeCapMb)
+                } else {
+                    localMaxSafeCapMb
+                }
 
                 val (statusCode, respJson) = when {
                     method == "GET" && path == "/worker/status" -> {
@@ -2157,7 +2175,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             layerEnd = reqJson.optInt("layerEnd", -1),
                             assignedLayers = reqJson.optInt("assignedLayers", 0),
                             expectedMb = reqJson.optDouble("expectedMb", 0.0),
-                            safeCapMb = safeCapMb,
+                            safeCapMb = guardSafeCapMb,
                             diskCacheMb = diskMb
                         )
                         syncWorkerVerificationTelemetry(res.loadState)
@@ -2181,7 +2199,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             layerEnd = reqJson.optInt("layerEnd", -1),
                             assignedLayers = reqJson.optInt("assignedLayers", 0),
                             expectedMb = reqJson.optDouble("expectedMb", 0.0),
-                            safeCapMb = safeCapMb,
+                            safeCapMb = guardSafeCapMb,
                             nativeRpcReady = nativeReady,
                             diskCacheMb = diskMb
                         )
@@ -2991,8 +3009,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                     runCatching { AndroidProcess.setThreadPriority(decision.threadNicePriority) }
                 }
 
-                if (current.workerState == WorkerRunState.RUNNING_USB ||
-                    current.workerState == WorkerRunState.RUNNING_WIFI
+                if ((current.workerState == WorkerRunState.RUNNING_USB ||
+                    current.workerState == WorkerRunState.RUNNING_WIFI) &&
+                    !hasResidentWorkerShard()
                 ) {
                     if (decision.tier == ThermalScalingTier.SHED_LAYERS_CRITICAL) {
                         val ramTriggeredShed = mem.availableMb < 400L || current.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
@@ -3130,8 +3149,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                         )
                     }
                     if (resumeAfterRecover) {
-                        lastRpcReloadEpochMs = nowMs
-                        launchNativeOrEmbeddedRpcServer(current.usbLoopbackOnly, current.clusterSecret)
+                        if (hasResidentWorkerShard()) {
+                            appendLog("[load-balancer] Deferring RPC resume: resident shard is active")
+                        } else {
+                            lastRpcReloadEpochMs = nowMs
+                            launchNativeOrEmbeddedRpcServer(current.usbLoopbackOnly, current.clusterSecret)
+                        }
                     }
                     if (triggerImmediateMasterSync) {
                         val masterAddr = lastPairedMasterHostPort
@@ -3181,8 +3204,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                     )
                 }
                 if (triggerThermalThreadReload) {
-                    lastRpcReloadEpochMs = nowMs
-                    launchNativeOrEmbeddedRpcServer(current.usbLoopbackOnly, current.clusterSecret)
+                    if (hasResidentWorkerShard()) {
+                        appendLog("[load-balancer] Deferring RPC reload: resident shard is active")
+                    } else {
+                        lastRpcReloadEpochMs = nowMs
+                        launchNativeOrEmbeddedRpcServer(current.usbLoopbackOnly, current.clusterSecret)
+                    }
                 }
                 if (triggerImmediateMasterSync) {
                     val masterAddr = lastPairedMasterHostPort
@@ -3850,9 +3877,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                                                     threadsActuallyChanged &&
                                                     (curState.workerState == WorkerRunState.RUNNING_USB || curState.workerState == WorkerRunState.RUNNING_WIFI)
                                                 ) {
-                                                    appendLog("[load-balancer] Master sync (ALF=${"%.2f".format(adaptiveLoadFactor)}, cap=${masterCapThreads}, ctx=${reconciled.contextWindowTokens}, threads=${reconciled.targetThreads}) -> reloading RPC worker.")
-                                                    lastRpcReloadEpochMs = System.currentTimeMillis()
-                                                    launchNativeOrEmbeddedRpcServer(curState.usbLoopbackOnly, curState.clusterSecret)
+                                                    if (hasResidentWorkerShard()) {
+                                                        appendLog("[load-balancer] Deferring master-sync RPC reload: resident shard is active")
+                                                    } else {
+                                                        appendLog("[load-balancer] Master sync (ALF=${"%.2f".format(adaptiveLoadFactor)}, cap=${masterCapThreads}, ctx=${reconciled.contextWindowTokens}, threads=${reconciled.targetThreads}) -> reloading RPC worker.")
+                                                        lastRpcReloadEpochMs = System.currentTimeMillis()
+                                                        launchNativeOrEmbeddedRpcServer(curState.usbLoopbackOnly, curState.clusterSecret)
+                                                    }
                                                 }
                                             }
                                         }
@@ -3998,6 +4029,11 @@ class RpcService : Service(), ComponentCallbacks2 {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        if (headlessProvisioning) {
+            appendLog("Task removed; keeping headless-provisioned worker alive")
+            super.onTaskRemoved(rootIntent)
+            return
+        }
         stopWorkerAndFreeRam("App swiped from recents")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
