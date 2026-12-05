@@ -221,6 +221,28 @@ impl WorkerRegistry {
                     if let Some(rec) = map.get_mut(req.id.trim()) {
                         if rec.node.ip == req.ip && rec.node.rpc_port == port {
                             rec.last_seen = Instant::now();
+                            if req.available_ram_mb > 0.0 {
+                                rec.node.available_ram_mb =
+                                    req.available_ram_mb.min(rec.node.total_ram_mb.max(1.0));
+                            }
+                            if let Some(vram_free) = req.vram_free_mb {
+                                rec.node.vram_free_mb = vram_free;
+                            }
+                            if let Some(temp_c) = req.temp_c {
+                                rec.node.temp_c = temp_c;
+                            }
+                            if let Some(cpu_pct) = req.cpu_usage_pct {
+                                rec.node.cpu_usage_pct = cpu_pct;
+                            }
+                            if let Some(gpu_pct) = req.gpu_usage_pct {
+                                rec.node.gpu_usage_pct = gpu_pct;
+                            }
+                            if req.pkt_loss_pct.is_some() {
+                                rec.node.pkt_loss_pct = reported_loss_pct;
+                            }
+                            if reported_rtt_ms > 0.0 {
+                                rec.node.rtt_p95_ms = reported_rtt_ms;
+                            }
                             return Ok(rec.node.clone());
                         }
                     }
@@ -779,7 +801,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let server_secret = secret.to_string();
         let server = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..16 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };

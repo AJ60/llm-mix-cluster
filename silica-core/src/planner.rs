@@ -392,43 +392,55 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
         }
     };
 
-    let raw_ram_cap = match node.os {
+    let (raw_ram_cap, raw_vram_cap) = match node.os {
         NodeOs::Android => {
             let reserve = 256.0_f64.min(node.available_ram_mb * 0.15);
-            let phys_cap = (node.available_ram_mb - reserve)
-                .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0);
+            let avail_cap = (node.available_ram_mb * 0.80 - reserve).max(0.0);
+            let total_cap = (node.total_ram_mb * 0.50).max(0.0);
+            let phys_cap = avail_cap.min(total_cap);
             let boost = if node.ram_boost_enabled && node.ram_boost_bonus_mb > 0.0 {
                 node.ram_boost_bonus_mb.min(6144.0)
             } else {
                 0.0
             };
-            phys_cap + boost
+            // Android SoCs use unified RAM; when Vulkan reports VRAM it shares the same
+            // physical pool as available_ram_mb. Partition the pool instead of double-counting.
+            let vram_cap = if node.vram_free_mb > 0.0 {
+                let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
+                (node.vram_free_mb - vram_reserve).clamp(0.0, phys_cap)
+            } else {
+                0.0
+            };
+            let ram_cap = (phys_cap + boost - vram_cap).max(0.0);
+            (ram_cap, vram_cap)
         }
         NodeOs::Windows => {
             let reserve = (node.total_ram_mb * 0.22).max(2048.0);
-            (node.available_ram_mb - reserve * 0.35)
+            let ram_cap = (node.available_ram_mb - reserve * 0.35)
                 .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0)
+                .max(0.0);
+            // Windows WDDM VRAM cliff protection: reserve 12% or 512MB minimum on Windows GPUs.
+            let vram_cap = if node.vram_free_mb > 0.0 {
+                let vram_reserve = (node.vram_total_mb * 0.12).max(512.0);
+                (node.vram_free_mb - vram_reserve).max(0.0)
+            } else {
+                0.0
+            };
+            (ram_cap, vram_cap)
         }
         NodeOs::Linux | NodeOs::EdgeArm | NodeOs::WebGPU => {
             let reserve = (node.total_ram_mb * 0.18).max(768.0);
-            (node.available_ram_mb * 0.85)
+            let ram_cap = (node.available_ram_mb * 0.85)
                 .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0)
+                .max(0.0);
+            let vram_cap = if node.vram_free_mb > 0.0 {
+                let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
+                (node.vram_free_mb - vram_reserve).max(0.0)
+            } else {
+                0.0
+            };
+            (ram_cap, vram_cap)
         }
-    };
-
-    // Windows WDDM VRAM cliff protection: reserve 12% or 512MB minimum on Windows GPUs.
-    let raw_vram_cap = if node.vram_free_mb > 0.0 {
-        let vram_reserve = if node.os == NodeOs::Windows {
-            (node.vram_total_mb * 0.12).max(512.0)
-        } else {
-            (node.vram_total_mb * 0.08).max(256.0)
-        };
-        (node.vram_free_mb - vram_reserve).max(0.0)
-    } else {
-        0.0
     };
 
     // Keep Master online with minimal floor even if warm, while Workers shed cleanly to 0 on emergency.
@@ -1270,6 +1282,11 @@ pub fn compute_cluster_plan(
         .sum();
 
     let active_gb = (card.active_params_b * 0.58).max(0.8);
+    let bw_efficiency = match card.arch_mode {
+        ModelArchMode::MoE => 1.15,
+        ModelArchMode::Ternary => 0.95,
+        ModelArchMode::Dense => 0.85,
+    };
     let bottleneck_bw = ordered_indices
         .iter()
         .filter(|&&i| allocations[i].layer_count > 0)
@@ -1281,10 +1298,10 @@ pub fn compute_cluster_plan(
         12.0
     };
     let handoff_penalty = 1.0 / (1.0 + estimated_handoff_ms / 40.0);
-    let pipeline_tok = (bottleneck_bw / active_gb) * 0.65 * handoff_penalty;
+    let pipeline_tok = (bottleneck_bw / active_gb) * bw_efficiency * handoff_penalty;
     for &idx in &ordered_indices {
         let node = evaluated[idx].0;
-        let base_tok = (node.mem_bw_gbps.max(12.0) / active_gb) * 0.65;
+        let base_tok = (node.mem_bw_gbps.max(12.0) / active_gb) * bw_efficiency;
         let share = (allocations[idx].tensor_split_pct / 100.0).max(0.05);
         allocations[idx].estimated_tok_per_sec =
             (base_tok * share).min(pipeline_tok).clamp(1.0, 240.0);
@@ -1343,6 +1360,11 @@ pub fn compute_cluster_plan(
     } else {
         profiles.iter().map(|p| p.total_weight_mb).sum::<f64>() / profiles.len() as f64
     };
+    let avg_attn_weight_mb = if profiles.is_empty() {
+        0.0
+    } else {
+        profiles.iter().map(|p| p.attention_weight_mb).sum::<f64>() / profiles.len() as f64
+    };
     let avg_layer_cost_mb = if profiles.is_empty() {
         1.0
     } else {
@@ -1362,8 +1384,13 @@ pub fn compute_cluster_plan(
     let has_discrete_gpu = master_local_gpus.iter().any(|g| g.is_discrete);
     let dgpu_moe_assist = cfg.gpu_assist || (cfg.moe_cpu_offload && has_discrete_gpu);
     let auto_ngl = if low_vram_large_moe && dgpu_moe_assist {
-        if master_vram_safe > 0.0 && avg_layer_weight_mb > 0.0 {
-            ((master_vram_safe / avg_layer_weight_mb) * 0.35)
+        let moe_layer_mb = if cfg.moe_cpu_offload && avg_attn_weight_mb > 0.0 {
+            avg_attn_weight_mb.max(96.0)
+        } else {
+            avg_layer_weight_mb
+        };
+        if master_vram_safe > 0.0 && moe_layer_mb > 0.0 {
+            ((master_vram_safe * 0.65) / moe_layer_mb)
                 .floor()
                 .clamp(1.0, 8.0) as u32
         } else {
@@ -1421,7 +1448,7 @@ pub fn compute_cluster_plan(
                     };
                     let capped = (free - reserve).max(0.0);
                     if low_vram_large_moe && dgpu_moe_assist {
-                        capped * 0.35
+                        capped * 0.65
                     } else {
                         capped
                     }
@@ -1445,7 +1472,12 @@ pub fn compute_cluster_plan(
             };
             let effective_gpu_layer_cost_mb =
                 if low_vram_large_moe && cfg.moe_cpu_offload && dev.is_discrete {
-                    (avg_layer_cost_mb * 0.35).max(96.0)
+                    let attn_cost = if avg_attn_weight_mb > 0.0 {
+                        avg_attn_weight_mb
+                    } else {
+                        avg_layer_cost_mb * 0.35
+                    };
+                    attn_cost.max(96.0)
                 } else {
                     avg_layer_cost_mb
                 };
@@ -1930,7 +1962,7 @@ pub fn compute_cluster_plan(
         cli_args.push("-lm".to_string());
         cli_args.push("none".to_string());
     }
-    if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE && rpc_endpoints_csv.is_none() {
+    if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE {
         cli_args.push("-ot".to_string());
         cli_args.push(".ffn_.*_exps.=CPU".to_string());
     }
@@ -2972,5 +3004,59 @@ mod tests {
             .tier_allocations
             .iter()
             .any(|t| t.role == "igpu" && t.layer_count > 0));
+    }
+
+    #[test]
+    fn android_safe_cap_enforces_50pct_total_and_80pct_available_ram() {
+        let mut sm_g990e = android_worker("samsung", 7299.0, LinkTransport::UsbC, 2.0, 30.0);
+        sm_g990e.available_ram_mb = 4186.0;
+        sm_g990e.vram_total_mb = 0.0;
+        sm_g990e.vram_free_mb = 0.0;
+
+        let (ram_cap, vram_cap, _) = compute_safe_caps(&sm_g990e);
+        assert_eq!(vram_cap, 0.0);
+        assert!(ram_cap <= 7299.0 * 0.50 + 1e-6);
+        assert!(ram_cap <= 4186.0 * 0.80 + 1e-6);
+        assert!((ram_cap - (4186.0 * 0.80 - 256.0)).abs() < 1e-6);
+
+        let mut high_avail = android_worker("high-avail", 6000.0, LinkTransport::UsbC, 2.0, 30.0);
+        high_avail.available_ram_mb = 5800.0;
+        let (ram_cap2, _, _) = compute_safe_caps(&high_avail);
+        assert!((ram_cap2 - 3000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn android_unified_ram_is_not_double_counted_between_ram_and_vram() {
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::UsbC, 2.0, 30.0);
+        samsung.available_ram_mb = 3100.0;
+        samsung.vram_total_mb = 7299.0;
+        samsung.vram_free_mb = 3100.0;
+
+        let (ram_cap, vram_cap, _) = compute_safe_caps(&samsung);
+        let expected_total = (3100.0 * 0.80 - 256.0).min(7299.0 * 0.50);
+        assert!(vram_cap > 0.0);
+        assert!(
+            (ram_cap + vram_cap - expected_total).abs() < 1e-6,
+            "Android unified RAM double-counted: ram={ram_cap}, vram={vram_cap}, expected={expected_total}"
+        );
+    }
+
+    #[test]
+    fn moe_plan_keeps_cpu_expert_override_even_with_rpc_worker() {
+        let mut card = sample_card(24, 599.2, ModelArchMode::MoE, None);
+        card.file_size_mb = 14381.0;
+        let master = master_node(12288.0, 4096.0);
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::UsbC, 2.0, 30.0);
+        samsung.vram_total_mb = 7299.0;
+        samsung.vram_free_mb = 3500.0;
+        samsung.ggml_rpc_port = Some(51055);
+
+        let cfg = ModelLoadConfig::default();
+        let plan = compute_cluster_plan(&card, &[master, samsung], &cfg, None);
+        assert!(plan.cli_args.contains(&"--rpc".to_string()));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
     }
 }

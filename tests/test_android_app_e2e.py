@@ -34,6 +34,9 @@ NATIVE_BIN = os.path.join(
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(path: str, payload=None, method: str | None = None, timeout: float = 10.0):
     url = f"{MASTER_URL}{path}"
     data = None
@@ -43,7 +46,7 @@ def http_json(path: str, payload=None, method: str | None = None, timeout: float
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method or ("POST" if data else "GET"))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         body = err.read().decode("utf-8", errors="replace")

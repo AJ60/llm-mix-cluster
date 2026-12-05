@@ -31,6 +31,10 @@ pub struct EngineStatus {
     pub cli_args: Vec<String>,
     pub last_event: String,
     pub stderr_tail: String,
+    #[serde(default)]
+    pub rpc_fallback_active: bool,
+    #[serde(default)]
+    pub rpc_fallback_reason: Option<String>,
 }
 
 /// Tracks active chat/agent generation turns so reloads wait cleanly at turn boundaries.
@@ -146,6 +150,8 @@ impl EngineSupervisor {
                 cli_args: Vec::new(),
                 last_event: "Idle - no live llama-server loaded".to_string(),
                 stderr_tail: String::new(),
+                rpc_fallback_active: false,
+                rpc_fallback_reason: None,
             })),
             generation: Arc::new(AtomicU64::new(0)),
             log_tail: Arc::new(StdMutex::new(String::new())),
@@ -293,6 +299,8 @@ impl EngineSupervisor {
         st.upstream_url = url.clone();
         st.running = url.is_some();
         st.stderr_tail.clear();
+        st.rpc_fallback_active = false;
+        st.rpc_fallback_reason = None;
         if let Some(m) = model_name {
             st.model_name = Some(m);
         }
@@ -412,6 +420,25 @@ impl EngineSupervisor {
             .windows(2)
             .any(|w| w[0] == "-dev" && w[1].contains("RPC"))
             && local_devs.is_empty();
+        let local_ngl_fraction: Option<f64> = if !local_devs.is_empty() {
+            args.windows(2)
+                .find(|w| w[0] == "--tensor-split" || w[0] == "-ts")
+                .and_then(|w| {
+                    let all: Vec<f64> = w[1]
+                        .split(',')
+                        .filter_map(|v| v.trim().parse::<f64>().ok())
+                        .collect();
+                    let total: f64 = all.iter().sum();
+                    if all.len() > local_devs.len() && total > 0.0 {
+                        let local_sum: f64 = all.iter().take(local_devs.len()).sum();
+                        Some((local_sum / total).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(args.len());
         let mut iter = args.iter().cloned().peekable();
         while let Some(arg) = iter.next() {
@@ -448,6 +475,15 @@ impl EngineSupervisor {
                     if iter.peek().is_some() {
                         out.push("0".to_string());
                         let _ = iter.next();
+                    }
+                }
+                "-ngl" if local_ngl_fraction.is_some() => {
+                    out.push(arg);
+                    if let Some(raw_ngl) = iter.next() {
+                        let parsed = raw_ngl.parse::<u32>().unwrap_or(0);
+                        let frac = local_ngl_fraction.unwrap_or(1.0);
+                        let scaled = ((parsed as f64) * frac).round().max(1.0) as u32;
+                        out.push(scaled.min(parsed).to_string());
                     }
                 }
                 "-dev" => {
@@ -592,6 +628,15 @@ impl EngineSupervisor {
                 if let Some(retry_args) = Self::master_only_args(&cli_args) {
                     let binary = supervisor.last_binary.lock().await.clone();
                     if let Some(binary) = binary {
+                        let reason: String = tail
+                            .chars()
+                            .rev()
+                            .take(400)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<String>()
+                            .replace('\n', " ");
                         let _ = supervisor.events_tx.send(
                             "Post-ready RPC worker crash detected - retrying master-only without --rpc"
                                 .to_string(),
@@ -606,6 +651,10 @@ impl EngineSupervisor {
                                     drain_grace: Duration::from_secs(1),
                                     allow_safe_retry: true,
                                     allow_master_only: false,
+                                    rpc_fallback_reason: Some(format!(
+                                        "Post-ready RPC worker failure: {}",
+                                        reason.trim()
+                                    )),
                                 },
                             )
                             .await;
@@ -641,6 +690,8 @@ impl EngineSupervisor {
         st.model_name = None;
         st.has_mmproj = false;
         st.cli_args.clear();
+        st.rpc_fallback_active = false;
+        st.rpc_fallback_reason = None;
         st.last_event = "Engine stopped cleanly".to_string();
         let _ = self.events_tx.send(st.last_event.clone());
         Ok(st.clone())
@@ -665,6 +716,7 @@ impl EngineSupervisor {
                 drain_grace,
                 allow_safe_retry: true,
                 allow_master_only: true,
+                rpc_fallback_reason: None,
             },
         )
         .await
@@ -787,6 +839,8 @@ impl EngineSupervisor {
                 st.has_mmproj = has_mmproj;
                 st.cli_args = cli_args.clone();
                 st.stderr_tail.clear();
+                st.rpc_fallback_active = policy.rpc_fallback_reason.is_some();
+                st.rpc_fallback_reason = policy.rpc_fallback_reason.clone();
                 st.last_event =
                     "llama-server v1.0.0 spawned; waiting for /health readiness".to_string();
                 let _ = self.events_tx.send(st.last_event.clone());
@@ -848,7 +902,7 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                policy,
+                                policy.clone(),
                             ))
                             .await
                             .map_err(|e| format!("Vulkan -ub 16 retry failed: {}", e));
@@ -862,7 +916,7 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                policy,
+                                policy.clone(),
                             ))
                             .await
                             .map_err(|e| {
@@ -875,6 +929,10 @@ impl EngineSupervisor {
                     // still comes up. Bounded: master-only itself may still try safe profile.
                     if policy.allow_master_only && Self::is_rpc_failure(&tail) {
                         if let Some(retry_args) = Self::master_only_args(&cli_args) {
+                            let rpc_reason = format!(
+                                "RPC worker load failed; fell back to master-only | {}",
+                                short_tail.replace('\n', " ")
+                            );
                             let _ = self.events_tx.send(
                                 "Distributed load failed (RPC worker) - retrying master-only without --rpc"
                                     .to_string(),
@@ -888,6 +946,7 @@ impl EngineSupervisor {
                                     drain_grace: policy.drain_grace,
                                     allow_safe_retry: true,
                                     allow_master_only: false,
+                                    rpc_fallback_reason: Some(rpc_reason),
                                 },
                             ))
                             .await
@@ -917,6 +976,7 @@ impl EngineSupervisor {
                                     drain_grace: policy.drain_grace,
                                     allow_safe_retry: false,
                                     allow_master_only: policy.allow_master_only,
+                                    rpc_fallback_reason: policy.rpc_fallback_reason.clone(),
                                 },
                             ))
                             .await
@@ -932,7 +992,14 @@ impl EngineSupervisor {
                 st.running = true;
                 st.upstream_url = Some("http://127.0.0.1:8080".to_string());
                 st.stderr_tail = tail;
-                st.last_event = "llama-server v1.0.0 ready on http://127.0.0.1:8080".to_string();
+                st.rpc_fallback_active = policy.rpc_fallback_reason.is_some();
+                st.rpc_fallback_reason = policy.rpc_fallback_reason;
+                st.last_event = if st.rpc_fallback_active {
+                    "llama-server v1.0.0 ready on http://127.0.0.1:8080 (master-only RPC fallback)"
+                        .to_string()
+                } else {
+                    "llama-server v1.0.0 ready on http://127.0.0.1:8080".to_string()
+                };
                 let _ = self.events_tx.send(st.last_event.clone());
                 let snapshot = st.clone();
                 drop(st);
@@ -952,11 +1019,12 @@ impl EngineSupervisor {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReloadPolicy {
     drain_grace: Duration,
     allow_safe_retry: bool,
     allow_master_only: bool,
+    rpc_fallback_reason: Option<String>,
 }
 
 #[cfg(test)]
@@ -1175,5 +1243,66 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == "-dev" && w[1] == "Vulkan0,RPC0"));
         assert!(EngineSupervisor::vulkan_ubatch_retry_args(&retried).is_none());
+    }
+
+    #[test]
+    fn master_only_args_scales_ngl_for_local_gpu_when_stripping_rpc() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "--rpc",
+            "127.0.0.1:51055",
+            "-dev",
+            "Vulkan1,RPC0",
+            "-sm",
+            "layer",
+            "--tensor-split",
+            "41.9,58.1",
+            "-ngl",
+            "31",
+        ]);
+        let out = EngineSupervisor::master_only_args(&args).expect("should strip rpc");
+        assert!(!out.iter().any(|a| a == "--rpc" || a == "--tensor-split"));
+        assert!(out.windows(2).any(|w| w[0] == "-dev" && w[1] == "Vulkan1"));
+        assert!(out.windows(2).any(|w| w[0] == "-ngl" && w[1] == "13"));
+    }
+
+    #[test]
+    fn master_only_args_scales_ngl_even_when_ngl_precedes_tensor_split() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "-ngl",
+            "31",
+            "--rpc",
+            "127.0.0.1:51055",
+            "-dev",
+            "Vulkan1,RPC0",
+            "--tensor-split",
+            "41.9,58.1",
+        ]);
+        let out = EngineSupervisor::master_only_args(&args).expect("should strip rpc");
+        assert!(out.windows(2).any(|w| w[0] == "-dev" && w[1] == "Vulkan1"));
+        assert!(out.windows(2).any(|w| w[0] == "-ngl" && w[1] == "13"));
+    }
+
+    #[test]
+    fn master_only_args_handles_rpc_only_without_division_by_zero() {
+        let args = owned(&[
+            "-m",
+            "x.gguf",
+            "-ngl",
+            "18",
+            "--rpc",
+            "127.0.0.1:51055",
+            "-dev",
+            "RPC0",
+            "--tensor-split",
+            "100.0",
+        ]);
+        let out = EngineSupervisor::master_only_args(&args).expect("should strip rpc");
+        assert!(!out.iter().any(|a| a == "--rpc" || a == "--tensor-split"));
+        assert!(out.windows(2).any(|w| w[0] == "-dev" && w[1] == "none"));
+        assert!(out.windows(2).any(|w| w[0] == "-ngl" && w[1] == "0"));
     }
 }

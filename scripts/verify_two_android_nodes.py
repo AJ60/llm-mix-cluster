@@ -22,6 +22,7 @@ ACTIVITY = f"{PACKAGE}/com.example.service.RpcControlActivity"
 SECRET = "clusterd-default-hmac-key"
 PORT_BASE = 50055
 MASTER_PORT = 3000
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def adb(serial: str, *args: str, check: bool = True) -> str:
@@ -47,7 +48,7 @@ def wait_health(base_url: str, timeout: float = 15.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=1) as response:
+            with LOCAL_OPENER.open(f"{base_url}/health", timeout=1) as response:
                 if response.status == 200:
                     return
         except Exception:
@@ -71,7 +72,7 @@ def wait_workers(base_url: str, expected: int, timeout: float = 90.0) -> dict:
     last = {}
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(f"{base_url}/api/cluster/hardware", timeout=2) as response:
+            with LOCAL_OPENER.open(f"{base_url}/api/cluster/hardware", timeout=2) as response:
                 last = __import__("json").loads(response.read().decode())
             if len(last.get("verifiedWorkers", [])) >= expected:
                 return last
@@ -107,7 +108,7 @@ def main() -> int:
         return 1
 
     try:
-        urllib.request.urlopen(f"{args.master_url}/health", timeout=1)
+        LOCAL_OPENER.open(f"{args.master_url}/health", timeout=1)
         print(f"Using existing master at {args.master_url}")
     except Exception:
         binary = next(

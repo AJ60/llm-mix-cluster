@@ -21,13 +21,16 @@ import urllib.error
 import urllib.request
 
 
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(base_url: str, path: str, token: str | None = None, timeout: float = 5.0):
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{base_url}{path}", headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
@@ -97,7 +100,7 @@ def main():
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5.0):
+            with LOCAL_OPENER.open(req, timeout=5.0):
                 pass
         except Exception:
             pass

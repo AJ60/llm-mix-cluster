@@ -1696,7 +1696,32 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             .as_ref()
             .map(|p| serde_json::to_value(p).unwrap_or(serde_json::Value::Null))
             .unwrap_or(serde_json::Value::Null);
-        let computed = compute_cluster_plan(card, &nodes, &cfg, learned.as_ref());
+        let computed = if eng.running && eng.rpc_fallback_active {
+            let mut master_only_nodes = nodes.clone();
+            for node in &mut master_only_nodes {
+                if !node.is_master {
+                    node.native_rpc_ready = false;
+                }
+            }
+            let mut fallback_plan =
+                compute_cluster_plan(card, &master_only_nodes, &cfg, learned.as_ref());
+            let reason = eng
+                .rpc_fallback_reason
+                .as_deref()
+                .unwrap_or("RPC fallback active — running master-only")
+                .to_string();
+            for alloc in &mut fallback_plan.nodes {
+                if !alloc.is_master {
+                    if let Some(orig) = nodes.iter().find(|n| n.node_id == alloc.node_id) {
+                        alloc.native_rpc_ready = orig.native_rpc_ready;
+                    }
+                    alloc.prune_reason = Some(reason.clone());
+                }
+            }
+            fallback_plan
+        } else {
+            compute_cluster_plan(card, &nodes, &cfg, learned.as_ref())
+        };
         plan = plan_to_ui(&computed, &nodes, card);
         tuning_advice = tuning_advisor::analyze(&plan, card, &cfg, &nodes);
     }
@@ -1801,6 +1826,8 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             "stderrTail": eng.stderr_tail,
             "cliArgs": eng.cli_args,
             "activeRpcEndpoints": active_rpc_endpoints,
+            "rpcFallbackActive": eng.rpc_fallback_active,
+            "rpcFallbackReason": eng.rpc_fallback_reason,
         },
         "upstreamBaseUrl": eng.upstream_url,
         "learnedProfile": learned_profile,

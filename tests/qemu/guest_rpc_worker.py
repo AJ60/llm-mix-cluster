@@ -125,6 +125,9 @@ def parse_proc_cmdline() -> dict[str, str]:
     return values
 
 
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def post_json(url: str, payload: dict, timeout: float = 4.0) -> tuple[int, dict]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -134,7 +137,7 @@ def post_json(url: str, payload: dict, timeout: float = 4.0) -> tuple[int, dict]
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")

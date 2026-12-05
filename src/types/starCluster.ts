@@ -716,6 +716,8 @@ export interface EngineRuntimeStatus {
   stderrTail?: string;
   cliArgs?: string[];
   activeRpcEndpoints?: string[];
+  rpcFallbackActive?: boolean;
+  rpcFallbackReason?: string | null;
   lastError?: string | null;
   detectedLlamaBin?: string | null;
   reloadProgressPct?: number;

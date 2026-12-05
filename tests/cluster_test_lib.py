@@ -152,6 +152,9 @@ def probe_tcp_rpc_handshake(host: str, port: int, secret: str, timeout: float = 
     return (decoded is not None), decoded, rtt_ms
 
 
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(base_url: str, path: str, data=None, method: str = "GET", timeout: float = 8.0) -> tuple[int, dict]:
     url = f"{base_url.rstrip('/')}{path}"
     headers = {"Accept": "application/json"}
@@ -161,7 +164,7 @@ def http_json(base_url: str, path: str, data=None, method: str = "GET", timeout:
         body_bytes = json.dumps(data).encode("utf-8")
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")

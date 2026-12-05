@@ -17,6 +17,7 @@ BASE_URL = f"http://127.0.0.1:{MASTER_PORT}"
 PACKAGE = "com.aistudio.clusterlab.kxmpzq"
 ACTIVITY = f"{PACKAGE}/com.example.service.RpcControlActivity"
 PROMPT = "Explain in one short sentence why distributed inference is useful."
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def build_configs_for_model(info):
     is_moe = str(info.get("arch_mode") or "").lower() == "moe" or "moe" in str(info.get("architecture") or "").lower()
     ubatch = 16 if is_moe else 256
@@ -73,7 +74,7 @@ def http_json(path, data=None, method=None, timeout=30):
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(BASE_URL + path, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with LOCAL_OPENER.open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
             return response.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
@@ -320,7 +321,7 @@ def wait_upstream(timeout=120):
     last_error = ""
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=2) as response:
+            with LOCAL_OPENER.open("http://127.0.0.1:8080/health", timeout=2) as response:
                 if response.status == 200:
                     return True
         except Exception as exc:
@@ -343,7 +344,7 @@ def chat_once(prompt, max_tokens=64):
         method="POST",
     )
     start = time.perf_counter()
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with LOCAL_OPENER.open(request, timeout=180) as response:
         result = json.loads(response.read().decode("utf-8"))
     elapsed = time.perf_counter() - start
     usage = result.get("usage") or {}
@@ -388,7 +389,7 @@ def chat_stream(prompt, max_tokens=64):
     prompt_tokens = 0
     predicted_tps = None
     prompt_tps = None
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with LOCAL_OPENER.open(request, timeout=180) as response:
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
@@ -504,6 +505,8 @@ def benchmark_config(model_path, config):
         "tokens_per_s": round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0,
         "error": error,
         "actual_cli_args": actual_cli_args,
+        "rpc_fallback_active": bool(engine_status.get("rpcFallbackActive")),
+        "rpc_fallback_reason": engine_status.get("rpcFallbackReason"),
         "plan": {
             "tier": plan.get("tierCode"),
             "fit": plan.get("fitVerdict"),
@@ -634,6 +637,9 @@ def markdown_report(report):
             lines.append(f"- Actual CLI: `{' '.join(actual_cli)}`")
             if planned_cli and planned_cli != actual_cli:
                 lines.append(f"- Planned CLI: `{' '.join(planned_cli)}`")
+            if item.get("rpc_fallback_active"):
+                reason = item.get("rpc_fallback_reason") or "master-only fallback"
+                lines.append(f"- RPC fallback: active ({reason})")
             lines.append(f"- KV cache total: {item['plan']['kv_cache_total_mb']:.1f} MB; safe pool: {item['plan']['total_safe_pool_mb']:.0f} MB; model need: {item['plan']['needed_mb']:.0f} MB")
             lines.append(f"- Measured runs: {json.dumps(item['measured'])}")
             lines.append(f"- Stream: {json.dumps(item['stream'])}")

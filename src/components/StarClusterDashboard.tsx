@@ -346,6 +346,23 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
         </div>
       </div>
 
+      {isEngineLive && engineStatus?.rpcFallbackActive && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <span className="font-semibold">Master-Only RPC Fallback Active</span>
+            <span className="mx-1.5 opacity-60">·</span>
+            <span className="break-words text-amber-900/90 dark:text-amber-100/90">
+              {engineStatus.rpcFallbackReason ||
+                'Remote RPC worker failed during load or inference; running locally on Master without --rpc.'}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* ===================================================================== */}
       {/* 2. INTERACTIVE 1-10 ANDROID + LINUX FLEET & 70B-120B SIMULATOR BAR    */}
       {/* ===================================================================== */}

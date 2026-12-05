@@ -32,6 +32,7 @@ HANDSHAKE_CHALLENGE = b"GGUF_PROBE_V10"
 REPLY_CHALLENGE_V10 = b"GGUF_REPLY_V10"
 HANDSHAKE_MAGIC_V10 = b"NONC"
 MASK_64 = (1 << 64) - 1
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def rotl64(x: int, k: int) -> int:
@@ -251,7 +252,7 @@ def http_json(base_url: str, path: str, data=None, method="GET", timeout=8):
         body_bytes = json.dumps(data).encode("utf-8")
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
@@ -267,7 +268,7 @@ def http_sse(base_url: str, path: str, data: dict, timeout=12):
     req = urllib.request.Request(
         url, data=json.dumps(data).encode("utf-8"), headers=headers, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with LOCAL_OPENER.open(req, timeout=timeout) as resp:
         return resp.status, resp.read().decode("utf-8", errors="replace")
 
 
