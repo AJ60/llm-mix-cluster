@@ -215,6 +215,13 @@ describe('clusterd canonical HTTP API', () => {
       const body = await res.json();
       console.log('TEST handshake json done');
       assert.equal(body.ok, true);
+      assert.equal(body.nodeId, 'node-test');
+      assert.equal(body.handshakeVerified, true);
+      assert.equal(typeof body.probeRttMs, 'number');
+      assert.ok(
+        typeof body.probeBwMbps === 'number' && body.probeBwMbps > 0,
+        'register response must report positive probeBwMbps'
+      );
       assert.ok('assignedLayers' in body);
       assert.ok(body.recommendedConfig, 'register response must carry Rust worker advice');
       assert.equal(typeof body.recommendedConfig.recommendedThreads, 'number');

@@ -365,6 +365,72 @@ async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+fn build_register_worker_payload(
+    node: &LiveNodeInput,
+    snapshot: serde_json::Value,
+    assignment_epoch: u64,
+) -> serde_json::Value {
+    let assigned = snapshot
+        .get("plan")
+        .and_then(|p| p.get("nodes"))
+        .and_then(|n| n.as_array())
+        .and_then(|nodes| {
+            nodes.iter().find(|n| {
+                n.get("nodeId").and_then(|v| v.as_str()) == Some(node.node_id.as_str())
+            })
+        });
+    let allocated_layers = assigned
+        .and_then(|n| n.get("allocatedLayers"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let layer_start = assigned
+        .and_then(|n| n.get("layerStart"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let layer_end = assigned
+        .and_then(|n| n.get("layerEnd"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let allocated_mb = assigned
+        .and_then(|n| n.get("allocatedMb"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let recommended_config = snapshot
+        .get("tuningAdvice")
+        .and_then(|a| a.get("workerConfigs"))
+        .and_then(|configs| configs.get(node.node_id.as_str()))
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "nodeId": node.node_id,
+                "recommendedThreads": node.big_cores.max(1),
+                "recommendedSafeRamPct": 50,
+                "recommendedContextTokens": 4096,
+                "concurrencyCapped": false,
+                "concurrencyCap": node.big_cores.max(1),
+                "adaptiveLoadFactor": 1.0,
+                "thermalPolicy": "performance"
+            })
+        });
+    let etag = snapshot_etag(&snapshot);
+    serde_json::json!({
+        "ok": true,
+        "nodeId": node.node_id,
+        "handshakeVerified": node.handshake_verified,
+        "probeRttMs": node.rtt_p95_ms,
+        "probeBwMbps": node.bandwidth_mbps,
+        "node": node,
+        "snapshot": snapshot,
+        "assignmentEpoch": assignment_epoch,
+        "etag": etag,
+        "assignedLayers": allocated_layers,
+        "layerStart": layer_start,
+        "layerEnd": layer_end,
+        "allocatedMb": allocated_mb,
+        "recommendedConfig": recommended_config
+    })
+}
+
 async fn register_worker_handler(
     State(state): State<AppState>,
     Json(req): Json<WorkerRegisterRequest>,
@@ -389,60 +455,9 @@ async fn register_worker_handler(
         Ok(node) => {
             invalidate_snapshot_cache(&state).await;
             let snapshot = build_snapshot(&state).await;
-            let assigned = snapshot
-                .get("plan")
-                .and_then(|p| p.get("nodes"))
-                .and_then(|n| n.as_array())
-                .and_then(|nodes| {
-                    nodes.iter().find(|n| {
-                        n.get("nodeId").and_then(|v| v.as_str()) == Some(node.node_id.as_str())
-                    })
-                });
-            let allocated_layers = assigned
-                .and_then(|n| n.get("allocatedLayers"))
-                .cloned()
-                .unwrap_or(serde_json::json!(0));
-            let layer_start = assigned
-                .and_then(|n| n.get("layerStart"))
-                .cloned()
-                .unwrap_or(serde_json::json!(0));
-            let layer_end = assigned
-                .and_then(|n| n.get("layerEnd"))
-                .cloned()
-                .unwrap_or(serde_json::json!(0));
-            let allocated_mb = assigned
-                .and_then(|n| n.get("allocatedMb"))
-                .cloned()
-                .unwrap_or(serde_json::json!(0));
-            let recommended_config = snapshot
-                .get("tuningAdvice")
-                .and_then(|a| a.get("workerConfigs"))
-                .and_then(|configs| configs.get(node.node_id.as_str()))
-                .cloned()
-                .unwrap_or_else(|| {
-                    serde_json::json!({
-                        "nodeId": node.node_id,
-                        "recommendedThreads": node.big_cores.max(1),
-                        "recommendedSafeRamPct": 50,
-                        "recommendedContextTokens": 4096,
-                        "concurrencyCapped": false,
-                        "concurrencyCap": node.big_cores.max(1),
-                        "adaptiveLoadFactor": 1.0,
-                        "thermalPolicy": "performance"
-                    })
-                });
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                  "ok": true, "node": node, "snapshot": snapshot,
-                  "assignmentEpoch": state.assignment_epoch.load(Ordering::Relaxed),
-                   "etag": snapshot_etag(&snapshot),
-                   "assignedLayers": allocated_layers, "layerStart": layer_start,
-                   "layerEnd": layer_end, "allocatedMb": allocated_mb,
-                   "recommendedConfig": recommended_config
-                })),
-            )
-                .into_response()
+            let epoch = state.assignment_epoch.load(Ordering::Relaxed);
+            let payload = build_register_worker_payload(&node, snapshot, epoch);
+            (StatusCode::OK, Json(payload)).into_response()
         }
         Err(e) => {
             tracing::warn!("Worker registration rejected (id={}): {}", requested_id, e);
@@ -3371,5 +3386,52 @@ mod tests {
         assert!(!st_worker.pruned);
         assert!(st_worker.layer_count > 0);
         assert!(stopped.cli_args.iter().any(|a| a == "--rpc"));
+    }
+
+    #[test]
+    fn register_worker_payload_includes_top_level_wire_fields() {
+        let worker = LiveNodeInput {
+            node_id: "android-samsung-sm-g990e-e2e001".to_string(),
+            label: "SM-G990E".to_string(),
+            is_master: false,
+            os: NodeOs::Android,
+            ip: "127.0.0.1".to_string(),
+            rpc_port: 50071,
+            transport: LinkTransport::UsbC,
+            total_ram_mb: 8192.0,
+            available_ram_mb: 6144.0,
+            big_cores: 6,
+            rtt_p95_ms: 1.8,
+            bandwidth_mbps: 480.0,
+            handshake_verified: true,
+            native_rpc_ready: true,
+            ..Default::default()
+        };
+        let snapshot = serde_json::json!({
+            "plan": {
+                "nodes": [
+                    {
+                        "nodeId": "android-samsung-sm-g990e-e2e001",
+                        "allocatedLayers": 12,
+                        "layerStart": 16,
+                        "layerEnd": 27,
+                        "allocatedMb": 1400.0
+                    }
+                ]
+            }
+        });
+
+        let payload = build_register_worker_payload(&worker, snapshot, 7);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["nodeId"], "android-samsung-sm-g990e-e2e001");
+        assert_eq!(payload["handshakeVerified"], true);
+        assert_eq!(payload["probeRttMs"], 1.8);
+        assert_eq!(payload["probeBwMbps"], 480.0);
+        assert_eq!(payload["assignmentEpoch"], 7);
+        assert_eq!(payload["assignedLayers"], 12);
+        assert_eq!(payload["layerStart"], 16);
+        assert_eq!(payload["layerEnd"], 27);
+        assert_eq!(payload["allocatedMb"], 1400.0);
+        assert!(payload["recommendedConfig"].is_object());
     }
 }

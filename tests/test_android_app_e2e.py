@@ -49,7 +49,10 @@ def http_json(path: str, payload=None, method: str | None = None, timeout: float
         with LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8", errors="replace")
+        try:
+            body = err.read().decode("utf-8", errors="replace")
+        finally:
+            err.close()
         try:
             return err.code, json.loads(body)
         except Exception:
