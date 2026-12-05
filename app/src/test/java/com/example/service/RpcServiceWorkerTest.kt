@@ -1373,19 +1373,19 @@ class RpcServiceWorkerTest {
 
         val parsedClusterd = RpcService.parseQrPairingDetails(clusterdUri)
         assertNotNull(parsedClusterd)
-        assertEquals("192.168.1.25:3000", parsedClusterd?.masterAddress)
+        assertEquals("192.168.1.25:3000", parsedClusterd?.masterAddr)
         assertEquals("pair-abc-123", parsedClusterd?.pairingCode)
         assertEquals("", parsedClusterd?.secret)
         assertEquals(clusterdUri.let { "192.168.1.25:3000" to "" }, RpcService.parseQrPairingPayload(clusterdUri))
 
         val parsedSilica = RpcService.parseQrPairingDetails(silicaUri)
         assertNotNull(parsedSilica)
-        assertEquals("10.0.0.4:3000", parsedSilica?.masterAddress)
+        assertEquals("10.0.0.4:3000", parsedSilica?.masterAddr)
         assertEquals("pair-xyz-789", parsedSilica?.pairingCode)
         assertEquals("tok1", RpcService.parseQrApiToken(silicaUri))
 
         val legacyP2p = "SILICA_P2P_V1|SILICA-P2P|pass|192.168.49.1:3000|ephemeral-code|AA"
-        assertEquals("192.168.49.1:3000", RpcService.parseQrPairingDetails(legacyP2p)?.masterAddress)
+        assertEquals("192.168.49.1:3000", RpcService.parseQrPairingDetails(legacyP2p)?.masterAddr)
     }
 
     @Test
