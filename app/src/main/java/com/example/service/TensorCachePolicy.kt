@@ -14,6 +14,7 @@ enum class EvictionTrigger(val label: String) {
     CAP_CHANGED("Cap Lowered"),
     PERIODIC_CHECK("Periodic Check"),
     LOW_FLASH("Low Flash"),
+    EXPIRED_AGE("Cache Age"),
     MANUAL_POLICY("Policy Run"),
     CLEAR_UNPINNED("Clear Unpinned")
 }
@@ -64,7 +65,11 @@ data class EvictionPolicyConfig(
     val enabled: Boolean = true,
     val storageCapMb: Int = 2048,
     val targetHeadroomRatio: Float = 0.85f,
-    val lowFlashThresholdBytes: Long = 512L * 1024L * 1024L,
+    val lowFlashEvictEnabled: Boolean = true,
+    val lowFlashThresholdBytes: Long = 500L * 1024L * 1024L,
+    val maxAgeEvictEnabled: Boolean = false,
+    val maxCacheAgeHours: Int = 168,
+    val maxCacheAgeMsOverride: Long? = null,
     val activeModelKey: String? = null,
     val pinnedModelKeys: Set<String> = emptySet(),
     val storageCapBytesOverride: Long? = null
@@ -75,6 +80,10 @@ data class EvictionPolicyConfig(
 
     fun effectiveTargetBytes(): Long =
         (effectiveCapBytes() * targetHeadroomRatio.coerceIn(0.5f, 0.99f)).toLong()
+
+    fun effectiveMaxAgeMs(): Long =
+        maxCacheAgeMsOverride?.coerceAtLeast(1L)
+            ?: (maxCacheAgeHours.coerceIn(1, 2160).toLong() * 3_600_000L)
 }
 
 data class EvictionResult(
@@ -112,6 +121,7 @@ data class TensorCacheStats(
     val integrityReport: CacheIntegrityReport? = null,
     val autoEvictEnabled: Boolean = true,
     val targetHeadroomPct: Int = 85,
+    val lowFlashThresholdMb: Int = 500,
     val recentEvictions: List<CacheEvictionEvent> = emptyList(),
     val allRemainingProtected: Boolean = false
 ) {

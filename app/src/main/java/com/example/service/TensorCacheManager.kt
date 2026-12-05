@@ -257,16 +257,18 @@ object TensorCacheManager {
 
     /**
      * Enforces the automated LRU eviction policy.
-     * Triggers when cached bytes exceed the configured cap OR when device available flash drops
-     * below lowFlashThresholdBytes (512 MB). Evicts individual unprotected shards oldest-first
-     * until usage reaches targetHeadroomRatio (85%) of cap and flash headroom is restored, then
-     * removes any model manifests that no longer have backing shards.
+     * Triggers when:
+     * 1. Cached bytes exceed the configured cap, OR
+     * 2. lowFlashEvictEnabled is on and available flash drops below lowFlashThresholdBytes, OR
+     * 3. maxAgeEvictEnabled is on and unprotected shards are older than effectiveMaxAgeMs().
+     * Active model, pinned models, and RPC sentinels always remain protected.
      */
     fun enforceEvictionPolicy(
         context: Context,
         trigger: EvictionTrigger = EvictionTrigger.PERIODIC_CHECK,
         config: EvictionPolicyConfig = runtimePolicyConfig,
-        overrideAvailableBytesForTest: Long? = null
+        overrideAvailableBytesForTest: Long? = null,
+        nowMsForTest: Long = System.currentTimeMillis()
     ): EvictionResult = synchronized(policyLock) {
         if (!config.enabled) {
             return EvictionResult(triggered = false)
@@ -286,29 +288,8 @@ object TensorCacheManager {
         val availableBytes = overrideAvailableBytesForTest ?: queriedAvail
 
         val overCap = currentTotalBytes > capBytes
-        val lowFlash = availableBytes in 1L until config.lowFlashThresholdBytes
-        if (!overCap && !lowFlash) {
-            return EvictionResult(triggered = false)
-        }
-
-        val effectiveTrigger = if (!overCap && lowFlash && trigger != EvictionTrigger.MANUAL_POLICY) {
-            EvictionTrigger.LOW_FLASH
-        } else {
-            trigger
-        }
-
-        val capTargetBytes = config.effectiveTargetBytes()
-        val targetBytes = when {
-            lowFlash && !overCap -> {
-                val neededForFlash = (config.lowFlashThresholdBytes - availableBytes).coerceAtLeast(0L)
-                minOf(capTargetBytes, (currentTotalBytes - neededForFlash).coerceAtLeast(0L))
-            }
-            lowFlash && overCap -> {
-                val neededForFlash = (config.lowFlashThresholdBytes - availableBytes).coerceAtLeast(0L)
-                minOf(capTargetBytes, (currentTotalBytes - neededForFlash).coerceAtLeast(0L))
-            }
-            else -> capTargetBytes
-        }
+        val lowFlash = config.lowFlashEvictEnabled &&
+            availableBytes in 1L until config.lowFlashThresholdBytes
 
         val activeSanitized = config.activeModelKey?.takeIf { it.isNotBlank() }?.let { sanitizeModelKey(it) }
         val pinnedSanitized = config.pinnedModelKeys.map { sanitizeModelKey(it) }.toSet()
@@ -333,23 +314,72 @@ object TensorCacheManager {
         // True LRU order: oldest access timestamp first, tie-broken deterministically by filename
         candidates.sortWith(compareBy<Pair<File, Long>>({ it.second }, { it.first.name }))
 
+        val maxAgeMs = config.effectiveMaxAgeMs()
+        val expiredCandidates = if (config.maxAgeEvictEnabled) {
+            candidates.filter { (_, lastAccess) ->
+                lastAccess > 0L && (nowMsForTest - lastAccess) > maxAgeMs
+            }
+        } else {
+            emptyList()
+        }
+        val hasExpired = expiredCandidates.isNotEmpty()
+
+        if (!overCap && !lowFlash && !hasExpired) {
+            return EvictionResult(triggered = false)
+        }
+
+        val effectiveTrigger = when {
+            !overCap && !lowFlash && hasExpired && trigger != EvictionTrigger.MANUAL_POLICY ->
+                EvictionTrigger.EXPIRED_AGE
+            !overCap && lowFlash && trigger != EvictionTrigger.MANUAL_POLICY ->
+                EvictionTrigger.LOW_FLASH
+            else -> trigger
+        }
+
+        val capTargetBytes = config.effectiveTargetBytes()
+        val targetBytes = when {
+            lowFlash -> {
+                val neededForFlash = (config.lowFlashThresholdBytes - availableBytes).coerceAtLeast(0L)
+                minOf(capTargetBytes, (currentTotalBytes - neededForFlash).coerceAtLeast(0L))
+            }
+            overCap -> capTargetBytes
+            else -> currentTotalBytes // Age-only eviction does not force extra LRU trimming
+        }
+
         var runningBytes = currentTotalBytes
         var freedBytes = 0L
         val evictedFiles = mutableListOf<String>()
+        val evictedSet = mutableSetOf<String>()
         val affectedModelKeys = linkedSetOf<String>()
         val affectedDisplayNames = linkedSetOf<String>()
 
-        for ((file, _) in candidates) {
-            if (runningBytes <= targetBytes) break
+        fun evictCandidate(file: File) {
             val size = file.length()
             val id = parseCacheFileIdentity(file.name)
             if (runCatching { file.delete() }.getOrDefault(false)) {
                 runningBytes = (runningBytes - size).coerceAtLeast(0L)
                 freedBytes += size
                 evictedFiles.add(file.name)
+                evictedSet.add(file.name)
                 lruAccessMap.remove(file.name)
                 affectedModelKeys.add(id.modelKey)
                 affectedDisplayNames.add(resolveDisplayName(id.modelKey, manifestNames))
+            }
+        }
+
+        // Phase 1: Evict unprotected shards that exceed max cache age limit
+        var expiredEvictedCount = 0
+        for ((file, _) in expiredCandidates) {
+            evictCandidate(file)
+            if (file.name in evictedSet) expiredEvictedCount++
+        }
+
+        // Phase 2: If over cap or low flash, evict remaining oldest LRU shards down to target headroom
+        if (overCap || lowFlash) {
+            for ((file, _) in candidates) {
+                if (file.name in evictedSet) continue
+                if (runningBytes <= targetBytes) break
+                evictCandidate(file)
             }
         }
 
@@ -381,10 +411,15 @@ object TensorCacheManager {
         val freedMb = freedBytes / (1024f * 1024f)
         val summary = when {
             evictedFiles.isNotEmpty() -> {
+                val reasonLabel = when {
+                    !overCap && !lowFlash && expiredEvictedCount > 0 -> "expired"
+                    lowFlash && !overCap -> "low-flash"
+                    else -> "LRU"
+                }
                 val suffix = if (protectedModels.isNotEmpty() && stillOverCap) {
                     " (${protectedModels.size} protected model skipped)"
                 } else ""
-                "Auto-evicted ${evictedFiles.size} LRU shard(s) • ${"%.1f".format(freedMb)} MB freed$suffix"
+                "Auto-evicted ${evictedFiles.size} $reasonLabel shard(s) • ${"%.1f".format(freedMb)} MB freed$suffix"
             }
             protectedModels.isNotEmpty() -> {
                 "Policy skipped: ${protectedModels.size} active/pinned model(s) protected"
@@ -394,7 +429,7 @@ object TensorCacheManager {
 
         val event = if (evictedFiles.isNotEmpty() || (protectedModels.isNotEmpty() && trigger != EvictionTrigger.PERIODIC_CHECK)) {
             CacheEvictionEvent(
-                timestampMs = System.currentTimeMillis(),
+                timestampMs = nowMsForTest,
                 trigger = effectiveTrigger,
                 evictedShardCount = evictedFiles.size,
                 freedBytes = freedBytes,
@@ -677,13 +712,16 @@ object TensorCacheManager {
         storageCapMb: Int = 2048,
         activeModelKey: String? = runtimePolicyConfig.activeModelKey,
         pinnedModelKeys: Set<String> = runtimePolicyConfig.pinnedModelKeys,
-        autoEvictEnabled: Boolean = runtimePolicyConfig.enabled
+        autoEvictEnabled: Boolean = runtimePolicyConfig.enabled,
+        lowFlashThresholdMb: Int = (runtimePolicyConfig.lowFlashThresholdBytes / (1024L * 1024L)).toInt().coerceIn(100, 4096)
     ): TensorCacheStats = synchronized(policyLock) {
         val dir = getCacheDir(context)
         ensureLedgerLoadedLocked(dir)
         ensureHistoryLoadedLocked(dir)
 
         val clampedCapMb = storageCapMb.coerceIn(256, 8192)
+        val clampedLowFlashMb = lowFlashThresholdMb.coerceIn(100, 4096)
+        val lowFlashBytes = clampedLowFlashMb.toLong() * 1024L * 1024L
         val allFiles = listManagedCacheFiles(dir)
         val (availableBytes, totalDeviceBytes) = queryDeviceStorage(dir)
         val totalBytes = allFiles.sumOf { it.length() }
@@ -711,7 +749,7 @@ object TensorCacheManager {
 
         val alertLevel = when {
             capUtilPct >= 95f -> CacheAlertLevel.CRITICAL
-            availableBytes in 1L until LOW_STORAGE_THRESHOLD_BYTES -> CacheAlertLevel.LOW_DEVICE_STORAGE
+            availableBytes in 1L until lowFlashBytes -> CacheAlertLevel.LOW_DEVICE_STORAGE
             capUtilPct >= 80f -> CacheAlertLevel.WARNING
             else -> CacheAlertLevel.NORMAL
         }
@@ -752,6 +790,7 @@ object TensorCacheManager {
             integrityReport = lastIntegrityReport,
             autoEvictEnabled = autoEvictEnabled,
             targetHeadroomPct = 85,
+            lowFlashThresholdMb = clampedLowFlashMb,
             recentEvictions = evictionHistory.toList(),
             allRemainingProtected = allProtected
         )

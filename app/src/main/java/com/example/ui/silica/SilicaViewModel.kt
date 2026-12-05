@@ -216,6 +216,10 @@ class SilicaViewModel(
         val enabled: Boolean,
         val capMb: Int,
         val autoEvict: Boolean,
+        val lowFlashAutoEvict: Boolean,
+        val lowFlashThresholdMb: Int,
+        val maxAgeAutoEvict: Boolean,
+        val maxAgeHours: Int,
         val pinned: Set<String>,
         val activeModelKey: String
     )
@@ -232,6 +236,10 @@ class SilicaViewModel(
         EvictionPolicyConfig(
             enabled = cfg.tensorCacheEnabled && cfg.tensorCacheAutoEvictEnabled,
             storageCapMb = cfg.tensorCacheCapMb,
+            lowFlashEvictEnabled = cfg.tensorCacheLowFlashAutoEvictEnabled,
+            lowFlashThresholdBytes = cfg.tensorCacheLowFlashThresholdMb.coerceIn(100, 4096).toLong() * 1024L * 1024L,
+            maxAgeEvictEnabled = cfg.tensorCacheMaxAgeAutoEvictEnabled,
+            maxCacheAgeHours = cfg.tensorCacheMaxAgeHours.coerceIn(1, 2160),
             activeModelKey = resolveActiveModelKey(cfg),
             pinnedModelKeys = cfg.pinnedCacheModelKeys
         )
@@ -244,7 +252,8 @@ class SilicaViewModel(
             storageCapMb = cfg.tensorCacheCapMb,
             activeModelKey = activeKey,
             pinnedModelKeys = cfg.pinnedCacheModelKeys,
-            autoEvictEnabled = cfg.tensorCacheAutoEvictEnabled
+            autoEvictEnabled = cfg.tensorCacheAutoEvictEnabled,
+            lowFlashThresholdMb = cfg.tensorCacheLowFlashThresholdMb
         )
     }
 
@@ -258,6 +267,10 @@ class SilicaViewModel(
                             enabled = cfg.tensorCacheEnabled,
                             capMb = cfg.tensorCacheCapMb,
                             autoEvict = cfg.tensorCacheAutoEvictEnabled,
+                            lowFlashAutoEvict = cfg.tensorCacheLowFlashAutoEvictEnabled,
+                            lowFlashThresholdMb = cfg.tensorCacheLowFlashThresholdMb,
+                            maxAgeAutoEvict = cfg.tensorCacheMaxAgeAutoEvictEnabled,
+                            maxAgeHours = cfg.tensorCacheMaxAgeHours,
                             pinned = cfg.pinnedCacheModelKeys,
                             activeModelKey = resolveActiveModelKey(cfg)
                         )
@@ -270,6 +283,10 @@ class SilicaViewModel(
                         EvictionPolicyConfig(
                             enabled = watch.enabled && watch.autoEvict,
                             storageCapMb = watch.capMb,
+                            lowFlashEvictEnabled = watch.lowFlashAutoEvict,
+                            lowFlashThresholdBytes = watch.lowFlashThresholdMb.coerceIn(100, 4096).toLong() * 1024L * 1024L,
+                            maxAgeEvictEnabled = watch.maxAgeAutoEvict,
+                            maxCacheAgeHours = watch.maxAgeHours.coerceIn(1, 2160),
                             activeModelKey = watch.activeModelKey,
                             pinnedModelKeys = watch.pinned
                         )
@@ -281,7 +298,8 @@ class SilicaViewModel(
                             storageCapMb = watch.capMb,
                             activeModelKey = watch.activeModelKey,
                             pinnedModelKeys = watch.pinned,
-                            autoEvictEnabled = watch.autoEvict
+                            autoEvictEnabled = watch.autoEvict,
+                            lowFlashThresholdMb = watch.lowFlashThresholdMb
                         )
                     }
                     tensorCacheStats.value = stats
@@ -853,6 +871,110 @@ class SilicaViewModel(
                 if (result.evictedShardCount > 0) {
                     val msg = result.event?.summary
                         ?: "Auto-evicted ${result.evictedShardCount} LRU shard(s)"
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                }
+            }
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun setTensorCacheLowFlashAutoEvict(enabled: Boolean) {
+        viewModelScope.launch {
+            val updatedCfg = uiState.value.config.copy(tensorCacheLowFlashAutoEvictEnabled = enabled)
+            repository.updateEngineConfig { it.copy(tensorCacheLowFlashAutoEvictEnabled = enabled) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+            RpcService.logEngineEvent(
+                if (enabled) "Low-storage Auto-Evict enabled (< ${updatedCfg.tensorCacheLowFlashThresholdMb} MB free)"
+                else "Low-storage Auto-Evict disabled"
+            )
+            if (enabled && updatedCfg.tensorCacheEnabled && updatedCfg.tensorCacheAutoEvictEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.LOW_FLASH,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary ?: "Auto-evicted ${result.evictedShardCount} shard(s)"
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                }
+            }
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun setTensorCacheLowFlashThresholdMb(thresholdMb: Int) {
+        val clamped = thresholdMb.coerceIn(100, 4096)
+        viewModelScope.launch {
+            val updatedCfg = uiState.value.config.copy(tensorCacheLowFlashThresholdMb = clamped)
+            repository.updateEngineConfig { it.copy(tensorCacheLowFlashThresholdMb = clamped) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+            RpcService.logEngineEvent("Low-storage Auto-Evict threshold set to $clamped MB")
+            if (updatedCfg.tensorCacheEnabled && updatedCfg.tensorCacheAutoEvictEnabled && updatedCfg.tensorCacheLowFlashAutoEvictEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.LOW_FLASH,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary ?: "Auto-evicted ${result.evictedShardCount} shard(s)"
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                }
+            }
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun setTensorCacheMaxAgeAutoEvict(enabled: Boolean) {
+        viewModelScope.launch {
+            val updatedCfg = uiState.value.config.copy(tensorCacheMaxAgeAutoEvictEnabled = enabled)
+            repository.updateEngineConfig { it.copy(tensorCacheMaxAgeAutoEvictEnabled = enabled) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+            RpcService.logEngineEvent(
+                if (enabled) "Cache-age Auto-Evict enabled (> ${updatedCfg.tensorCacheMaxAgeHours}h)"
+                else "Cache-age Auto-Evict disabled"
+            )
+            if (enabled && updatedCfg.tensorCacheEnabled && updatedCfg.tensorCacheAutoEvictEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.EXPIRED_AGE,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary ?: "Auto-evicted ${result.evictedShardCount} expired shard(s)"
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                }
+            }
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun setTensorCacheMaxAgeHours(hours: Int) {
+        val clamped = hours.coerceIn(1, 2160)
+        viewModelScope.launch {
+            val updatedCfg = uiState.value.config.copy(tensorCacheMaxAgeHours = clamped)
+            repository.updateEngineConfig { it.copy(tensorCacheMaxAgeHours = clamped) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+            RpcService.logEngineEvent("Cache-age Auto-Evict limit set to ${clamped}h")
+            if (updatedCfg.tensorCacheEnabled && updatedCfg.tensorCacheAutoEvictEnabled && updatedCfg.tensorCacheMaxAgeAutoEvictEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.EXPIRED_AGE,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary ?: "Auto-evicted ${result.evictedShardCount} expired shard(s)"
                     RpcService.logEngineEvent("[CACHE-LRU] $msg")
                     statusBanner.value = msg
                 }

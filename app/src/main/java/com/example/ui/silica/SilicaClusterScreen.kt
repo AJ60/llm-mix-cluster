@@ -77,6 +77,10 @@ fun SilicaClusterScreen(
     onToggleTensorCache: (Boolean) -> Unit,
     onSetTensorCacheCapMb: (Int) -> Unit,
     onToggleTensorCacheAutoEvict: (Boolean) -> Unit,
+    onToggleTensorCacheLowFlashAutoEvict: (Boolean) -> Unit,
+    onSetTensorCacheLowFlashThresholdMb: (Int) -> Unit,
+    onToggleTensorCacheMaxAgeAutoEvict: (Boolean) -> Unit,
+    onSetTensorCacheMaxAgeHours: (Int) -> Unit,
     onTogglePinCachedModel: (String) -> Unit,
     onRunTensorCachePolicyNow: () -> Unit,
     onRefreshTensorCache: () -> Unit,
@@ -94,7 +98,7 @@ fun SilicaClusterScreen(
         modifier = Modifier
             .fillMaxSize()
             .testTag("cluster_screen_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 72.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 1. Star Cluster Topology Visualizer Card
@@ -345,11 +349,19 @@ fun SilicaClusterScreen(
                 cacheEnabled = uiState.config.tensorCacheEnabled,
                 storageCapMb = uiState.config.tensorCacheCapMb,
                 autoEvictEnabled = uiState.config.tensorCacheAutoEvictEnabled,
+                lowFlashAutoEvictEnabled = uiState.config.tensorCacheLowFlashAutoEvictEnabled,
+                lowFlashThresholdMb = uiState.config.tensorCacheLowFlashThresholdMb,
+                maxAgeAutoEvictEnabled = uiState.config.tensorCacheMaxAgeAutoEvictEnabled,
+                maxAgeHours = uiState.config.tensorCacheMaxAgeHours,
                 isVerifying = uiState.isVerifyingCache,
                 isRefreshing = uiState.isRefreshingCache,
                 onToggleCache = onToggleTensorCache,
                 onSetCapMb = onSetTensorCacheCapMb,
                 onToggleAutoEvict = onToggleTensorCacheAutoEvict,
+                onToggleLowFlashAutoEvict = onToggleTensorCacheLowFlashAutoEvict,
+                onSetLowFlashThresholdMb = onSetTensorCacheLowFlashThresholdMb,
+                onToggleMaxAgeAutoEvict = onToggleTensorCacheMaxAgeAutoEvict,
+                onSetMaxAgeHours = onSetTensorCacheMaxAgeHours,
                 onTogglePinModel = onTogglePinCachedModel,
                 onRunPolicyNow = onRunTensorCachePolicyNow,
                 onRefresh = onRefreshTensorCache,

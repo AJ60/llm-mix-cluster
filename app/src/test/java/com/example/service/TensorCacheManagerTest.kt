@@ -351,6 +351,92 @@ class TensorCacheManagerTest {
     }
 
     @Test
+    fun `enforceEvictionPolicy respects lowFlashEvictEnabled toggle and custom threshold`() {
+        val chunk = ByteArray(10_000) { 0x19 }
+        val shard = TensorCacheManager.putLayerData(context, "old_model", 0, chunk)
+        TensorCacheManager.recordShardAccess(context, shard.name, 500L)
+
+        // When lowFlashEvictEnabled = false, low flash alone must NOT evict
+        val disabledResult = TensorCacheManager.enforceEvictionPolicy(
+            context = context,
+            trigger = EvictionTrigger.PERIODIC_CHECK,
+            config = EvictionPolicyConfig(
+                enabled = true,
+                storageCapMb = 2048,
+                lowFlashEvictEnabled = false,
+                lowFlashThresholdBytes = 1024L * 1024L * 1024L
+            ),
+            overrideAvailableBytesForTest = 200L * 1024L * 1024L
+        )
+        assertFalse(disabledResult.triggered)
+        assertTrue(shard.exists())
+
+        // When enabled with 1024 MB threshold and 800 MB free flash, eviction triggers
+        val enabledResult = TensorCacheManager.enforceEvictionPolicy(
+            context = context,
+            trigger = EvictionTrigger.PERIODIC_CHECK,
+            config = EvictionPolicyConfig(
+                enabled = true,
+                storageCapMb = 2048,
+                lowFlashEvictEnabled = true,
+                lowFlashThresholdBytes = 1024L * 1024L * 1024L
+            ),
+            overrideAvailableBytesForTest = 800L * 1024L * 1024L
+        )
+        assertTrue(enabledResult.triggered)
+        assertEquals(1, enabledResult.evictedShardCount)
+        assertEquals(EvictionTrigger.LOW_FLASH, enabledResult.event?.trigger)
+        assertFalse(shard.exists())
+    }
+
+    @Test
+    fun `enforceEvictionPolicy evicts only expired unprotected shards when maxAgeEvictEnabled is on`() {
+        val chunk = ByteArray(8_192) { 0x2F }
+        val nowMs = 1_800_000_000_000L
+        val hourMs = 3_600_000L
+
+        val expiredUnprotected = TensorCacheManager.putLayerData(context, "llama-3.2-3b-q4", 0, chunk)
+        val freshUnprotected = TensorCacheManager.putLayerData(context, "qwen2.5-7b-q4", 0, chunk)
+        val expiredActive = TensorCacheManager.putLayerData(context, "small-1.5b", 0, chunk)
+        val expiredPinned = TensorCacheManager.putLayerData(context, "phi-3.5-mini-q4", 0, chunk)
+        TensorCacheManager.writeShardIndexEntry(context, "llama-3.2-3b-q4", 0, 0, 1024L)
+
+        // Set timestamps: 48h old for expired shards, 2h old for fresh shard
+        TensorCacheManager.recordShardAccess(context, expiredUnprotected.name, nowMs - 48L * hourMs)
+        TensorCacheManager.recordShardAccess(context, expiredActive.name, nowMs - 48L * hourMs)
+        TensorCacheManager.recordShardAccess(context, expiredPinned.name, nowMs - 48L * hourMs)
+        TensorCacheManager.recordShardAccess(context, freshUnprotected.name, nowMs - 2L * hourMs)
+
+        val result = TensorCacheManager.enforceEvictionPolicy(
+            context = context,
+            trigger = EvictionTrigger.PERIODIC_CHECK,
+            config = EvictionPolicyConfig(
+                enabled = true,
+                storageCapMb = 2048,
+                lowFlashEvictEnabled = false,
+                maxAgeEvictEnabled = true,
+                maxCacheAgeHours = 24,
+                activeModelKey = "small-1.5b",
+                pinnedModelKeys = setOf("phi-3.5-mini-q4")
+            ),
+            nowMsForTest = nowMs
+        )
+
+        assertTrue(result.triggered)
+        assertEquals(1, result.evictedShardCount)
+        assertEquals(listOf(expiredUnprotected.name), result.evictedFiles)
+        assertEquals(EvictionTrigger.EXPIRED_AGE, result.event?.trigger)
+        assertFalse("Expired unprotected shard must be evicted", expiredUnprotected.exists())
+        assertFalse(
+            "Orphaned manifest for expired model must be cleaned up",
+            File(TensorCacheManager.getCacheDir(context), "llama-3_2-3b-q4_shard_index.meta").exists()
+        )
+        assertTrue("Fresh unprotected shard must remain", freshUnprotected.exists())
+        assertTrue("Expired active model must stay protected", expiredActive.exists())
+        assertTrue("Expired pinned model must stay protected", expiredPinned.exists())
+    }
+
+    @Test
     fun `formatLayerSpan condenses contiguous and discontiguous layer lists`() {
         assertEquals("L0–L3", TensorCacheManager.formatLayerSpan(listOf(0, 1, 2, 3)))
         assertEquals("L0–L2, L5, L8–L9", TensorCacheManager.formatLayerSpan(listOf(0, 2, 1, 5, 9, 8)))

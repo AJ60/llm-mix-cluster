@@ -17,13 +17,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoDelete
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -49,24 +47,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.service.CacheEvictionEvent
-import com.example.service.EvictionTrigger
 import kotlin.math.roundToInt
 
 private val CAP_PRESET_MB = listOf(512, 1024, 2048, 4096, 8192)
+private val LOW_FLASH_PRESET_MB = listOf(250, 500, 1024, 2048)
+private val MAX_AGE_PRESET_HOURS = listOf(24, 72, 168, 336, 720)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CacheBudgetAndPolicyCard(
     storageCapMb: Int,
     autoEvictEnabled: Boolean,
+    lowFlashAutoEvictEnabled: Boolean,
+    lowFlashThresholdMb: Int,
+    maxAgeAutoEvictEnabled: Boolean,
+    maxAgeHours: Int,
     cacheEnabled: Boolean,
     onSetCapMb: (Int) -> Unit,
     onToggleAutoEvict: (Boolean) -> Unit,
+    onToggleLowFlashAutoEvict: (Boolean) -> Unit,
+    onSetLowFlashThresholdMb: (Int) -> Unit,
+    onToggleMaxAgeAutoEvict: (Boolean) -> Unit,
+    onSetMaxAgeHours: (Int) -> Unit,
     onRunPolicyNow: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
@@ -77,14 +81,24 @@ internal fun CacheBudgetAndPolicyCard(
         sliderCapMb = storageCapMb.toFloat()
     }
 
+    val rulesInteractive = cacheEnabled && autoEvictEnabled
+
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = cs.surfaceContainerLow,
         border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.75f)),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("tensor_cache_settings_section")
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            // Storage Cap Budget Header + Expandable Slider
+            Text(
+                text = stringResource(R.string.cluster_cache_settings_title).uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.secondary
+            )
+
+            // 1. Storage Cap Budget Header + Expandable Slider
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -152,9 +166,8 @@ internal fun CacheBudgetAndPolicyCard(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         CAP_PRESET_MB.forEach { preset ->
-                            val selected = storageCapMb == preset
                             FilterChip(
-                                selected = selected,
+                                selected = storageCapMb == preset,
                                 onClick = {
                                     sliderCapMb = preset.toFloat()
                                     onSetCapMb(preset)
@@ -178,7 +191,7 @@ internal fun CacheBudgetAndPolicyCard(
 
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.55f))
 
-            // Automated LRU Eviction Toggle Row
+            // 2. Master Automated LRU Eviction Toggle Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -192,7 +205,7 @@ internal fun CacheBudgetAndPolicyCard(
                     Icon(
                         imageVector = Icons.Outlined.AutoDelete,
                         contentDescription = null,
-                        tint = if (autoEvictEnabled && cacheEnabled) cs.primary else cs.onSurfaceVariant,
+                        tint = if (rulesInteractive) cs.primary else cs.onSurfaceVariant,
                         modifier = Modifier.size(16.dp)
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -222,6 +235,181 @@ internal fun CacheBudgetAndPolicyCard(
                         .testTag("tensor_cache_auto_evict_switch")
                 )
             }
+
+            // 3. Auto-Evict Trigger Rules (Low Storage Threshold + Max Cache Age Limit)
+            AnimatedVisibility(
+                visible = autoEvictEnabled,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.45f))
+
+                    // 3a. Low Device Storage Threshold Rule
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.SdStorage,
+                                    contentDescription = null,
+                                    tint = if (rulesInteractive && lowFlashAutoEvictEnabled) cs.tertiary else cs.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.cluster_cache_low_flash_label),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = cs.onSurface
+                                    )
+                                    Text(
+                                        text = if (lowFlashAutoEvictEnabled) {
+                                            "Auto-evict when free flash < ${formatCacheCapMb(lowFlashThresholdMb)}"
+                                        } else {
+                                            stringResource(R.string.cluster_cache_low_flash_desc)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = lowFlashAutoEvictEnabled,
+                                onCheckedChange = onToggleLowFlashAutoEvict,
+                                enabled = rulesInteractive,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = cs.onTertiary,
+                                    checkedTrackColor = cs.tertiary
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("tensor_cache_low_flash_switch")
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = lowFlashAutoEvictEnabled,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                LOW_FLASH_PRESET_MB.forEach { presetMb ->
+                                    FilterChip(
+                                        selected = lowFlashThresholdMb == presetMb,
+                                        enabled = rulesInteractive,
+                                        onClick = { onSetLowFlashThresholdMb(presetMb) },
+                                        label = {
+                                            Text(
+                                                text = "< ${formatCacheCapMb(presetMb)}",
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = cs.tertiaryContainer,
+                                            selectedLabelColor = cs.onTertiaryContainer
+                                        ),
+                                        modifier = Modifier.testTag("tensor_cache_low_flash_preset_$presetMb")
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.45f))
+
+                    // 3b. Max Cache Age Limit Rule
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Schedule,
+                                    contentDescription = null,
+                                    tint = if (rulesInteractive && maxAgeAutoEvictEnabled) cs.secondary else cs.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.cluster_cache_max_age_label),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = cs.onSurface
+                                    )
+                                    Text(
+                                        text = if (maxAgeAutoEvictEnabled) {
+                                            "Auto-evict shards unused for > ${formatCacheAgeHours(maxAgeHours)}"
+                                        } else {
+                                            stringResource(R.string.cluster_cache_max_age_desc)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = maxAgeAutoEvictEnabled,
+                                onCheckedChange = onToggleMaxAgeAutoEvict,
+                                enabled = rulesInteractive,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = cs.onSecondary,
+                                    checkedTrackColor = cs.secondary
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("tensor_cache_max_age_switch")
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = maxAgeAutoEvictEnabled,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                MAX_AGE_PRESET_HOURS.forEach { presetHours ->
+                                    FilterChip(
+                                        selected = maxAgeHours == presetHours,
+                                        enabled = rulesInteractive,
+                                        onClick = { onSetMaxAgeHours(presetHours) },
+                                        label = {
+                                            Text(
+                                                text = formatCacheAgeHours(presetHours),
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = cs.secondaryContainer,
+                                            selectedLabelColor = cs.onSecondaryContainer
+                                        ),
+                                        modifier = Modifier.testTag("tensor_cache_max_age_preset_$presetHours")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.45f))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -258,173 +446,6 @@ internal fun CacheBudgetAndPolicyCard(
     }
 }
 
-@Composable
-internal fun EvictionActivityLogCard(
-    events: List<CacheEvictionEvent>
-) {
-    val cs = MaterialTheme.colorScheme
-    var expanded by remember { mutableStateOf(false) }
-
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = cs.surfaceContainerLow,
-        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.75f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("tensor_cache_eviction_log_card")
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.History,
-                        contentDescription = null,
-                        tint = cs.secondary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.cluster_cache_eviction_log_title),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = cs.onSurface
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = cs.surfaceContainerHigh
-                            ) {
-                                Text(
-                                    text = "${events.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                )
-                            }
-                        }
-                        Text(
-                            text = events.firstOrNull()?.summary
-                                ?: stringResource(R.string.cluster_cache_eviction_log_empty),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                if (events.isNotEmpty()) {
-                    TextButton(
-                        onClick = { expanded = !expanded },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("toggle_eviction_log_button")
-                    ) {
-                        Text(
-                            text = if (expanded) "Hide" else "Log",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = cs.secondary
-                        )
-                        Icon(
-                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = null,
-                            tint = cs.secondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-
-            AnimatedVisibility(
-                visible = expanded && events.isNotEmpty(),
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
-                    events.take(8).forEach { event ->
-                        EvictionEventRow(event = event)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EvictionEventRow(event: CacheEvictionEvent) {
-    val cs = MaterialTheme.colorScheme
-    val triggerTint = when (event.trigger) {
-        EvictionTrigger.LOW_FLASH -> cs.tertiary
-        EvictionTrigger.CLEAR_UNPINNED -> cs.tertiary
-        EvictionTrigger.CAP_CHANGED -> cs.secondary
-        EvictionTrigger.SHARD_WRITE -> cs.primary
-        EvictionTrigger.PERIODIC_CHECK -> cs.secondary
-        EvictionTrigger.MANUAL_POLICY -> cs.primary
-    }
-
-    Surface(
-        shape = MaterialTheme.shapes.extraSmall,
-        color = cs.surfaceContainerLowest,
-        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.55f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(5.dp),
-                    color = triggerTint.copy(alpha = 0.14f)
-                ) {
-                    Text(
-                        text = event.trigger.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = triggerTint,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-                Text(
-                    text = formatRelativeTime(event.timestampMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant
-                )
-            }
-            Text(
-                text = event.summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurface
-            )
-            if (event.affectedModels.isNotEmpty()) {
-                Text(
-                    text = "Models: ${event.affectedModels.joinToString(", ")}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
 internal fun formatCacheCapMb(capMb: Int): String {
     return if (capMb >= 1024 && capMb % 1024 == 0) {
         "${capMb / 1024} GB"
@@ -435,13 +456,9 @@ internal fun formatCacheCapMb(capMb: Int): String {
     }
 }
 
-internal fun formatRelativeTime(timestampMs: Long): String {
-    if (timestampMs <= 0L) return "recently"
-    val deltaSec = ((System.currentTimeMillis() - timestampMs) / 1000L).coerceAtLeast(0L)
+internal fun formatCacheAgeHours(hours: Int): String {
     return when {
-        deltaSec < 45L -> "just now"
-        deltaSec < 3600L -> "${deltaSec / 60L}m ago"
-        deltaSec < 86_400L -> "${deltaSec / 3600L}h ago"
-        else -> "${deltaSec / 86_400L}d ago"
+        hours >= 24 && hours % 24 == 0 -> "${hours / 24}d"
+        else -> "${hours}h"
     }
 }

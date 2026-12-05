@@ -32,6 +32,10 @@ data class SilicaEngineConfig(
     val tensorCacheEnabled: Boolean = true,
     val tensorCacheCapMb: Int = 2048,
     val tensorCacheAutoEvictEnabled: Boolean = true,
+    val tensorCacheLowFlashAutoEvictEnabled: Boolean = true,
+    val tensorCacheLowFlashThresholdMb: Int = 500,
+    val tensorCacheMaxAgeAutoEvictEnabled: Boolean = false,
+    val tensorCacheMaxAgeHours: Int = 168,
     val pinnedCacheModelKeys: Set<String> = emptySet(),
     val temperature: Float = 0.7f,
     val systemPrompt: String = "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
@@ -57,6 +61,10 @@ class SilicaPreferencesRepository(private val context: Context) {
         val TENSOR_CACHE_ENABLED = booleanPreferencesKey("tensor_cache_enabled")
         val TENSOR_CACHE_CAP_MB = intPreferencesKey("tensor_cache_cap_mb")
         val TENSOR_CACHE_AUTO_EVICT = booleanPreferencesKey("tensor_cache_auto_evict")
+        val TENSOR_CACHE_LOW_FLASH_AUTO_EVICT = booleanPreferencesKey("tensor_cache_low_flash_auto_evict")
+        val TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB = intPreferencesKey("tensor_cache_low_flash_threshold_mb")
+        val TENSOR_CACHE_MAX_AGE_AUTO_EVICT = booleanPreferencesKey("tensor_cache_max_age_auto_evict")
+        val TENSOR_CACHE_MAX_AGE_HOURS = intPreferencesKey("tensor_cache_max_age_hours")
         val PINNED_CACHE_MODELS = stringSetPreferencesKey("pinned_cache_models")
         val TEMPERATURE = floatPreferencesKey("temperature")
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
@@ -81,6 +89,10 @@ class SilicaPreferencesRepository(private val context: Context) {
             tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
             tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
             tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
+            tensorCacheLowFlashAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] ?: true,
+            tensorCacheLowFlashThresholdMb = (prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] ?: 500).coerceIn(100, 4096),
+            tensorCacheMaxAgeAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] ?: false,
+            tensorCacheMaxAgeHours = (prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] ?: 168).coerceIn(1, 2160),
             pinnedCacheModelKeys = prefs[Keys.PINNED_CACHE_MODELS] ?: emptySet(),
             temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0f, 1.5f),
             systemPrompt = prefs[Keys.SYSTEM_PROMPT]
@@ -108,6 +120,10 @@ class SilicaPreferencesRepository(private val context: Context) {
                 tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
                 tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
                 tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
+                tensorCacheLowFlashAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] ?: true,
+                tensorCacheLowFlashThresholdMb = (prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] ?: 500).coerceIn(100, 4096),
+                tensorCacheMaxAgeAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] ?: false,
+                tensorCacheMaxAgeHours = (prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] ?: 168).coerceIn(1, 2160),
                 pinnedCacheModelKeys = prefs[Keys.PINNED_CACHE_MODELS] ?: emptySet(),
                 temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0f, 1.5f),
                 systemPrompt = prefs[Keys.SYSTEM_PROMPT]
@@ -131,6 +147,10 @@ class SilicaPreferencesRepository(private val context: Context) {
             prefs[Keys.TENSOR_CACHE_ENABLED] = next.tensorCacheEnabled
             prefs[Keys.TENSOR_CACHE_CAP_MB] = next.tensorCacheCapMb.coerceIn(256, 8192)
             prefs[Keys.TENSOR_CACHE_AUTO_EVICT] = next.tensorCacheAutoEvictEnabled
+            prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] = next.tensorCacheLowFlashAutoEvictEnabled
+            prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] = next.tensorCacheLowFlashThresholdMb.coerceIn(100, 4096)
+            prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] = next.tensorCacheMaxAgeAutoEvictEnabled
+            prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] = next.tensorCacheMaxAgeHours.coerceIn(1, 2160)
             prefs[Keys.PINNED_CACHE_MODELS] = next.pinnedCacheModelKeys
             prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 1.5f)
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt

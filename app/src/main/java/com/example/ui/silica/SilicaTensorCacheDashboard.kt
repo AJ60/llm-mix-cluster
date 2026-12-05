@@ -84,11 +84,19 @@ fun SilicaTensorCacheDashboard(
     cacheEnabled: Boolean,
     storageCapMb: Int,
     autoEvictEnabled: Boolean,
+    lowFlashAutoEvictEnabled: Boolean,
+    lowFlashThresholdMb: Int,
+    maxAgeAutoEvictEnabled: Boolean,
+    maxAgeHours: Int,
     isVerifying: Boolean,
     isRefreshing: Boolean,
     onToggleCache: (Boolean) -> Unit,
     onSetCapMb: (Int) -> Unit,
     onToggleAutoEvict: (Boolean) -> Unit,
+    onToggleLowFlashAutoEvict: (Boolean) -> Unit,
+    onSetLowFlashThresholdMb: (Int) -> Unit,
+    onToggleMaxAgeAutoEvict: (Boolean) -> Unit,
+    onSetMaxAgeHours: (Int) -> Unit,
     onTogglePinModel: (String) -> Unit,
     onRunPolicyNow: () -> Unit,
     onRefresh: () -> Unit,
@@ -438,13 +446,21 @@ fun SilicaTensorCacheDashboard(
                 }
             }
 
-            // 6. Storage Cap Budget & Automated LRU Eviction Policy Controls
+            // 6. Storage Cap Budget & Automated LRU Eviction Settings
             CacheBudgetAndPolicyCard(
                 storageCapMb = storageCapMb,
                 autoEvictEnabled = autoEvictEnabled,
+                lowFlashAutoEvictEnabled = lowFlashAutoEvictEnabled,
+                lowFlashThresholdMb = lowFlashThresholdMb,
+                maxAgeAutoEvictEnabled = maxAgeAutoEvictEnabled,
+                maxAgeHours = maxAgeHours,
                 cacheEnabled = cacheEnabled,
                 onSetCapMb = onSetCapMb,
                 onToggleAutoEvict = onToggleAutoEvict,
+                onToggleLowFlashAutoEvict = onToggleLowFlashAutoEvict,
+                onSetLowFlashThresholdMb = onSetLowFlashThresholdMb,
+                onToggleMaxAgeAutoEvict = onToggleMaxAgeAutoEvict,
+                onSetMaxAgeHours = onSetMaxAgeHours,
                 onRunPolicyNow = onRunPolicyNow
             )
 
