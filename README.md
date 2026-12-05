@@ -13,7 +13,7 @@ The default interface centers on clean cluster orchestration, Windows/Linux back
   - **Windows 10/11:** Supports `CUDA 12.6`, `Vulkan 1.3`, `DirectML`, and `CPU AVX2 / BitNet LUT`; reserves WDDM compositor VRAM (`-450 MB` safety floor on `<= 8 GB` GPUs), sets `HIGH_PRIORITY_CLASS`, configures `OMP_WAIT_POLICY=PASSIVE` & `GGML_CUDA_NO_PINNED`, provisions Windows Firewall rules (`:8080`, `:50052`, UDP `:50050`), and exports `run-cluster-win.ps1`.
   - **Linux Kernel / NUMA:** Supports `CUDA 12.6`, `ROCm 6.3`, `Vulkan 1.3`, and `CPU OpenBLAS`; enforces `MemAvailable - 1024 MB`, disables silent PCIe unified-memory thrashing (`GGML_CUDA_ENABLE_UNIFIED_MEMORY=0`), configures Transparent HugePages (`madvise`), `--mlock`, `numactl --interleave=all`, and exports `run-cluster-linux.sh`.
   - **Architecture-Adaptive Flags:** Enables `-ot ".ffn_.*_exps.=CPU"` (`--cpu-moe`) for sparse MoE models, `q8_0`/`q4_0` KV cache quantization, `--flash-attn on`, contiguous `--tensor-split`, and `--n-gpu-layers`.
-- **1-Hop Star Topology & Three Operational Cards:** Interactive Star SVG + node table alongside **Connect Device** (Auto-Connect, 21×21 CRC-8 QR pairing, Start/Stop Sharing), **Device Health**, and **Troubleshooter** (6-check Auto-Diagnosis with 1-click fixes).
+- **1-Hop Star Topology & Three Operational Cards:** Interactive Star SVG + node table alongside **Connect Device** (Auto-Connect, scannable ISO/IEC 18004 QR pairing with 5-minute single-use claim codes, Start/Stop Sharing), **Device Health**, and **Troubleshooter** (6-check Auto-Diagnosis with 1-click fixes).
 
 ### 2. Models & Hugging Face GGUF Browser (`Models`)
 - Syncs live with Hugging Face Hub (`GET /api/hf/models` -> `https://huggingface.co/api/models?filter=gguf`) with curated offline fallback (`src/data/hfModelsCatalog.ts`).
@@ -76,22 +76,30 @@ cd silica-core && cargo build --release && cargo test
 ./target/release/clusterd --port 3000
 ```
 
-Bind is loopback-only by default; LAN exposure requires `--bind 0.0.0.0` plus `CLUSTER_API_TOKEN` (API routes then need `Authorization: Bearer <token>`).
-For v10 handshake troubleshooting, set `SILICA_HANDSHAKE_DEBUG=1` (on Rust `clusterd` or Android native `librpc_server_exec.so`, or pass `--debug-handshake` to the native C++ worker) to emit structured packet/MAC verification dumps to `stderr` / Android logcat without logging `CLUSTER_SECRET`.
+Bind is loopback-only by default; non-loopback LAN exposure (`--bind 0.0.0.0`) requires both `CLUSTER_API_TOKEN` (API routes require `Authorization: Bearer <token>`) and a non-default `CLUSTER_SECRET` (refusing startup with exit code 2 if `CLUSTER_SECRET` is unset or equals `clusterd-default-hmac-key`).
+Worker probing negotiates the **v11 RFC 2104 HMAC-SHA256** (`N11C`) handshake with constant-time MAC verification and falls back explicitly to **v10** (`NONC`) only for legacy workers.
+For handshake troubleshooting, set `SILICA_HANDSHAKE_DEBUG=1` (on Rust `clusterd` or Android native `librpc_server_exec.so`, or pass `--debug-handshake` to the native C++ worker) to emit structured packet/MAC verification dumps to `stderr` / Android logcat without logging `CLUSTER_SECRET`.
 The Android worker's Vulkan probe libraries are built by Gradle/CMake (`librpc_server_probe.so`
 and `librpc_server_exec.so` for `arm64-v8a`); devices without a verified Vulkan 1.2+
 `VK_KHR_16bit_storage` driver fall back to ARM NEON, with DOTPROD/i8mm kept enabled when the
 CPU advertises them.
 
+### Android & Legacy Hardware Compatibility Matrix
+
+| Tier / Target | Minimum Requirements | GPU / Compute Backend | Automatic Fallback | Transport & Pairing |
+| :--- | :--- | :--- | :--- | :--- |
+| **Android Flagship / Mid-range** | Android 10+ (`minSdk = 29`), `arm64-v8a` | Vulkan 1.2+ with `VK_KHR_16bit_storage` | ARMv8.0-A NEON (DOTPROD / i8mm auto-detected) | USB-C ADB (`reverse`/`forward`) or 5 GHz Wi-Fi via 5-min single-use QR (`POST /api/pairing/claim`) |
+| **Android Legacy Vulkan 1.1** (e.g., Adreno 612, Mali-G78 on Vulkan 1.1) | Android 10+ (`minSdk = 29`), `arm64-v8a` | CPU NEON execution (`rpc_backend_zero_fallback_cpu=1`) | Bypass broken/incomplete Vulkan 16-bit storage | USB-C ADB (`reverse`/`forward`) or Wi-Fi LAN |
+| **Desktop / Workstation Master & Workers** | Windows 10/11 or Linux x86_64/ARM64 | CUDA 12.6 / ROCm 6.3 / Vulkan 1.3 | DirectML / AVX2 / OpenBLAS CPU offload | 2.5G/1G Ethernet or Wi-Fi LAN (Wi-Fi Direct reports `driverAvailable: false` on unsupported OS/drivers) |
+
 ## Local hardware verification (2026-12-01)
 
 Verified with an RTX 3050 Windows host, a Samsung SM-G990E (`RZCT810AMVV`, Mali-G78, Vulkan 1.1), and a Xiaomi Redmi Note 7 Pro (`ab52c291`, Adreno 612, Vulkan 1.1):
-`npm run build:client && cargo build --release --manifest-path silica-core/Cargo.toml`, then run `python scripts/verify_two_android_nodes.py --install --native-rpc` — it assigns host ports `50055/51055` and `50056/51056`, sets per-device `adb reverse/forward`, launches `RpcControlActivity` with `--ez extra_native_rpc true`, and verifies both workers register on `/api/cluster/hardware`. Both Vulkan 1.1 devices cleanly fall back to ARMv8.0-A NEON CPU execution (`rpc_backend_zero_fallback_cpu=1`).
+`npm run build:client && cargo build --release --manifest-path silica-core/Cargo.toml`, then run `python scripts/verify_two_android_nodes.py --install --native-rpc --fault-tests` — it assigns host ports `50055/51055` and `50056/51056`, sets per-device `adb reverse/forward`, launches `RpcControlActivity` with `--ez extra_native_rpc true`, verifies both workers register on `/api/cluster/hardware`, and runs duplicate/stale-port/ADB-reassignment/reconnect/backend-parity fault checks. Both Vulkan 1.1 devices cleanly fall back to ARMv8.0-A NEON CPU execution (`rpc_backend_zero_fallback_cpu=1`).
 
 Desktop packaging (`src-tauri/`) wraps `clusterd` as a loopback sidecar and navigates to `http://127.0.0.1:3000` once `/health` is ready.
 
-For LAN mode, start `clusterd --bind 0.0.0.0` with `CLUSTER_API_TOKEN` set and open the UI with
-`?apiToken=<token>`; CLI/workers read the same value from `CLUSTER_API_TOKEN`.
+For LAN mode, start `clusterd --bind 0.0.0.0` with non-default `CLUSTER_SECRET` and `CLUSTER_API_TOKEN` set, open the UI with `?apiToken=<token>` (never embedded inside QR pairing codes — scanners claim a short-lived single-use `code` via `POST /api/pairing/claim`), and configure workers with the same `CLUSTER_SECRET`.
 
 ## Multi-VM Verification Suite & Real-World Network Scenarios
 
@@ -106,8 +114,8 @@ ClusterLab includes an end-to-end multi-VM simulation and fault-injection verifi
 3. **Wi-Fi 5 / 802.11ac (Windows / Edge Worker VM)**:
    - Tests wireless edge nodes with realistic latency ($14.8\text{ ms}$) and jitter.
    - **Dynamic Jitter Auto-Pruning:** When Wi-Fi links experience interference ($>40\text{ ms}$ RTT or $>1.5\%$ packet loss), the cluster auto-planner automatically prunes the slow wireless node and consolidates layers onto the low-latency Ethernet and USB tiers to protect generation throughput.
-4. **Keyed 32-Byte RPC v10 Handshake (`GGUF_PROBE_V10`)**:
-   - Master and workers authenticate over raw TCP using 32-byte keyed auth frames. Rogue or unauthenticated nodes are rejected with `HTTP 502 Bad Gateway`.
+4. **Keyed 32-Byte RPC v11 / v10 Handshake (`GGUF_PROBE_V11` HMAC-SHA256 / `V10`)**:
+   - Master and workers authenticate over raw TCP using 32-byte keyed auth frames (preferring v11 `N11C` HMAC-SHA256 with v10 `NONC` fallback). Rogue or unauthenticated nodes are rejected with `HTTP 502 Bad Gateway`.
 5. **SSRF Guard & Internal IP Isolation**:
    - Strict SSRF guards on `/api/tools/fetch-url` reject loopback, RFC1918 private subnets, and cloud metadata IPs (`169.254.169.254`).
 
@@ -147,7 +155,7 @@ ClusterLab is fully compliant with 12-factor cloud deployment:
 | `NODE_ENV` | Environment mode (`development`, `production`, `test`) | `production` |
 | `UPSTREAM_LLAMA_URL` | Optional upstream `llama-server` / `clusterd` OpenAI endpoint | `""` |
 | `VITE_APP_NAME` | Public client application title | `ClusterLab` |
-| `CLUSTER_SECRET` | v10 handshake HMAC secret | `clusterd-default-hmac-key` |
+| `CLUSTER_SECRET` | v11 HMAC-SHA256 / v10 handshake secret (must be non-default on `--bind 0.0.0.0`) | `clusterd-default-hmac-key` (loopback only) |
 | `CLUSTER_API_TOKEN` | Bearer token required for non-loopback binds | unset |
 
 ---

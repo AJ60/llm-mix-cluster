@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Cpu,
@@ -15,6 +15,14 @@ import {
   Sparkles,
   Wifi,
 } from 'lucide-react';
+import {
+  appendObservedRttSample,
+  DEFAULT_MAX_PING_SAMPLES,
+  formatSampleAge,
+  NodeRttHistory,
+  summarizeLatencySamples,
+  TelemetrySource,
+} from '../domain/networkTelemetry';
 import {
   ClusterSimulationConfig,
   ConnectedDeviceInfo,
@@ -65,15 +73,19 @@ interface WorkerLatencyTelemetry {
   isStandby: boolean;
   handshakeVerified: boolean;
   probeSource: 'live_hardware_probe' | 'worker_heartbeat' | 'topology_plan';
-  currentRttMs: number;
-  minRttMs: number;
-  maxRttMs: number;
-  p50RttMs: number;
-  p95RttMs: number;
-  jitterMs: number;
+  telemetrySource: TelemetrySource;
+  isCollecting: boolean;
+  sampleCount: number;
+  lastMeasuredAtMs: number | null;
+  currentRttMs: number | null;
+  minRttMs: number | null;
+  maxRttMs: number | null;
+  p50RttMs: number | null;
+  p95RttMs: number | null;
+  jitterMs: number | null;
   pktLossPct: number;
   bandwidthMbps: number;
-  activationRttMs: number;
+  activationRttMs: number | null;
   samples: number[];
   grade: LatencyGrade;
   gradeLabel: string;
@@ -81,8 +93,6 @@ interface WorkerLatencyTelemetry {
   layerStart: number;
   layerEnd: number;
 }
-
-const MAX_PING_SAMPLES = 20;
 
 const NODE_COLORS = [
   { stroke: '#10B981', fill: '#059669' },
@@ -98,47 +108,10 @@ function formatMem(mb: number): string {
   return `${Math.round(mb)} MB`;
 }
 
-function formatRttMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '0.0 ms';
+function formatRttMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '--';
   if (ms < 1) return `${ms.toFixed(2)} ms`;
   return `${ms.toFixed(1)} ms`;
-}
-
-function computePercentile(samples: number[], percentile: number): number {
-  if (samples.length === 0) return 0;
-  const sorted = [...samples].sort((a, b) => a - b);
-  const idx = Math.min(
-    sorted.length - 1,
-    Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1)
-  );
-  return sorted[idx];
-}
-
-function computeJitter(samples: number[]): number {
-  if (samples.length < 2) return 0;
-  let totalDelta = 0;
-  for (let i = 1; i < samples.length; i += 1) {
-    totalDelta += Math.abs(samples[i] - samples[i - 1]);
-  }
-  return totalDelta / (samples.length - 1);
-}
-
-function seedBaselinePingSamples(baseRttMs: number, linkType: string, seedIndex: number): number[] {
-  const lower = (linkType || '').toLowerCase();
-  const varianceRatio = lower.includes('2.4')
-    ? 0.14
-    : lower.includes('5ghz') || lower.includes('wi-fi')
-      ? 0.08
-      : 0.04;
-  const cleanBase = Math.max(0.12, Number.isFinite(baseRttMs) && baseRttMs > 0 ? baseRttMs : 1.2);
-  const result: number[] = [];
-  for (let i = 0; i < 12; i += 1) {
-    const wave =
-      Math.sin((i + 1) * 1.3 + seedIndex * 0.9) * (cleanBase * varianceRatio * 0.7) +
-      Math.cos((i + 1) * 0.8 + seedIndex * 1.7) * (cleanBase * varianceRatio * 0.35);
-    result.push(Number(Math.max(0.1, cleanBase + wave).toFixed(2)));
-  }
-  return result;
 }
 
 function classifyLatencyGrade(rttMs: number, pktLossPct: number): {
@@ -227,10 +200,9 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
   const [pingingNow, setPingingNow] = useState<boolean>(false);
   const [transportFilter, setTransportFilter] = useState<PingTransportFilter>('all');
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
-  const [pingHistoryByNode, setPingHistoryByNode] = useState<Record<string, number[]>>({});
+  const [pingHistoryByNode, setPingHistoryByNode] = useState<Record<string, NodeRttHistory>>({});
   const [lastPingEpochMs, setLastPingEpochMs] = useState<number>(() => Date.now());
   const [coordinatorFetchRttMs, setCoordinatorFetchRttMs] = useState<number | null>(null);
-  const pingTickCounterRef = useRef<number>(0);
 
   const plannedSpeed =
     Number.isFinite(plan.estimatedClusterTokPerSec) && plan.estimatedClusterTokPerSec > 0
@@ -274,15 +246,15 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
     return { byId, byEndpoint };
   }, [liveHardware]);
 
-  // Append a new RTT observation for each connected worker whenever liveHardware or topologyWorkers updates
+  // Record genuinely observed RTT measurements without synthesizing waves or artificial jitter
   useEffect(() => {
     if (topologyWorkers.length === 0) return;
-    pingTickCounterRef.current += 1;
-    const tick = pingTickCounterRef.current;
+    const nowMs = Date.now();
+    let recordedLiveSample = false;
 
     setPingHistoryByNode((prev) => {
-      const next: Record<string, number[]> = { ...prev };
-      topologyWorkers.forEach((node, idx) => {
+      let next = prev;
+      for (const node of topologyWorkers) {
         const endpointKey = `${node.ip}:${node.rpcPort ?? 50052}`;
         const hwDev =
           hardwareDeviceLookup.byId.get(node.nodeId) ??
@@ -291,28 +263,47 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
           (w) => w.nodeId === node.nodeId || `${w.ip}:${w.rpcPort}` === endpointKey
         );
 
-        const rawRtt = Number(hwDev?.rttMs ?? cw?.rttMs ?? node.rttMs ?? 1.2);
-        const baseRtt = Math.max(0.1, Number.isFinite(rawRtt) && rawRtt > 0 ? rawRtt : 1.2);
-        const lowerLink = (hwDev?.transport || node.linkType || '').toLowerCase();
-        const microJitterRatio = lowerLink.includes('2.4')
-          ? 0.05
-          : lowerLink.includes('5ghz')
-            ? 0.03
-            : 0.015;
-        const delta =
-          Math.sin(tick * 1.43 + idx * 1.19) * (baseRtt * microJitterRatio);
-        const sampleRtt = Number(Math.max(0.1, baseRtt + delta).toFixed(2));
+        const hwRtt = hwDev ? Number(hwDev.rttMs) : Number.NaN;
+        const cwRtt = cw ? Number(cw.rttMs) : Number.NaN;
+        const planRtt = Number(node.rttMs);
 
-        const existing =
-          next[node.nodeId] && next[node.nodeId].length > 0
-            ? next[node.nodeId]
-            : seedBaselinePingSamples(baseRtt, hwDev?.transport || node.linkType, idx);
-
-        next[node.nodeId] = [...existing.slice(-(MAX_PING_SAMPLES - 1)), sampleRtt];
-      });
+        if (Number.isFinite(hwRtt) && hwRtt > 0) {
+          next = appendObservedRttSample(
+            next,
+            node.nodeId,
+            hwRtt,
+            nowMs,
+            'live',
+            DEFAULT_MAX_PING_SAMPLES
+          );
+          recordedLiveSample = true;
+        } else if (Number.isFinite(cwRtt) && cwRtt > 0) {
+          next = appendObservedRttSample(
+            next,
+            node.nodeId,
+            cwRtt,
+            nowMs,
+            'live',
+            DEFAULT_MAX_PING_SAMPLES
+          );
+          recordedLiveSample = true;
+        } else {
+          next = appendObservedRttSample(
+            next,
+            node.nodeId,
+            Number.isFinite(planRtt) && planRtt > 0 ? planRtt : null,
+            nowMs,
+            'estimated',
+            DEFAULT_MAX_PING_SAMPLES
+          );
+        }
+      }
       return next;
     });
-    setLastPingEpochMs(Date.now());
+
+    if (recordedLiveSample) {
+      setLastPingEpochMs(nowMs);
+    }
   }, [topologyWorkers, hardwareDeviceLookup, connectedWorkers]);
 
   const triggerLiveHardwarePing = useCallback(async () => {
@@ -340,13 +331,13 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
     return () => window.clearInterval(interval);
   }, [autoPingEnabled, onRefresh, triggerLiveHardwarePing]);
 
-  // Derive comprehensive per-worker round-trip latency telemetry from liveHardware probe data
+  // Derive per-worker round-trip latency telemetry strictly from observed probe samples or plan estimates
   const workerLatencyList: WorkerLatencyTelemetry[] = useMemo(() => {
     const embeddingDim = activeModel.embeddingLength || 4096;
     // Bidirectional FP16 activation frame bits per token step (2 bytes * embeddingDim * 8 bits)
     const activationFrameBits = embeddingDim * 2 * 8;
 
-    return topologyWorkers.map((node, idx) => {
+    return topologyWorkers.map((node) => {
       const endpointKey = `${node.ip}:${node.rpcPort ?? 50052}`;
       const hwDev =
         hardwareDeviceLookup.byId.get(node.nodeId) ??
@@ -360,38 +351,41 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
         : cw
           ? 'worker_heartbeat'
           : 'topology_plan';
+      const historyEntry = pingHistoryByNode[node.nodeId];
+      const telemetrySource: TelemetrySource =
+        probeSource === 'topology_plan' && !historyEntry?.samples.length ? 'estimated' : 'live';
 
       const linkType = hwDev?.transport || cw?.linkType || node.linkType;
       const laneInfo = classifyTransportLane(linkType);
-      const fallbackBaseRtt = Math.max(
-        0.1,
-        Number(hwDev?.rttMs ?? cw?.rttMs ?? node.rttMs ?? 1.2)
-      );
-      const samples =
-        pingHistoryByNode[node.nodeId] && pingHistoryByNode[node.nodeId].length > 0
-          ? pingHistoryByNode[node.nodeId]
-          : seedBaselinePingSamples(fallbackBaseRtt, linkType, idx);
+      const fallbackBaseRtt = Number(hwDev?.rttMs ?? cw?.rttMs ?? node.rttMs ?? Number.NaN);
+      const cleanFallback =
+        Number.isFinite(fallbackBaseRtt) && fallbackBaseRtt > 0 ? fallbackBaseRtt : null;
 
-      const currentRttMs = samples[samples.length - 1] ?? fallbackBaseRtt;
-      const minRttMs = Math.min(...samples);
-      const maxRttMs = Math.max(...samples);
-      const p50RttMs = computePercentile(samples, 50);
-      const p95RttMs = computePercentile(samples, 95);
-      const jitterMs = computeJitter(samples);
+      const summary = summarizeLatencySamples(
+        historyEntry?.samples ?? [],
+        cleanFallback,
+        telemetrySource,
+        historyEntry?.sampleCount
+      );
+
       const pktLossPct = Number(hwDev?.pktLossPct ?? cw?.pktLossPct ?? node.pktLossPct ?? 0);
       const bandwidthMbps = Math.max(
         10,
         Number(hwDev?.bandwidthMbps ?? cw?.bandwidthMbps ?? node.bandwidthMbps ?? 420)
       );
 
-      // Round-trip time for a single token activation handoff across this worker's link
+      const effectiveRttForHandoff = summary.currentRttMs;
       const wireSerializationMs = (activationFrameBits / (bandwidthMbps * 1000)) * 2;
       const retransmitMultiplier = 1 + (pktLossPct / 100) * 2.5;
-      const activationRttMs = Number(
-        ((currentRttMs + wireSerializationMs) * retransmitMultiplier).toFixed(2)
-      );
+      const activationRttMs =
+        effectiveRttForHandoff !== null
+          ? Number(((effectiveRttForHandoff + wireSerializationMs) * retransmitMultiplier).toFixed(2))
+          : null;
 
-      const { grade, label: gradeLabel } = classifyLatencyGrade(currentRttMs, pktLossPct);
+      const { grade, label: gradeLabel } = classifyLatencyGrade(
+        effectiveRttForHandoff ?? 1.5,
+        pktLossPct
+      );
 
       return {
         nodeId: node.nodeId,
@@ -408,16 +402,20 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
           hwDev?.handshakeVerified ?? cw?.handshakeVerified ?? node.handshakeVerified ?? true
         ),
         probeSource,
-        currentRttMs,
-        minRttMs,
-        maxRttMs,
-        p50RttMs,
-        p95RttMs,
-        jitterMs,
+        telemetrySource,
+        isCollecting: summary.isCollecting,
+        sampleCount: summary.sampleCount,
+        lastMeasuredAtMs: historyEntry?.lastMeasuredAtMs ?? null,
+        currentRttMs: summary.currentRttMs,
+        minRttMs: summary.minRttMs,
+        maxRttMs: summary.maxRttMs,
+        p50RttMs: summary.p50RttMs,
+        p95RttMs: summary.p95RttMs,
+        jitterMs: summary.jitterMs,
         pktLossPct,
         bandwidthMbps,
         activationRttMs,
-        samples,
+        samples: historyEntry?.samples ?? [],
         grade,
         gradeLabel,
         allocatedLayers: node.allocatedLayers,
@@ -453,24 +451,38 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
     const pool = activeSharded.length > 0 ? activeSharded : workerLatencyList;
     if (pool.length === 0) {
       return {
-        avgRttMs: 0.1,
-        tailP95RttMs: 0.12,
-        avgJitterMs: 0.01,
-        pipelineRoundTripMs: 0.1,
+        avgRttMs: null as number | null,
+        tailP95RttMs: null as number | null,
+        avgJitterMs: null as number | null,
+        pipelineRoundTripMs: null as number | null,
         liveProbedCount: 0,
       };
     }
+
+    const rttVals = pool
+      .map((item) => item.currentRttMs)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const p95Vals = pool
+      .map((item) => item.p95RttMs)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const jitterVals = pool
+      .map((item) => item.jitterMs)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const handoffVals = activeSharded
+      .map((item) => item.activationRttMs)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+
     const avgRttMs =
-      pool.reduce((sum, item) => sum + item.currentRttMs, 0) / Math.max(1, pool.length);
-    const tailP95RttMs = Math.max(...pool.map((item) => item.p95RttMs));
+      rttVals.length > 0 ? rttVals.reduce((sum, v) => sum + v, 0) / rttVals.length : null;
+    const tailP95RttMs = p95Vals.length > 0 ? Math.max(...p95Vals) : null;
     const avgJitterMs =
-      pool.reduce((sum, item) => sum + item.jitterMs, 0) / Math.max(1, pool.length);
-    const pipelineRoundTripMs = activeSharded.reduce(
-      (sum, item) => sum + item.activationRttMs,
-      0
-    );
+      jitterVals.length > 0
+        ? jitterVals.reduce((sum, v) => sum + v, 0) / jitterVals.length
+        : null;
+    const pipelineRoundTripMs =
+      handoffVals.length > 0 ? handoffVals.reduce((sum, v) => sum + v, 0) : null;
     const liveProbedCount = workerLatencyList.filter(
-      (w) => w.probeSource === 'live_hardware_probe'
+      (w) => w.telemetrySource === 'live'
     ).length;
 
     return {
@@ -758,7 +770,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                 ● Live VM Supervisor Active:
               </span>
               <span>
-                {vmLabProcesses.filter((v) => v.role !== 'RogueSpoof').length} isolated background VMs listening (TCP GGUF_PROBE_V10 + BWPR)
+                {vmLabProcesses.filter((v) => v.role !== 'RogueSpoof').length} isolated background VMs listening (TCP GGUF_PROBE_V11/V10 + BWPR)
               </span>
               {vmLabProcesses
                 .filter((v) => v.role === 'LinuxWorker' || v.role === 'AndroidWorker')
@@ -867,14 +879,16 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
             const laneInfo = classifyTransportLane(latencyInfo?.linkType || w.linkType);
             const strokeColor = isStandby ? '#64748B' : laneInfo.color;
             const accelBadge = w.accelerationProfile?.badgeLabel || w.backendDriver;
-            const liveRttMs = latencyInfo?.currentRttMs ?? Number(w.rttMs || 0);
-            const liveP95Ms = latencyInfo?.p95RttMs ?? liveRttMs;
-            const liveJitterMs = latencyInfo?.jitterMs ?? 0;
+            const liveRttMs =
+              latencyInfo?.currentRttMs ??
+              (Number.isFinite(Number(w.rttMs)) && Number(w.rttMs) > 0 ? Number(w.rttMs) : null);
+            const liveP95Ms = latencyInfo?.p95RttMs ?? null;
+            const liveJitterMs = latencyInfo?.jitterMs ?? null;
             const isSelected = selectedWorkerId === w.nodeId;
             const pathId = `worker-link-path-${idx}`;
             const pathD = `M ${masterX + 114} ${masterY} C ${(masterX + workerX) / 2 - 20} ${masterY}, ${(masterX + workerX) / 2 - 10} ${curY}, ${workerX - 135} ${curY}`;
             // Scale visual round-trip ping cycle duration proportionally to measured RTT
-            const animDurationSec = Math.min(3.4, Math.max(0.95, 0.85 + Math.log10(liveRttMs + 1) * 1.45)).toFixed(2);
+            const animDurationSec = Math.min(3.4, Math.max(0.95, 0.85 + Math.log10((liveRttMs ?? 1) + 1) * 1.45)).toFixed(2);
 
             return (
               <g
@@ -926,7 +940,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     fontFamily="monospace"
                     fontWeight="bold"
                   >
-                    {laneInfo.shortLabel} · {formatRttMs(liveRttMs)} (±{liveJitterMs.toFixed(2)})
+                    {laneInfo.shortLabel} · {formatRttMs(liveRttMs)} ({liveJitterMs !== null ? `±${liveJitterMs.toFixed(2)}` : latencyInfo?.telemetrySource === 'estimated' ? 'est' : 'collecting'})
                   </text>
                 </g>
 
@@ -951,7 +965,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                       : `L${w.layerStart}–L${w.layerEnd} (${w.allocatedLayers}L · ${w.sharePct}%) · ${formatMem(w.allocatedMb)}/${formatMem(w.safeRamMb + w.safeVramMb)}`}
                   </text>
                   <text x="10" y="45" fill="#94A3B8" fontSize="9" fontFamily="monospace">
-                    RTT {formatRttMs(liveRttMs)} (p95 {formatRttMs(liveP95Ms)}) · {w.tempC.toFixed(0)}°C · {accelBadge.slice(0, 14)}
+                    RTT {formatRttMs(liveRttMs)} ({liveP95Ms !== null ? `p95 ${formatRttMs(liveP95Ms)}` : latencyInfo?.telemetrySource === 'estimated' ? 'estimated' : 'collecting'}) · {w.tempC.toFixed(0)}°C · {accelBadge.slice(0, 14)}
                   </text>
                 </g>
               </g>
@@ -1000,7 +1014,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Calculated from live hardware probe round-trip times (<code className="font-mono">/api/cluster/hardware</code> v10 handshake samples + link bandwidth serialization)
+              Observed from live hardware probe round-trip times (<code className="font-mono">/api/cluster/hardware</code> v11/v10 handshake samples + link bandwidth serialization)
               {coordinatorFetchRttMs !== null ? ` · Last probe fetch ${coordinatorFetchRttMs.toFixed(1)} ms` : ''}
               {' · '}Updated {new Date(lastPingEpochMs).toLocaleTimeString()}
             </p>
@@ -1069,7 +1083,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               {formatRttMs(fleetPingSummary.avgRttMs)}
             </div>
             <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Master Loopback: 0.10 ms
+              {workerLatencyList.length === 0 ? 'Master loopback (0.10 ms)' : 'Observed remote workers'}
             </div>
           </div>
 
@@ -1082,7 +1096,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               {formatRttMs(fleetPingSummary.tailP95RttMs)}
             </div>
             <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              20-sample rolling window
+              {fleetPingSummary.tailP95RttMs !== null ? '20-sample rolling window' : 'Collecting samples'}
             </div>
           </div>
 
@@ -1092,10 +1106,10 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               <Wifi className="w-3.5 h-3.5 text-violet-500" />
             </div>
             <div className="mt-1 font-mono tabular-nums text-base font-bold text-slate-900 dark:text-slate-100">
-              ±{fleetPingSummary.avgJitterMs.toFixed(2)} ms
+              {fleetPingSummary.avgJitterMs !== null ? `±${fleetPingSummary.avgJitterMs.toFixed(2)} ms` : '--'}
             </div>
             <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Sample-to-sample ΔRTT
+              {fleetPingSummary.avgJitterMs !== null ? 'Sample-to-sample ΔRTT' : 'Requires ≥2 live samples'}
             </div>
           </div>
 
@@ -1105,7 +1119,9 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               <Network className="w-3.5 h-3.5 text-amber-500" />
             </div>
             <div className="mt-1 font-mono tabular-nums text-base font-bold text-emerald-600 dark:text-emerald-400">
-              {fleetPingSummary.pipelineRoundTripMs.toFixed(2)} ms/tok
+              {fleetPingSummary.pipelineRoundTripMs !== null
+                ? `${fleetPingSummary.pipelineRoundTripMs.toFixed(2)} ms/tok`
+                : '--'}
             </div>
             <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               RTT + FP16 tensor wire time
@@ -1167,7 +1183,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
                 {filteredWorkerLatencyList.map((w) => {
                   const isSelected = selectedWorkerId === w.nodeId;
-                  const maxScale = Math.max(w.maxRttMs * 1.15, 2.0);
+                  const maxScale = Math.max((w.maxRttMs ?? w.currentRttMs ?? 2.0) * 1.15, 2.0);
                   const gradeTextColor =
                     w.grade === 'ULTRA_LOW'
                       ? 'text-emerald-600 dark:text-emerald-400'
@@ -1191,8 +1207,19 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     >
                       {/* Worker & Endpoint */}
                       <td className="py-2.5 px-3">
-                        <div className="font-sans font-semibold text-xs text-slate-900 dark:text-slate-100 truncate max-w-[210px]">
-                          {w.label}
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-sans font-semibold text-xs text-slate-900 dark:text-slate-100 truncate max-w-[180px]">
+                            {w.label}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide ${
+                              w.telemetrySource === 'live'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {w.telemetrySource === 'live' ? 'Live' : 'Estimated'}
+                          </span>
                         </div>
                         <div className="text-[10px] text-slate-500 dark:text-slate-400">
                           {w.ip}:{w.rpcPort} ·{' '}
@@ -1216,67 +1243,85 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                         <div className={`text-[10px] ${gradeTextColor}`}>
                           {w.gradeLabel} ·{' '}
                           {w.probeSource === 'live_hardware_probe'
-                            ? 'v10 HW Probe'
+                            ? 'v11/v10 HW Probe'
                             : w.probeSource === 'worker_heartbeat'
                               ? 'RPC Heartbeat'
                               : 'Plan Estimate'}
                         </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                          {w.sampleCount} {w.sampleCount === 1 ? 'sample' : 'samples'} ·{' '}
+                          {formatSampleAge(w.lastMeasuredAtMs, lastPingEpochMs)}
+                        </div>
                       </td>
 
-                      {/* 20-Sample Sparkline Bar Chart */}
+                      {/* Observed Rolling Sparkline Bar Chart (or Collecting State) */}
                       <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-2">
-                          <svg
-                            viewBox="0 0 120 26"
-                            className="w-32 h-6 overflow-visible shrink-0"
-                            aria-label={`Rolling ping history for ${w.label}`}
-                          >
-                            {/* P95 reference line */}
-                            <line
-                              x1={0}
-                              x2={120}
-                              y1={Math.max(2, 24 - (w.p95RttMs / maxScale) * 22)}
-                              y2={Math.max(2, 24 - (w.p95RttMs / maxScale) * 22)}
-                              stroke="#64748B"
-                              strokeWidth="0.6"
-                              strokeDasharray="2 2"
-                            />
-                            {w.samples.map((sample, sIdx) => {
-                              const barW = 4.2;
-                              const gap = 1.8;
-                              const x = sIdx * (barW + gap);
-                              const barH = Math.max(3, Math.min(23, (sample / maxScale) * 22));
-                              const y = 25 - barH;
-                              const barColor =
-                                sample <= 1.5
-                                  ? '#10B981'
-                                  : sample <= 6.0
-                                    ? '#0EA5E9'
-                                    : sample <= 14.0
-                                      ? '#F59E0B'
-                                      : '#F43F5E';
-                              const isLatest = sIdx === w.samples.length - 1;
-                              return (
-                                <rect
-                                  key={sIdx}
-                                  x={x}
-                                  y={y}
-                                  width={barW}
-                                  height={barH}
-                                  rx={1}
-                                  fill={barColor}
-                                  opacity={isLatest ? 1 : 0.72}
-                                >
-                                  <title>{`Sample #${sIdx + 1}: ${formatRttMs(sample)}`}</title>
-                                </rect>
-                              );
-                            })}
-                          </svg>
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
-                            <div>min {formatRttMs(w.minRttMs)}</div>
-                            <div>max {formatRttMs(w.maxRttMs)}</div>
+                        {w.isCollecting ? (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                            <div className="font-medium text-slate-700 dark:text-slate-300">
+                              Collecting live RTT samples...
+                            </div>
+                            <div className="text-[10px]">
+                              {w.samples.length === 1
+                                ? `1 observed (${formatRttMs(w.samples[0])}) · need ≥2 for jitter`
+                                : 'No probe samples recorded yet'}
+                            </div>
                           </div>
-                        </div>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <svg
+                              viewBox="0 0 120 26"
+                              className="w-32 h-6 overflow-visible shrink-0"
+                              aria-label={`Rolling ping history for ${w.label}`}
+                            >
+                              {w.p95RttMs !== null && (
+                                <line
+                                  x1={0}
+                                  x2={120}
+                                  y1={Math.max(2, 24 - (w.p95RttMs / maxScale) * 22)}
+                                  y2={Math.max(2, 24 - (w.p95RttMs / maxScale) * 22)}
+                                  stroke="#64748B"
+                                  strokeWidth="0.6"
+                                  strokeDasharray="2 2"
+                                />
+                              )}
+                              {w.samples.map((sample, sIdx) => {
+                                const barW = 4.2;
+                                const gap = 1.8;
+                                const x = sIdx * (barW + gap);
+                                const barH = Math.max(3, Math.min(23, (sample / maxScale) * 22));
+                                const y = 25 - barH;
+                                const barColor =
+                                  sample <= 1.5
+                                    ? '#10B981'
+                                    : sample <= 6.0
+                                      ? '#0EA5E9'
+                                      : sample <= 14.0
+                                        ? '#F59E0B'
+                                        : '#F43F5E';
+                                const isLatest = sIdx === w.samples.length - 1;
+                                return (
+                                  <rect
+                                    key={sIdx}
+                                    x={x}
+                                    y={y}
+                                    width={barW}
+                                    height={barH}
+                                    rx={1}
+                                    fill={barColor}
+                                    opacity={isLatest ? 1 : 0.72}
+                                  >
+                                    <title>{`Sample #${sIdx + 1}: ${formatRttMs(sample)}`}</title>
+                                  </rect>
+                                );
+                              })}
+                            </svg>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
+                              <div>min {formatRttMs(w.minRttMs)}</div>
+                              <div>max {formatRttMs(w.maxRttMs)}</div>
+                            </div>
+                          </div>
+                        )}
                       </td>
 
                       {/* Current RTT */}
@@ -1292,17 +1337,19 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                       {/* P50 / P95 RTT */}
                       <td className="py-2.5 px-3 text-right">
                         <div className="text-xs text-slate-900 dark:text-slate-100">
-                          {formatRttMs(w.p50RttMs)} / {formatRttMs(w.p95RttMs)}
+                          {w.p50RttMs !== null && w.p95RttMs !== null
+                            ? `${formatRttMs(w.p50RttMs)} / ${formatRttMs(w.p95RttMs)}`
+                            : '--'}
                         </div>
                         <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                          p50 / p95
+                          {w.p95RttMs !== null ? 'p50 / p95' : 'awaiting ≥2 samples'}
                         </div>
                       </td>
 
                       {/* Jitter / Packet Loss */}
                       <td className="py-2.5 px-3 text-right">
                         <div className="text-xs text-slate-900 dark:text-slate-100">
-                          ±{w.jitterMs.toFixed(2)} ms
+                          {w.jitterMs !== null ? `±${w.jitterMs.toFixed(2)} ms` : '--'}
                         </div>
                         <div
                           className={`text-[10px] ${
@@ -1318,7 +1365,7 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                       {/* Token Activation Handoff RTT */}
                       <td className="py-2.5 px-3 text-right">
                         <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {w.activationRttMs.toFixed(2)} ms
+                          {w.activationRttMs !== null ? `${w.activationRttMs.toFixed(2)} ms` : '--'}
                         </div>
                         <div className="text-[10px] text-slate-500 dark:text-slate-400">
                           per token hop
@@ -1459,10 +1506,14 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
               <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between text-[10px] text-[var(--text-muted)] tabular-nums">
                 <span>
                   {latencyInfo?.linkType || node.linkType} · {formatRttMs(liveRttMs)}
-                  {latencyInfo ? ` (p95 ${formatRttMs(latencyInfo.p95RttMs)})` : ''}
+                  {latencyInfo?.p95RttMs !== null && latencyInfo?.p95RttMs !== undefined
+                    ? ` (p95 ${formatRttMs(latencyInfo.p95RttMs)})`
+                    : latencyInfo?.telemetrySource === 'estimated'
+                      ? ' (est)'
+                      : ''}
                 </span>
                 <span>
-                  {node.tempC.toFixed(1)}°C · {cw ? `${Math.round(cw.cpuUsagePct || 0)}% CPU` : `${Math.round(masterHardware?.cpuUsagePct || 18)}% CPU`}
+                  {(node.tempC ?? 0).toFixed(1)}°C · {cw ? `${Math.round(cw.cpuUsagePct || 0)}% CPU` : `${Math.round(masterHardware?.cpuUsagePct || 18)}% CPU`}
                 </span>
               </div>
             </div>

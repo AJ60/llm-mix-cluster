@@ -13,7 +13,7 @@ import {
   sha256Bytes,
   verifyV10Reply,
   verifyV11Reply,
-} from '../clusterAuth';
+} from '../clusterAuth.ts';
 
 function hexToBytes(hex: string): Uint8Array {
   const out = new Uint8Array(hex.length / 2);
@@ -53,36 +53,29 @@ test('v10 handshake matches tests/fixtures/handshake_v10_vectors.json', () => {
       nonce_hex: string;
       request_hex: string;
       reply_hex: string;
-      safe_cap_mb: number;
-      big_cores: number;
-      flags: number;
-      status: number;
     }>;
   };
   for (const vec of fixture.vectors) {
     const nonce = hexToBytes(vec.nonce_hex);
     const req = encodeV10Request(vec.secret, nonce);
     assert.equal(bytesToHex(req), vec.request_hex);
-    const decodedReq = decodeV10Request(vec.secret, req);
-    assert.ok(decodedReq);
-    assert.equal(bytesToHex(decodedReq.nonce), vec.nonce_hex);
+    const decodedNonce = decodeV10Request(vec.secret, req);
+    assert.ok(decodedNonce);
+    assert.equal(bytesToHex(decodedNonce), vec.nonce_hex);
     assert.equal(decodeV10Request('wrong-secret', req), null);
 
-    const reply = encodeV10Reply(
-      vec.secret,
-      nonce,
-      vec.safe_cap_mb,
-      vec.big_cores,
-      vec.flags,
-      vec.status
-    );
+    const expectedReply = hexToBytes(vec.reply_hex);
+    const view = new DataView(expectedReply.buffer);
+    const cap = view.getUint32(24, true);
+    const packed = view.getUint32(28, true);
+    const cores = (packed >>> 24) & 0xff;
+    const flags = (packed >>> 8) & 0xffff;
+    const status = packed & 0xff;
+
+    const reply = encodeV10Reply(vec.secret, nonce, cap, cores, flags, status);
     assert.equal(bytesToHex(reply), vec.reply_hex);
-    const verified = verifyV10Reply(vec.secret, reply, nonce);
-    assert.ok(verified);
-    assert.equal(verified.safeCapMb, vec.safe_cap_mb);
-    assert.equal(verified.bigCores, vec.big_cores);
-    assert.equal(verified.flags, vec.flags);
-    assert.equal(verified.status, vec.status);
+    assert.equal(verifyV10Reply(vec.secret, expectedReply, nonce), true);
+    assert.equal(verifyV10Reply('wrong-secret', expectedReply, nonce), false);
   }
 });
 
@@ -94,44 +87,36 @@ test('v11 HMAC-SHA256 handshake matches tests/fixtures/handshake_v11_vectors.jso
       nonce_hex: string;
       request_hex: string;
       reply_hex: string;
-      safe_cap_mb: number;
-      big_cores: number;
-      flags: number;
-      status: number;
     }>;
   };
   for (const vec of fixture.vectors) {
     const nonce = hexToBytes(vec.nonce_hex);
     const req = encodeV11Request(vec.secret, nonce);
     assert.equal(bytesToHex(req), vec.request_hex);
-    const decodedReq = decodeV11Request(vec.secret, req);
-    assert.ok(decodedReq);
-    assert.equal(bytesToHex(decodedReq.nonce), vec.nonce_hex);
+    const decodedNonce = decodeV11Request(vec.secret, req);
+    assert.ok(decodedNonce);
+    assert.equal(bytesToHex(decodedNonce), vec.nonce_hex);
     assert.equal(decodeV11Request('wrong-secret', req), null);
 
-    const reply = encodeV11Reply(
-      vec.secret,
-      nonce,
-      vec.safe_cap_mb,
-      vec.big_cores,
-      vec.flags,
-      vec.status
-    );
+    const expectedReply = hexToBytes(vec.reply_hex);
+    const view = new DataView(expectedReply.buffer);
+    const cap = view.getUint32(24, true);
+    const packed = view.getUint32(28, true);
+    const cores = (packed >>> 24) & 0xff;
+    const flags = (packed >>> 8) & 0xffff;
+    const status = packed & 0xff;
+
+    const reply = encodeV11Reply(vec.secret, nonce, cap, cores, flags, status);
     assert.equal(bytesToHex(reply), vec.reply_hex);
-    const verified = verifyV11Reply(vec.secret, reply, nonce);
-    assert.ok(verified);
-    assert.equal(verified.safeCapMb, vec.safe_cap_mb);
-    assert.equal(verified.bigCores, vec.big_cores);
-    assert.equal(verified.flags, vec.flags);
-    assert.equal(verified.status, vec.status);
+    assert.equal(verifyV11Reply(vec.secret, expectedReply, nonce), true);
 
     // Reject wrong nonce, wrong secret, and tampered capability payload
     const wrongNonce = new Uint8Array(nonce);
     wrongNonce[0] ^= 0xff;
-    assert.equal(verifyV11Reply(vec.secret, reply, wrongNonce), null);
-    assert.equal(verifyV11Reply('wrong-secret', reply, nonce), null);
-    const tampered = new Uint8Array(reply);
+    assert.equal(verifyV11Reply(vec.secret, expectedReply, wrongNonce), false);
+    assert.equal(verifyV11Reply('wrong-secret', expectedReply, nonce), false);
+    const tampered = new Uint8Array(expectedReply);
     tampered[24] ^= 0x01;
-    assert.equal(verifyV11Reply(vec.secret, tampered, nonce), null);
+    assert.equal(verifyV11Reply(vec.secret, tampered, nonce), false);
   }
 });

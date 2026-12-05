@@ -270,8 +270,8 @@ export function sha256Bytes(data: Uint8Array): Uint8Array {
   return out;
 }
 
-export function hmacSha256Bytes(secret: string, message: Uint8Array): Uint8Array {
-  let key = new TextEncoder().encode(secret);
+export function hmacSha256Bytes(secret: string | Uint8Array, message: Uint8Array): Uint8Array {
+  let key = typeof secret === 'string' ? new TextEncoder().encode(secret) : secret;
   if (key.length > 64) {
     key = sha256Bytes(key);
   }

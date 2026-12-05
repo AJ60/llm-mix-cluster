@@ -1324,6 +1324,8 @@ export interface WifiDirectConnectResponse {
   ok: boolean;
   verified?: boolean;
   endpoint?: string;
+  ssid?: string;
+  message?: string;
   error?: string;
 }
 
