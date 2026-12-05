@@ -498,65 +498,129 @@ export function App() {
   }, []);
 
   const stateEtag = useRef<string>('');
-  const refreshState = useCallback(async () => {
-    try {
-      const stateHeaders: Record<string, string> = {};
-      if (stateEtag.current) stateHeaders['If-None-Match'] = stateEtag.current;
-      const [stateRes, hwRes, modelsRes] = await Promise.all([
-        apiFetch('/api/cluster/state', { headers: stateHeaders }),
-        apiFetch('/api/cluster/hardware'),
-        apiFetch('/api/models').catch(() => null),
-      ]);
-      const nextEtag = stateRes.headers.get('etag');
-      if (nextEtag) stateEtag.current = nextEtag;
-      if (stateRes.status === 304) {
-        // Not Modified: coordinator is reachable and the snapshot is unchanged.
-        setCoordinatorReachable(true);
-        setLastSuccessAt(Date.now());
-      } else if (stateRes.ok) {
-        const snap = (await stateRes.json()) as RuntimeClusterSnapshot;
-        applyServerSnapshot(snap, hasHydratedConfigRef.current ? 'poll' : 'initial');
-        hasHydratedConfigRef.current = true;
-        setCoordinatorReachable(true);
-        setLastSuccessAt(Date.now());
-      } else {
+  const refreshInFlightRef = useRef(false);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const pollFailureCountRef = useRef(0);
+  const modelsHydratedRef = useRef(false);
+
+  const refreshState = useCallback(
+    async (options?: { force?: boolean; includeModels?: boolean }) => {
+      const force = Boolean(options?.force);
+      if (refreshInFlightRef.current) {
+        if (!force) return;
+        refreshAbortRef.current?.abort();
+      }
+
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
+      refreshInFlightRef.current = true;
+
+      try {
+        const stateHeaders: Record<string, string> = {};
+        if (stateEtag.current) stateHeaders['If-None-Match'] = stateEtag.current;
+        const shouldFetchModels = Boolean(options?.includeModels) || !modelsHydratedRef.current;
+
+        const [stateRes, hwRes, modelsRes] = await Promise.all([
+          apiFetch('/api/cluster/state', { headers: stateHeaders, signal: controller.signal }),
+          apiFetch('/api/cluster/hardware', { signal: controller.signal }),
+          shouldFetchModels
+            ? apiFetch('/api/models', { signal: controller.signal }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        if (controller.signal.aborted) return;
+
+        const nextEtag = stateRes.headers.get('etag');
+        if (nextEtag) stateEtag.current = nextEtag;
+        if (stateRes.status === 304) {
+          // Not Modified: coordinator is reachable and the snapshot is unchanged.
+          pollFailureCountRef.current = 0;
+          setCoordinatorReachable(true);
+          setLastSuccessAt(Date.now());
+        } else if (stateRes.ok) {
+          const snap = (await stateRes.json()) as RuntimeClusterSnapshot;
+          if (controller.signal.aborted) return;
+          applyServerSnapshot(snap, hasHydratedConfigRef.current ? 'poll' : 'initial');
+          hasHydratedConfigRef.current = true;
+          pollFailureCountRef.current = 0;
+          setCoordinatorReachable(true);
+          setLastSuccessAt(Date.now());
+        } else {
+          pollFailureCountRef.current = Math.min(4, pollFailureCountRef.current + 1);
+          setCoordinatorReachable(false);
+        }
+        if (hwRes.ok) {
+          const hw = (await hwRes.json()) as LiveHardwareProbe;
+          if (!controller.signal.aborted) {
+            setLiveHardware(hw);
+          }
+        }
+        if (modelsRes && modelsRes.ok) {
+          const mData = (await modelsRes.json()) as { models?: GgufModelPreset[] };
+          if (!controller.signal.aborted) {
+            modelsHydratedRef.current = true;
+            if (mData.models && mData.models.length > 0) {
+              setAvailableModels((prev) => {
+                const seen = new Set(prev.map((model) => model.id));
+                return [...prev, ...mData.models!.filter((model) => !seen.has(model.id))];
+              });
+            }
+          }
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) {
+          return;
+        }
+        pollFailureCountRef.current = Math.min(4, pollFailureCountRef.current + 1);
         setCoordinatorReachable(false);
-      }
-      if (hwRes.ok) {
-        const hw = (await hwRes.json()) as LiveHardwareProbe;
-        setLiveHardware(hw);
-      }
-      if (modelsRes && modelsRes.ok) {
-        const mData = (await modelsRes.json()) as { models?: GgufModelPreset[] };
-        if (mData.models && mData.models.length > 0) {
-          setAvailableModels((prev) => {
-            const seen = new Set(prev.map((model) => model.id));
-            return [...prev, ...mData.models!.filter((model) => !seen.has(model.id))];
-          });
+      } finally {
+        if (refreshAbortRef.current === controller) {
+          refreshInFlightRef.current = false;
+          refreshAbortRef.current = null;
         }
       }
-    } catch {
-      setCoordinatorReachable(false);
-    }
-  }, [applyServerSnapshot]);
+    },
+    [applyServerSnapshot]
+  );
 
   useEffect(() => {
-    refreshState();
-  }, [refreshState]);
+    let disposed = false;
+    let timerId: number | null = null;
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      refreshState();
-    }, 15000);
+    const scheduleNext = () => {
+      if (disposed) return;
+      const backoffMultiplier = Math.min(4, Math.pow(2, pollFailureCountRef.current));
+      const delayMs = 15000 * backoffMultiplier;
+      timerId = window.setTimeout(async () => {
+        if (disposed) return;
+        if (document.visibilityState === 'visible') {
+          await refreshState();
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+
+    void refreshState({ force: true, includeModels: true }).finally(() => {
+      scheduleNext();
+    });
+
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
-        refreshState();
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        void refreshState().finally(() => {
+          scheduleNext();
+        });
       }
     };
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
-      window.clearInterval(timer);
+      disposed = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      refreshAbortRef.current?.abort();
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
@@ -564,7 +628,7 @@ export function App() {
 
   useEffect(() => {
     const onAuthChanged = () => {
-      void refreshState();
+      void refreshState({ force: true, includeModels: true });
     };
     window.addEventListener(API_AUTH_CHANGED_EVENT, onAuthChanged);
     return () => window.removeEventListener(API_AUTH_CHANGED_EVENT, onAuthChanged);

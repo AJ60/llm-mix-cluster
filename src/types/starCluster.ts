@@ -583,13 +583,15 @@ export interface TierAllocation {
   ramBoostMb: number;
 }
 
-export type FitVerdict = 'Fast' | 'Best Fit' | 'Streaming';
+export type FitVerdict = 'Fast' | 'Best Fit' | 'Streaming' | 'Does Not Fit';
 
 export interface StarClusterPlan {
   tierCode: ClusterTierCode;
   tierLabel: string;
   masterId: string;
   fitVerdict: FitVerdict;
+  fitsInMemory?: boolean;
+  unassignedLayers?: number;
   totalSafePoolMb: number;
   totalVramPoolMb: number;
   neededMb: number;

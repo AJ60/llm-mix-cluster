@@ -38,23 +38,27 @@ The default interface centers on clean cluster orchestration, Windows/Linux back
 # 1. Install dependencies
 npm install
 
-# 2. Build the client and start the Rust master (Vite HMR is disabled)
-npm run dev      # builds client then runs Rust clusterd: http://localhost:3000
+# 2. Local UI / Express development bridge (mounts Vite middleware on port 3000; HMR disabled)
+npm run dev          # runs `tsx server.ts` on http://localhost:3000 (dev/preview bridge)
 
-# 3. Run static type checking
-npm run lint     # tsc --noEmit
+# 3. Canonical Rust coordinator (`clusterd` — production engine with embedded dist/)
+npm run dev:clusterd # builds client then runs Rust `clusterd` on http://localhost:3000
 
-# 4. Run automated test suite (Node.js test runner)
-npm test         # 59 tests across 8 suites covering planners, tuners, settings, catalogs & live clusterd API/E2E
+# 4. Run static type checking
+npm run lint         # tsc --noEmit
 
-# 5. Build production bundle (client assets + standalone server bundle)
-npm run build    # Client only; Rust embeds dist/ at compile time
+# 5. Run automated test suite (Node.js test runner)
+npm test             # planners, tuners, SSE parser, settings, catalogs & live clusterd API/E2E
 
-# 6. Run production server (release binary)
-npm start        # builds client and runs `clusterd --release` on port 3000 (or $PORT)
+# 6. Build client bundle (`dist/`, embedded into Rust `clusterd` at compile time)
+npm run build
 
-# 7. Run End-to-End Multi-VM Verification Suite
-python scripts/verify_cluster_environments.py
+# 7. Run production Rust release server (or Express bridge via `npm start`)
+npm run start:clusterd  # builds client and runs `clusterd --release` on port 3000
+npm start               # runs the TypeScript/Express bridge (`NODE_ENV=production tsx server.ts`)
+
+# 8. Run End-to-End Multi-VM Verification Suite
+python3 scripts/verify_cluster_environments.py
 # Simulates live Windows Master, Linux Workstation (Ethernet 2.5G), Android (USB-C ADB), and Windows (Wi-Fi 5)
 ```
 
@@ -62,8 +66,9 @@ python scripts/verify_cluster_environments.py
 
 ## Canonical engine (`clusterd`)
 
-`silica-core` (`clusterd`) is the canonical master/worker engine. It serves the
-embedded web UI via `rust-embed`, so build the client before building the Rust binary:
+`silica-core` (`clusterd`) is the canonical production master/worker engine, while `server.ts`
+(`npm run dev` / `npm start`) is the local TypeScript/Express development and preview bridge.
+`clusterd` serves the embedded web UI via `rust-embed`, so build the client before compiling Rust:
 
 ```bash
 npm run build:client
@@ -71,7 +76,8 @@ cd silica-core && cargo build --release && cargo test
 ./target/release/clusterd --port 3000
 ```
 
-Production and dev both use `clusterd`. Bind is loopback-only by default; LAN exposure requires `--bind 0.0.0.0` plus `CLUSTER_API_TOKEN` (API routes then need `Authorization: Bearer <token>`).
+Bind is loopback-only by default; LAN exposure requires `--bind 0.0.0.0` plus `CLUSTER_API_TOKEN` (API routes then need `Authorization: Bearer <token>`).
+For v10 handshake troubleshooting, set `SILICA_HANDSHAKE_DEBUG=1` (on Rust `clusterd` or Android native `librpc_server_exec.so`, or pass `--debug-handshake` to the native C++ worker) to emit structured packet/MAC verification dumps to `stderr` / Android logcat without logging `CLUSTER_SECRET`.
 The Android worker's Vulkan probe libraries are built by Gradle/CMake (`librpc_server_probe.so`
 and `librpc_server_exec.so` for `arm64-v8a`); devices without a verified Vulkan 1.2+
 `VK_KHR_16bit_storage` driver fall back to ARM NEON, with DOTPROD/i8mm kept enabled when the

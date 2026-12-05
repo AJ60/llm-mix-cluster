@@ -201,53 +201,119 @@ pub fn encode_v10_reply(
     out
 }
 
-pub fn verify_v10_reply(
+pub fn is_handshake_debug_enabled() -> bool {
+    std::env::var("SILICA_HANDSHAKE_DEBUG")
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn inspect_v10_reply(
     secret: &str,
     frame: &[u8; 32],
     expected_nonce: &[u8; 8],
-) -> Option<V10Reply> {
+) -> (&'static str, Option<V10Reply>) {
     if &frame[0..4] != b"GGUF" {
-        return None;
+        return ("REJECTED_BAD_MAGIC", None);
     }
-    if u32::from_le_bytes(frame[4..8].try_into().ok()?) != HANDSHAKE_VERSION_V10 {
-        return None;
+    let version_bytes: [u8; 4] = [frame[4], frame[5], frame[6], frame[7]];
+    if u32::from_le_bytes(version_bytes) != HANDSHAKE_VERSION_V10 {
+        return ("REJECTED_BAD_VERSION", None);
     }
     let mut nonce = [0u8; 8];
     nonce.copy_from_slice(&frame[8..16]);
     if &nonce != expected_nonce {
-        return None;
+        return ("REJECTED_NONCE_MISMATCH", None);
     }
-    let safe_cap_mb = u32::from_le_bytes(frame[24..28].try_into().ok()?);
-    let packed = u32::from_le_bytes(frame[28..32].try_into().ok()?);
+    let safe_cap_mb = u32::from_le_bytes([frame[24], frame[25], frame[26], frame[27]]);
+    let packed = u32::from_le_bytes([frame[28], frame[29], frame[30], frame[31]]);
     let status_bits = packed & 0xff;
     let status = match status_bits {
         0 => WorkerHandshakeStatus::Ready,
         1 => WorkerHandshakeStatus::Throttled,
         2 => WorkerHandshakeStatus::ShedLayers,
-        _ => return None,
+        _ => return ("REJECTED_BAD_STATUS", None),
     };
-    let expected_mac = reply_mac(
-        secret,
-        expected_nonce,
-        safe_cap_mb,
-        ((packed >> 24) & 0xff) as u8,
-        ((packed >> 8) & 0xffff) as u16,
-        status,
-    );
+    let big_cores = ((packed >> 24) & 0xff) as u8;
+    let flags = ((packed >> 8) & 0xffff) as u16;
+    let expected_mac = reply_mac(secret, expected_nonce, safe_cap_mb, big_cores, flags, status);
     let mut diff = 0u8;
     for (&e, &f) in expected_mac.iter().zip(&frame[16..24]) {
         diff |= e ^ f;
     }
     if diff != 0 {
-        return None;
+        return ("REJECTED_MAC_MISMATCH", None);
     }
-    Some(V10Reply {
-        nonce,
-        safe_cap_mb,
-        big_cores: ((packed >> 24) & 0xff) as u8,
-        flags: ((packed >> 8) & 0xffff) as u16,
-        status,
-    })
+    (
+        "VERIFIED",
+        Some(V10Reply {
+            nonce,
+            safe_cap_mb,
+            big_cores,
+            flags,
+            status,
+        }),
+    )
+}
+
+pub fn format_v10_probe_debug_dump(
+    addr: SocketAddr,
+    request: &[u8; 32],
+    reply: &[u8; 32],
+    expected_nonce: &[u8; 8],
+    verdict: &str,
+    decoded: Option<&V10Reply>,
+    rtt_ms: f64,
+) -> String {
+    let reply_version = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+    let verified = decoded.is_some();
+    let mut out = format!(
+        "[silica-v10-handshake-debug] coordinator_probe addr={} result={} \
+         handshakeVerified={} rtt_ms={:.2}\n\
+         \x20 request.raw_hex={} nonce_hex={} mac_hex={}\n\
+         \x20 reply.raw_hex={} rpc_version={} nonce_echo_hex={} cap_mac_hex={}",
+        addr,
+        verdict,
+        verified,
+        rtt_ms,
+        hex_bytes(request),
+        hex_bytes(expected_nonce),
+        hex_bytes(&request[12..32]),
+        hex_bytes(reply),
+        reply_version,
+        hex_bytes(&reply[8..16]),
+        hex_bytes(&reply[16..24]),
+    );
+    if let Some(d) = decoded {
+        out.push_str(&format!(
+            "\n  decoded.safe_cap_mb={} big_cores={} flags=0x{:04x} status={:?}",
+            d.safe_cap_mb, d.big_cores, d.flags, d.status
+        ));
+    }
+    out
+}
+
+pub fn verify_v10_reply(
+    secret: &str,
+    frame: &[u8; 32],
+    expected_nonce: &[u8; 8],
+) -> Option<V10Reply> {
+    inspect_v10_reply(secret, frame, expected_nonce).1
 }
 
 /// Constant-time 32-byte verification.
@@ -351,7 +417,22 @@ pub fn probe_worker_handshake(
         .read_exact(&mut reply)
         .map_err(|e| format!("Failed reading v10 handshake reply: {}", e))?;
     let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let decoded = verify_v10_reply(secret, &reply, &nonce)
+    let (verdict, decoded_opt) = inspect_v10_reply(secret, &reply, &nonce);
+    if is_handshake_debug_enabled() {
+        eprintln!(
+            "{}",
+            format_v10_probe_debug_dump(
+                addr,
+                &request,
+                &reply,
+                &nonce,
+                verdict,
+                decoded_opt.as_ref(),
+                rtt_ms,
+            )
+        );
+    }
+    let decoded = decoded_opt
         .ok_or_else(|| "Worker replied with invalid or replayed v10 handshake frame".to_string())?;
     Ok((
         GgufHandshakeFrame {
@@ -613,5 +694,53 @@ mod tests {
         let mbps = probe_worker_bandwidth(addr, secret, Duration::from_secs(2)).expect("bandwidth");
         assert!(mbps > 0.0);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn v10_handshake_debug_dump_formats_verdict_without_secret() {
+        let secret = "super-secret-do-not-log-99";
+        let nonce = [7u8; 8];
+        let addr: SocketAddr = "127.0.0.1:50055".parse().expect("socket addr");
+        let request = encode_v10_request(secret, &nonce);
+        let reply = encode_v10_reply(
+            secret,
+            &nonce,
+            4096,
+            8,
+            FLAG_PLATFORM_ANDROID as u16,
+            WorkerHandshakeStatus::Ready,
+        );
+
+        let (ok_verdict, ok_decoded) = inspect_v10_reply(secret, &reply, &nonce);
+        assert_eq!(ok_verdict, "VERIFIED");
+        let ok_dump = format_v10_probe_debug_dump(
+            addr,
+            &request,
+            &reply,
+            &nonce,
+            ok_verdict,
+            ok_decoded.as_ref(),
+            1.25,
+        );
+        assert!(ok_dump.contains("result=VERIFIED"));
+        assert!(ok_dump.contains("handshakeVerified=true"));
+        assert!(ok_dump.contains("decoded.safe_cap_mb=4096"));
+        assert!(!ok_dump.contains(secret));
+
+        let (bad_verdict, bad_decoded) = inspect_v10_reply("wrong-secret", &reply, &nonce);
+        assert_eq!(bad_verdict, "REJECTED_MAC_MISMATCH");
+        assert!(bad_decoded.is_none());
+        let bad_dump = format_v10_probe_debug_dump(
+            addr,
+            &request,
+            &reply,
+            &nonce,
+            bad_verdict,
+            bad_decoded.as_ref(),
+            2.5,
+        );
+        assert!(bad_dump.contains("result=REJECTED_MAC_MISMATCH"));
+        assert!(bad_dump.contains("handshakeVerified=false"));
+        assert!(!bad_dump.contains(secret));
     }
 }

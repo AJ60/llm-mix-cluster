@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { EngineRuntimeStatus, GgufModelPreset, StarClusterPlan } from '../types/starCluster';
 import { splitReasoningContent } from '../domain/reasoningParser';
+import { createSseStreamParser, SseJsonEvent } from '../domain/sseParser';
 
 import {
   ChatAttachment,
@@ -826,118 +827,173 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
+      const sseParser = createSseStreamParser();
       let rawAnswer = '';
       let rawReasoning = '';
-      let buffer = '';
       const toolCallsAccum: Record<number, { id: string; name: string; args: string }> = {};
       let sawDone = false;
       let finishReason: string | null = null;
       let streamError: string | null = null;
+      let rafHandle: number | null = null;
+      let hasPendingUiUpdate = false;
 
-      sse: while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
+      const flushUiSnapshot = () => {
+        if (rafHandle !== null) {
+          cancelAnimationFrame(rafHandle);
+          rafHandle = null;
+        }
+        if (!hasPendingUiUpdate) return;
+        hasPendingUiUpdate = false;
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
+        const { reasoning, answer, isThinkingOpen } = splitReasoningContent(rawAnswer, rawReasoning);
+        const now = performance.now();
+        const currentTtft = Math.round((firstTokenTime ?? now) - requestStart);
+        const elapsedSec = firstTokenTime !== null ? (now - firstTokenTime) / 1000 : 0;
+        const tokPerSec = elapsedSec > 0 ? Number((tokenCount / elapsedSec).toFixed(1)) : 0;
 
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith(':')) continue;
-          if (trimmed === 'data: [DONE]') {
+        setLiveMetrics((prev) => ({
+          ...prev,
+          ttftMs: currentTtft,
+          tokPerSec,
+          totalTokens: tokenCount,
+        }));
+
+        setStreamStatus((prev) => ({
+          ...prev,
+          phase: 'streaming',
+          ttftMs: currentTtft,
+          tokPerSec,
+          totalTokens: tokenCount,
+          updatedAt: Date.now(),
+        }));
+
+        setMessages((prev) =>
+          prev.map((turn) =>
+            turn.id === assistantTurnId
+              ? {
+                  ...turn,
+                  content: answer,
+                  reasoning: reasoning || undefined,
+                  isThinkingActive: isThinkingOpen || (Boolean(reasoning) && !answer),
+                  ttftMs: currentTtft,
+                  tokPerSec,
+                  totalTokens: tokenCount,
+                }
+              : turn
+          )
+        );
+      };
+
+      const scheduleUiFlush = () => {
+        hasPendingUiUpdate = true;
+        if (rafHandle !== null) return;
+        rafHandle = requestAnimationFrame(() => {
+          rafHandle = null;
+          flushUiSnapshot();
+        });
+      };
+
+      interface OpenAiSsePayload {
+        error?: { message?: string } | string;
+        usage?: { completion_tokens?: number };
+        choices?: Array<{
+          finish_reason?: string | null;
+          delta?: {
+            content?: string;
+            reasoning_content?: string;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+      }
+
+      const handleParsedEvents = (events: SseJsonEvent<OpenAiSsePayload>[]): boolean => {
+        for (const ev of events) {
+          if (ev.kind === 'done') {
             sawDone = true;
-            break sse;
+            return true;
           }
-          if (trimmed.startsWith('data: ')) {
-            try {
-              const parsed = JSON.parse(trimmed.slice(6));
-              if (parsed.error) {
-                streamError =
-                  parsed.error?.message ||
-                  (typeof parsed.error === 'string' ? parsed.error : 'Upstream stream error');
-                sawDone = true;
-                break sse;
+          if (ev.kind === 'malformed') {
+            continue;
+          }
+          const parsed = ev.payload;
+          if (!parsed) continue;
+          if (parsed.error) {
+            streamError =
+              typeof parsed.error === 'string'
+                ? parsed.error
+                : parsed.error.message || 'Upstream stream error';
+            sawDone = true;
+            return true;
+          }
+          const delta = parsed.choices?.[0]?.delta;
+          const chunk = delta?.content || '';
+          const reasoningChunk = delta?.reasoning_content || '';
+          const usageTokens = parsed.usage?.completion_tokens;
+          const reason = parsed.choices?.[0]?.finish_reason;
+          if (typeof reason === 'string' && reason) finishReason = reason;
+
+          if (delta?.tool_calls) {
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              if (!toolCallsAccum[idx]) {
+                toolCallsAccum[idx] = { id: tc.id || `call_${idx}`, name: '', args: '' };
               }
-              const delta = parsed.choices?.[0]?.delta;
-              const chunk = delta?.content || '';
-              const reasoningChunk = delta?.reasoning_content || '';
-              const usageTokens = parsed.usage?.completion_tokens as number | undefined;
-              const reason = parsed.choices?.[0]?.finish_reason;
-              if (typeof reason === 'string' && reason) finishReason = reason;
-
-              if (delta?.tool_calls) {
-                for (const tc of delta.tool_calls) {
-                  const idx = tc.index ?? 0;
-                  if (!toolCallsAccum[idx]) {
-                    toolCallsAccum[idx] = { id: tc.id || `call_${idx}`, name: '', args: '' };
-                  }
-                  if (tc.function?.name) toolCallsAccum[idx].name += tc.function.name;
-                  if (tc.function?.arguments) toolCallsAccum[idx].args += tc.function.arguments;
-                }
-              }
-
-              if (chunk || reasoningChunk) {
-                if (firstTokenTime === null) {
-                  firstTokenTime = performance.now();
-                  const ttft = Math.round(firstTokenTime - requestStart);
-                  setLiveMetrics((prev) => ({ ...prev, ttftMs: ttft }));
-                }
-                if (typeof usageTokens === 'number' && usageTokens > 0) {
-                  tokenCount = usageTokens;
-                } else {
-                  tokenCount += 1;
-                }
-
-                if (reasoningChunk) {
-                  rawReasoning += reasoningChunk;
-                }
-                if (chunk) {
-                  rawAnswer += chunk;
-                }
-
-                const { reasoning, answer, isThinkingOpen } = splitReasoningContent(rawAnswer, rawReasoning);
-                const elapsedSec = (performance.now() - firstTokenTime) / 1000;
-                const tokPerSec = elapsedSec > 0 ? Number((tokenCount / elapsedSec).toFixed(1)) : 0;
-                const currentTtft = Math.round((firstTokenTime ?? performance.now()) - requestStart);
-
-                setLiveMetrics((prev) => ({
-                  ...prev,
-                  ttftMs: currentTtft,
-                  tokPerSec,
-                  totalTokens: tokenCount,
-                }));
-
-                setStreamStatus((prev) => ({
-                  ...prev,
-                  phase: 'streaming',
-                  ttftMs: currentTtft,
-                  tokPerSec,
-                  totalTokens: tokenCount,
-                  updatedAt: Date.now(),
-                }));
-
-                setMessages((prev) =>
-                  prev.map((turn) =>
-                    turn.id === assistantTurnId
-                      ? {
-                          ...turn,
-                          content: answer,
-                          reasoning: reasoning || undefined,
-                          isThinkingActive: isThinkingOpen || (Boolean(reasoning) && !answer),
-                          ttftMs: currentTtft,
-                          tokPerSec,
-                          totalTokens: tokenCount,
-                        }
-                      : turn
-                  )
-                );
-              }
-            } catch {
-              // ignore malformed SSE chunk
+              if (tc.function?.name) toolCallsAccum[idx].name += tc.function.name;
+              if (tc.function?.arguments) toolCallsAccum[idx].args += tc.function.arguments;
             }
           }
+
+          if (chunk || reasoningChunk) {
+            if (firstTokenTime === null) {
+              firstTokenTime = performance.now();
+              const ttft = Math.round(firstTokenTime - requestStart);
+              setLiveMetrics((prev) => ({ ...prev, ttftMs: ttft }));
+            }
+            if (typeof usageTokens === 'number' && usageTokens > 0) {
+              tokenCount = usageTokens;
+            } else {
+              tokenCount += 1;
+            }
+
+            if (reasoningChunk) {
+              rawReasoning += reasoningChunk;
+            }
+            if (chunk) {
+              rawAnswer += chunk;
+            }
+            scheduleUiFlush();
+          }
         }
+        return false;
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            const tailText = decoder.decode();
+            if (tailText) {
+              if (handleParsedEvents(sseParser.pushJson<OpenAiSsePayload>(tailText))) break;
+            }
+            handleParsedEvents(sseParser.flushJson<OpenAiSsePayload>());
+            break;
+          }
+
+          const decodedChunk = decoder.decode(value, { stream: true });
+          if (handleParsedEvents(sseParser.pushJson<OpenAiSsePayload>(decodedChunk))) {
+            break;
+          }
+        }
+      } finally {
+        flushUiSnapshot();
+      }
+
+      if (!streamError && sseParser.malformedCount > 0 && !rawAnswer && !rawReasoning) {
+        streamError = `Received ${sseParser.malformedCount} malformed SSE chunk(s) with no valid completion payload`;
       }
 
       // Check for and execute any agentic tool calls

@@ -1083,14 +1083,144 @@ inline bool write_all(int fd, const uint8_t* data, size_t length) {
     return true;
 }
 
-inline bool read_exact(int fd, uint8_t* data, size_t length) {
+inline bool read_exact_count(int fd, uint8_t* data, size_t length, size_t* out_received) {
     size_t received = 0;
     while (received < length) {
         const ssize_t count = recv(fd, data + received, length - received, 0);
-        if (count <= 0) return false;
+        if (count <= 0) {
+            if (out_received != nullptr) *out_received = received;
+            return false;
+        }
         received += static_cast<size_t>(count);
     }
+    if (out_received != nullptr) *out_received = received;
     return true;
+}
+
+inline bool read_exact(int fd, uint8_t* data, size_t length) {
+    return read_exact_count(fd, data, length, nullptr);
+}
+
+inline std::string bytes_to_hex(const uint8_t* data, size_t length) {
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(length * 2);
+    for (size_t i = 0; i < length; ++i) {
+        out.push_back(kHexDigits[(data[i] >> 4) & 0x0FU]);
+        out.push_back(kHexDigits[data[i] & 0x0FU]);
+    }
+    return out;
+}
+
+inline std::string printable_ascii_slice(const uint8_t* data, size_t length) {
+    std::string out;
+    out.reserve(length);
+    for (size_t i = 0; i < length; ++i) {
+        const unsigned char ch = data[i];
+        out.push_back((ch >= 0x20 && ch <= 0x7E) ? static_cast<char>(ch) : '.');
+    }
+    return out;
+}
+
+inline bool is_handshake_debug_enabled() {
+    const char* raw = std::getenv("SILICA_HANDSHAKE_DEBUG");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    const std::string normalized = to_lower_ascii(raw);
+    return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+}
+
+inline const char* v10_status_name(uint8_t status) {
+    switch (status) {
+        case 0: return "READY";
+        case 1: return "THROTTLED";
+        case 2: return "SHED_LAYERS";
+        default: return "UNKNOWN";
+    }
+}
+
+struct V10HandshakeDebugTrace {
+    std::string peer_addr = "unknown";
+    size_t request_bytes_read = 0;
+    uint8_t request_raw[32] = {};
+    bool request_magic_ok = false;
+    bool has_expected_mac = false;
+    uint8_t expected_request_mac[20] = {};
+    bool mac_match = false;
+    bool handshake_verified = false;
+    std::string verification_result = "UNINITIALIZED";
+    bool reply_built = false;
+    bool reply_sent = false;
+    uint8_t reply_raw[32] = {};
+    uint32_t safe_cap_mb = 0;
+    uint8_t big_cores = 0;
+    uint16_t flags = 0;
+    uint8_t status = 0;
+    bool bwpr_received = false;
+    uint32_t bwpr_bytes = 0;
+    bool bwpr_echo_ok = false;
+};
+
+inline std::string format_v10_handshake_debug_dump(const V10HandshakeDebugTrace& trace) {
+    std::ostringstream oss;
+    oss << "[silica-v10-handshake-debug] peer=" << trace.peer_addr
+        << " result=" << trace.verification_result
+        << " handshakeVerified=" << (trace.handshake_verified ? "true" : "false")
+        << " reqBytes=" << trace.request_bytes_read << "/32\n";
+
+    if (trace.request_bytes_read > 0) {
+        const size_t magic_len = std::min<size_t>(4, trace.request_bytes_read);
+        oss << "  request.raw_hex=" << bytes_to_hex(trace.request_raw, trace.request_bytes_read)
+            << " magic=\"" << printable_ascii_slice(trace.request_raw, magic_len) << "\""
+            << " magic_ok=" << (trace.request_magic_ok ? "true" : "false");
+        if (trace.request_bytes_read >= 12) {
+            oss << " nonce_hex=" << bytes_to_hex(trace.request_raw + 4, 8);
+        }
+        if (trace.request_bytes_read >= 32) {
+            oss << "\n  request.received_mac_hex=" << bytes_to_hex(trace.request_raw + 12, 20);
+            if (trace.has_expected_mac) {
+                oss << "\n  request.expected_mac_hex=" << bytes_to_hex(trace.expected_request_mac, 20)
+                    << " mac_match=" << (trace.mac_match ? "true" : "false");
+            }
+        }
+        oss << "\n";
+    }
+
+    if (trace.reply_built) {
+        const uint32_t rpc_version = get_le32(trace.reply_raw + 4);
+        char flags_buf[16];
+        std::snprintf(flags_buf, sizeof(flags_buf), "0x%04x", static_cast<unsigned int>(trace.flags));
+        oss << "  reply.raw_hex=" << bytes_to_hex(trace.reply_raw, 32)
+            << " magic=\"" << printable_ascii_slice(trace.reply_raw, 4) << "\""
+            << " rpc_version=" << rpc_version
+            << " nonce_echo_hex=" << bytes_to_hex(trace.reply_raw + 8, 8) << "\n"
+            << "  reply.cap_mac_hex=" << bytes_to_hex(trace.reply_raw + 16, 8)
+            << " safe_cap_mb=" << trace.safe_cap_mb
+            << " big_cores=" << static_cast<unsigned int>(trace.big_cores)
+            << " flags=" << flags_buf
+            << " status=" << static_cast<unsigned int>(trace.status)
+            << "(" << v10_status_name(trace.status) << ")"
+            << " reply_sent=" << (trace.reply_sent ? "true" : "false") << "\n";
+    }
+
+    if (trace.bwpr_received) {
+        oss << "  bwpr.bytes=" << trace.bwpr_bytes
+            << " bwpr.echo_ok=" << (trace.bwpr_echo_ok ? "true" : "false") << "\n";
+    }
+    return oss.str();
+}
+
+inline void emit_handshake_debug_log(const std::string& dump) {
+#if defined(SILICA_HAS_ANDROID_LOG)
+    std::istringstream iss(dump);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty()) {
+            __android_log_print(ANDROID_LOG_DEBUG, "SilicaRpcNative", "%s", line.c_str());
+        }
+    }
+#endif
+    std::fprintf(stderr, "%s", dump.c_str());
+    std::fflush(stderr);
 }
 
 inline bool serve_v10_client(
@@ -1099,32 +1229,91 @@ inline bool serve_v10_client(
     uint32_t safe_cap_mb,
     uint8_t big_cores,
     uint16_t flags,
-    uint8_t status
+    uint8_t status,
+    bool debug_handshake = false,
+    const std::string& peer_addr = "unknown"
 ) {
-    uint8_t request[32];
-    if (!read_exact(client, request, sizeof(request))) return false;
-    if (std::memcmp(request, "NONC", 4) != 0) return false;
+    V10HandshakeDebugTrace trace;
+    trace.peer_addr = peer_addr;
+    trace.safe_cap_mb = safe_cap_mb;
+    trace.big_cores = big_cores;
+    trace.flags = flags;
+    trace.status = status;
+
+    auto flush_debug = [&]() {
+        if (debug_handshake) {
+            emit_handshake_debug_log(format_v10_handshake_debug_dump(trace));
+        }
+    };
+
+    if (!read_exact_count(client, trace.request_raw, sizeof(trace.request_raw), &trace.request_bytes_read)) {
+        trace.verification_result = "SHORT_READ";
+        flush_debug();
+        return false;
+    }
+
+    trace.request_magic_ok = (std::memcmp(trace.request_raw, "NONC", 4) == 0);
+    if (!trace.request_magic_ok) {
+        trace.verification_result = "BAD_MAGIC";
+        flush_debug();
+        return false;
+    }
 
     uint8_t expected[32];
-    encode_v10_request(secret, request + 4, expected);
-    if (std::memcmp(request + 12, expected + 12, 20) != 0) return false;
+    encode_v10_request(secret, trace.request_raw + 4, expected);
+    std::memcpy(trace.expected_request_mac, expected + 12, 20);
+    trace.has_expected_mac = true;
 
-    uint8_t reply[32];
-    encode_v10_reply(secret, request + 4, safe_cap_mb, big_cores, flags, status, reply);
-    if (!write_all(client, reply, sizeof(reply))) return false;
+    uint8_t mac_diff = 0;
+    for (size_t i = 0; i < 20; ++i) {
+        mac_diff |= static_cast<uint8_t>(trace.request_raw[12 + i] ^ expected[12 + i]);
+    }
+    trace.mac_match = (mac_diff == 0);
+    if (!trace.mac_match) {
+        trace.verification_result = "MAC_MISMATCH";
+        flush_debug();
+        return false;
+    }
+
+    trace.handshake_verified = true;
+    trace.verification_result = "VERIFIED";
+    encode_v10_reply(secret, trace.request_raw + 4, safe_cap_mb, big_cores, flags, status, trace.reply_raw);
+    trace.reply_built = true;
+    trace.reply_sent = write_all(client, trace.reply_raw, sizeof(trace.reply_raw));
+    if (!trace.reply_sent) {
+        trace.verification_result = "REPLY_WRITE_FAILED";
+        flush_debug();
+        return false;
+    }
 
     uint8_t header[8];
-    if (!read_exact(client, header, sizeof(header))) return true;
-    if (std::memcmp(header, "BWPR", 4) != 0) return true;
+    if (!read_exact(client, header, sizeof(header))) {
+        flush_debug();
+        return true;
+    }
+    if (std::memcmp(header, "BWPR", 4) != 0) {
+        flush_debug();
+        return true;
+    }
     const uint32_t length = get_le32(header + 4);
-    if (length == 0 || length > 4U * 1024U * 1024U) return true;
+    trace.bwpr_received = true;
+    trace.bwpr_bytes = length;
+    if (length == 0 || length > 4U * 1024U * 1024U) {
+        flush_debug();
+        return true;
+    }
     std::vector<uint8_t> payload(length);
-    if (!read_exact(client, payload.data(), payload.size())) return true;
+    if (!read_exact(client, payload.data(), payload.size())) {
+        flush_debug();
+        return true;
+    }
     uint8_t reply_header[8];
     std::memcpy(reply_header, "BWOK", 4);
     put_le32(reply_header + 4, length);
-    write_all(client, reply_header, sizeof(reply_header));
-    write_all(client, payload.data(), payload.size());
+    const bool hdr_ok = write_all(client, reply_header, sizeof(reply_header));
+    const bool body_ok = hdr_ok && write_all(client, payload.data(), payload.size());
+    trace.bwpr_echo_ok = body_ok;
+    flush_debug();
     return true;
 }
 
@@ -1204,7 +1393,8 @@ inline int run_v10_rpc_server(
     uint32_t safe_cap_mb,
     uint8_t big_cores,
     uint16_t flags,
-    uint8_t status
+    uint8_t status,
+    bool debug_handshake = false
 ) {
 #if defined(__linux__) || defined(__ANDROID__)
     const int server = socket(AF_INET, SOCK_STREAM, 0);
@@ -1227,11 +1417,14 @@ inline int run_v10_rpc_server(
         socklen_t peer_len = sizeof(peer);
         const int client = accept(server, reinterpret_cast<sockaddr*>(&peer), &peer_len);
         if (client < 0) continue;
+        char peer_ip[INET_ADDRSTRLEN] = "unknown";
+        inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
+        const std::string peer_addr = std::string(peer_ip) + ":" + std::to_string(ntohs(peer.sin_port));
         timeval timeout{};
         timeout.tv_sec = 4;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        serve_v10_client(client, secret, safe_cap_mb, big_cores, flags, status);
+        serve_v10_client(client, secret, safe_cap_mb, big_cores, flags, status, debug_handshake, peer_addr);
         close(client);
     }
 #else
@@ -1242,6 +1435,7 @@ inline int run_v10_rpc_server(
     (void)big_cores;
     (void)flags;
     (void)status;
+    (void)debug_handshake;
     return 0;
 #endif
 }
@@ -1275,6 +1469,7 @@ int main(int argc, char** argv) {
     int32_t threads = 0; // 0 = auto-select optimal multi-threaded NEON core budget
     const char* env_force_cpu = std::getenv("SILICA_FORCE_CPU");
     bool force_cpu = (env_force_cpu != nullptr && std::strcmp(env_force_cpu, "1") == 0);
+    bool debug_handshake = silica::is_handshake_debug_enabled();
     bool probe_only = false;
     std::string host = "0.0.0.0";
     int port = 50055;
@@ -1298,6 +1493,8 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--disable-gpu") == 0) {
             force_cpu = true;
+        } else if (std::strcmp(argv[i], "--debug-handshake") == 0) {
+            debug_handshake = true;
         } else if (std::strcmp(argv[i], "--probe-vulkan-props") == 0 ||
                    std::strcmp(argv[i], "--list-devices") == 0) {
             probe_only = true;
@@ -1338,6 +1535,6 @@ int main(int argc, char** argv) {
     if (std::getenv("SILICA_ARM_NEON_FASTPATH") != nullptr) flags |= (1U << 6);
     const uint8_t cores = static_cast<uint8_t>(std::max(1, cfg.cpu_threads));
 
-    return silica::run_v10_rpc_server(host, port, secret, safe_cap_mb, cores, flags, status);
+    return silica::run_v10_rpc_server(host, port, secret, safe_cap_mb, cores, flags, status, debug_handshake);
 }
 #endif

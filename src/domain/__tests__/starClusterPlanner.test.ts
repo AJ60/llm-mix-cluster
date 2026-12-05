@@ -731,5 +731,98 @@ describe('starClusterPlanner', () => {
     const totalAssigned = plan120.nodes.reduce((s, n) => s + n.allocatedLayers, 0);
     assert.equal(totalAssigned, model120b.layers);
   });
+
+  it('computeDesktopSafeCap returns zero for zero or low available RAM instead of inflating to 512 MB', () => {
+    assert.equal(computeDesktopSafeCap(0, 1024), 0);
+    assert.equal(computeDesktopSafeCap(-256, 1024), 0);
+    assert.equal(computeDesktopSafeCap(512, 1024), 0);
+    assert.equal(computeDesktopSafeCap(1024, 1024), 0);
+    assert.equal(computeDesktopSafeCap(1200, 1024), 176);
+    assert.equal(computeDesktopSafeCap(400, 256), 144);
+    assert.ok(computeDesktopSafeCap(400, 256) <= 400);
+  });
+
+  it('reports Does Not Fit and leaves overflow layers unassigned instead of silently clamping memory', () => {
+    const model70b = GGUF_MODEL_PRESETS.find((m) => m.id === 'dense-70b')!;
+    assert.ok(model70b, 'dense-70b preset must exist');
+
+    const smallMaster: StarClusterNode = {
+      nodeId: 'small-master',
+      label: 'Compact Laptop (8 GB)',
+      role: 'Master',
+      platform: 'Desktop',
+      osType: 'linux',
+      ip: '127.0.0.1',
+      rpcPort: 0,
+      backendDriver: 'CPU AVX2',
+      linkType: 'Local',
+      totalRamMb: 8192,
+      availableRamMb: 6144,
+      vramTotalMb: 0,
+      vramFreeMb: 0,
+      memBwGbps: 38,
+      computeTflops: 1.0,
+      physicalCores: 4,
+      rttMs: 0.1,
+      pktLossPct: 0,
+      bandwidthMbps: 10000,
+      tempC: 45,
+      isConnected: true,
+    };
+
+    const smallPhone: StarClusterNode = {
+      nodeId: 'small-android',
+      label: 'Budget Phone (4 GB)',
+      role: 'Worker',
+      platform: 'Android',
+      osType: 'android',
+      ip: '127.0.0.1',
+      rpcPort: 50055,
+      backendDriver: 'ARM NEON',
+      linkType: 'USB-C Tunnel',
+      totalRamMb: 4096,
+      availableRamMb: 2560,
+      vramTotalMb: 0,
+      vramFreeMb: 0,
+      memBwGbps: 24,
+      computeTflops: 0.5,
+      physicalCores: 4,
+      rttMs: 1.2,
+      pktLossPct: 0,
+      bandwidthMbps: 480,
+      tempC: 34,
+      isConnected: true,
+      rpcNativeReady: true,
+    };
+
+    const plan = planStarCluster([smallMaster, smallPhone], model70b);
+    assert.equal(plan.fitVerdict, 'Does Not Fit');
+    assert.equal(plan.fitsInMemory, false);
+    assert.ok((plan.unassignedLayers ?? 0) > 0, 'Must report unassigned overflow layers');
+    assert.ok(plan.coveragePct < 100, 'Coverage must be strictly below 100% when layers do not fit');
+
+    const totalAssigned = plan.nodes.reduce((sum, n) => sum + n.allocatedLayers, 0);
+    assert.equal(totalAssigned + (plan.unassignedLayers ?? 0), model70b.layers);
+
+    for (const node of plan.nodes) {
+      assert.ok(
+        node.allocatedMb <= node.safeRamMb + node.safeVramMb,
+        `Node ${node.nodeId} allocatedMb (${node.allocatedMb}) exceeded safe cap (${node.safeRamMb + node.safeVramMb})`
+      );
+    }
+
+    // Single-node zero-RAM host must also report Does Not Fit with 0 assigned layers
+    const zeroRamMaster: StarClusterNode = {
+      ...smallMaster,
+      nodeId: 'zero-ram-master',
+      availableRamMb: 0,
+    };
+    const zeroPlan = planStarCluster([zeroRamMaster], model70b);
+    assert.equal(zeroPlan.fitVerdict, 'Does Not Fit');
+    assert.equal(zeroPlan.fitsInMemory, false);
+    assert.equal(zeroPlan.unassignedLayers, model70b.layers);
+    assert.equal(zeroPlan.nodes[0].allocatedLayers, 0);
+    assert.equal(zeroPlan.nodes[0].allocatedMb, 0);
+  });
 });
 

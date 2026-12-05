@@ -5,7 +5,9 @@
 //!   GGUF/RPC v9/v1.0.0 handshake AND an active heartbeat (< 30s TTL).
 
 use crate::planner::{LinkTransport, LiveNodeInput, NodeOs};
-use crate::protocol::{probe_worker_handshake, probe_worker_link_quality};
+use crate::protocol::{
+    is_handshake_debug_enabled, probe_worker_handshake, probe_worker_link_quality,
+};
 use crate::protocol::{GgufHandshakeFrame, LinkQuality, WorkerHandshakeStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -312,6 +314,24 @@ impl WorkerRegistry {
         };
 
         let req_is_loopback = is_loopback(&req.ip);
+        let handshake_verified = !browser_worker;
+        let effective_rtt_p95_ms = link.rtt_p95_ms.max(reported_rtt_ms);
+        if is_handshake_debug_enabled() {
+            eprintln!(
+                "[silica-v10-handshake-debug] register node_id={} endpoint={}:{} \
+                 browser_worker={} handshakeVerified={} safe_cap_mb={} rtt_p95_ms={:.2} \
+                 bw_mbps={:.2} status={:?}",
+                req.id,
+                req.ip,
+                port,
+                browser_worker,
+                handshake_verified,
+                frame.safe_cap_mb,
+                effective_rtt_p95_ms,
+                link.bandwidth_mbps,
+                frame.status,
+            );
+        }
         let node = LiveNodeInput {
             node_id: req.id.clone(),
             label: req.label,
@@ -343,7 +363,7 @@ impl WorkerRegistry {
             vram_free_mb: req.vram_free_mb.unwrap_or(0.0),
             mem_bw_gbps: req.mem_bw_gbps.unwrap_or(28.0),
             big_cores: req.big_cores.unwrap_or(frame.big_cores).max(1),
-            rtt_p95_ms: link.rtt_p95_ms.max(reported_rtt_ms),
+            rtt_p95_ms: effective_rtt_p95_ms,
             bandwidth_mbps: if link.bandwidth_mbps > 0.0 {
                 link.bandwidth_mbps
             } else {
@@ -370,7 +390,7 @@ impl WorkerRegistry {
                 let calibration = req.calibration_score.unwrap_or(50) as f64 / 100.0;
                 (calibration * 6.0).round() / 10.0
             }),
-            handshake_verified: !browser_worker,
+            handshake_verified,
             native_rpc_ready,
             ggml_rpc_port: if native_rpc_ready { ggml_port } else { None },
             heartbeat_age_s: 0,

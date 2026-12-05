@@ -415,6 +415,97 @@ int main() {
         close(cli);
         server_thread.join();
     }
+
+    // 13. Opt-in v10 handshake debug dump formatting, MAC mismatch diagnostics, and secret non-leakage
+    {
+        const std::string secret = "super-sensitive-cluster-secret-42";
+        const uint8_t nonce[8] = {7, 7, 7, 7, 7, 7, 7, 7};
+
+        V10HandshakeDebugTrace ok_trace;
+        ok_trace.peer_addr = "127.0.0.1:41234";
+        ok_trace.request_bytes_read = 32;
+        encode_v10_request(secret, nonce, ok_trace.request_raw);
+        ok_trace.request_magic_ok = true;
+        std::memcpy(ok_trace.expected_request_mac, ok_trace.request_raw + 12, 20);
+        ok_trace.has_expected_mac = true;
+        ok_trace.mac_match = true;
+        ok_trace.handshake_verified = true;
+        ok_trace.verification_result = "VERIFIED";
+        ok_trace.safe_cap_mb = 4096;
+        ok_trace.big_cores = 8;
+        ok_trace.flags = 0x0040;
+        ok_trace.status = 0;
+        encode_v10_reply(secret, nonce, 4096, 8, 0x0040, 0, ok_trace.reply_raw);
+        ok_trace.reply_built = true;
+        ok_trace.reply_sent = true;
+
+        const std::string ok_dump = format_v10_handshake_debug_dump(ok_trace);
+        assert(ok_dump.find("result=VERIFIED") != std::string::npos);
+        assert(ok_dump.find("handshakeVerified=true") != std::string::npos);
+        assert(ok_dump.find("magic=\"NONC\"") != std::string::npos);
+        assert(ok_dump.find("nonce_hex=0707070707070707") != std::string::npos);
+        assert(ok_dump.find("mac_match=true") != std::string::npos);
+        assert(ok_dump.find("rpc_version=10") != std::string::npos);
+        assert(ok_dump.find("safe_cap_mb=4096") != std::string::npos);
+        assert(ok_dump.find("status=0(READY)") != std::string::npos);
+        assert(ok_dump.find(secret) == std::string::npos);
+
+        V10HandshakeDebugTrace bad_trace;
+        bad_trace.peer_addr = "127.0.0.1:41235";
+        bad_trace.request_bytes_read = 32;
+        encode_v10_request("wrong-secret", nonce, bad_trace.request_raw);
+        uint8_t expected[32];
+        encode_v10_request(secret, nonce, expected);
+        std::memcpy(bad_trace.expected_request_mac, expected + 12, 20);
+        bad_trace.request_magic_ok = true;
+        bad_trace.has_expected_mac = true;
+        bad_trace.mac_match = false;
+        bad_trace.handshake_verified = false;
+        bad_trace.verification_result = "MAC_MISMATCH";
+
+        const std::string bad_dump = format_v10_handshake_debug_dump(bad_trace);
+        assert(bad_dump.find("result=MAC_MISMATCH") != std::string::npos);
+        assert(bad_dump.find("handshakeVerified=false") != std::string::npos);
+        assert(bad_dump.find("mac_match=false") != std::string::npos);
+        assert(bad_dump.find("reply.raw_hex=") == std::string::npos);
+        assert(bad_dump.find(secret) == std::string::npos);
+
+        // Live loopback socket check with debug_handshake=true rejecting wrong-secret request
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        assert(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        assert(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t len = sizeof(addr);
+        assert(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        assert(listen(srv, 4) == 0);
+
+        bool serve_ok = true;
+        std::thread server_thread([srv, secret, &serve_ok]() {
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            int client = accept(srv, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (client >= 0) {
+                serve_ok = serve_v10_client(client, secret, 4096, 8, 64, 0, true, "127.0.0.1:test");
+                close(client);
+            }
+            close(srv);
+        });
+
+        int cli = socket(AF_INET, SOCK_STREAM, 0);
+        assert(cli >= 0);
+        assert(connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        uint8_t wrong_req[32];
+        encode_v10_request("wrong-secret", nonce, wrong_req);
+        assert(write_all(cli, wrong_req, sizeof(wrong_req)));
+        close(cli);
+        server_thread.join();
+        assert(!serve_ok);
+    }
 #endif
 
     std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10 handshake & BWPR socket tests passed!" << std::endl;

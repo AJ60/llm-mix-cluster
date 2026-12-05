@@ -39,9 +39,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Exported intentionally for `adb shell am start` headless worker provisioning;
+             caller package/referrer and intent extras are strictly validated in RpcControlActivity. -->
         <activity
             android:name=".service.RpcControlActivity"
-            android:exported="true" />
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
 
         <service
             android:name=".service.RpcService"

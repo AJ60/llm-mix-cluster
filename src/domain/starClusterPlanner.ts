@@ -40,7 +40,9 @@ export function computeAndroidSafeCap(
 }
 
 export function computeDesktopSafeCap(availMb: number, reserveMb = 1024): number {
-  return Math.max(512, availMb - Math.max(256, reserveMb));
+  if (!Number.isFinite(availMb) || availMb <= 0) return 0;
+  const effectiveReserve = Math.max(256, Math.max(0, reserveMb));
+  return Math.max(0, Math.floor(availMb - effectiveReserve));
 }
 
 export function computeVramSafeCap(rawFreeVramMb: number, isWindows = false, isLegacyGpu = false): number {
@@ -790,19 +792,49 @@ export function planStarCluster(
   );
   const masterCanHoldSolo = masterOnlySafePoolMb >= neededMb * 1.08;
 
-  if (master && workers.length === 0) {
-    // Single node: Master takes 100% of layers
-    master.allocatedLayers = totalLayers;
-    master.layerStart = 0;
-    master.layerEnd = totalLayers - 1;
-    let sumWeightMb = 0;
-    let sumKvMb = 0;
-    for (const l of nonUniform.perLayerProfiles) {
-      sumWeightMb += l.totalWeightMb;
-      sumKvMb += l.kvCacheMb;
+  const fitContiguousLayersFrom = (
+    startLayer: number,
+    maxLayers: number,
+    budgetMb: number
+  ): { count: number; weightMb: number; kvMb: number } => {
+    let count = 0;
+    let weightMb = 0;
+    let kvMb = 0;
+    const limit = Math.min(totalLayers, startLayer + Math.max(0, maxLayers));
+    for (let l = startLayer; l < limit; l++) {
+      const prof = nonUniform.perLayerProfiles[l];
+      if (!prof) break;
+      const layerMb = prof.totalWeightMb + prof.kvCacheMb;
+      if (weightMb + kvMb + layerMb > budgetMb + 1e-6) {
+        break;
+      }
+      weightMb += prof.totalWeightMb;
+      kvMb += prof.kvCacheMb;
+      count++;
     }
-    master.allocatedMb = sumWeightMb + sumKvMb + masterOverheadMb;
-    master.kvCacheMb = sumKvMb;
+    return { count, weightMb, kvMb };
+  };
+
+  let unassignedLayers = 0;
+
+  if (master && workers.length === 0) {
+    // Single node: assign only as many contiguous non-uniform layers as genuinely fit
+    const masterHardCap = master.effectiveCapMb;
+    const masterLayerBudget = Math.max(0, masterHardCap - masterOverheadMb);
+    const fit = fitContiguousLayersFrom(0, totalLayers, masterLayerBudget);
+    master.allocatedLayers = fit.count;
+    if (fit.count > 0) {
+      master.layerStart = 0;
+      master.layerEnd = fit.count - 1;
+      master.allocatedMb = fit.weightMb + fit.kvMb + Math.min(masterOverheadMb, masterHardCap);
+      master.kvCacheMb = fit.kvMb;
+    } else {
+      master.layerStart = 0;
+      master.layerEnd = -1;
+      master.allocatedMb = 0;
+      master.kvCacheMb = 0;
+    }
+    unassignedLayers = Math.max(0, totalLayers - fit.count);
   } else if (master && workers.length > 0) {
     // Multi-node star cluster: strictly contiguous, mutually exclusive layer partitioning
     // supporting 1..10 Android workers + Linux workers and 70B-120B overflow sharding.
@@ -978,59 +1010,79 @@ export function planStarCluster(
       totalWorkerLayers = allowedWorkerLayers;
     }
 
-    const masterLayers = totalLayers - totalWorkerLayers;
+    const plannedMasterLayers = totalLayers - totalWorkerLayers;
 
-    // Lay out strictly contiguous non-overlapping spans:
-    // Master: [0, masterLayers - 1]
-    master.allocatedLayers = masterLayers;
-    master.layerStart = 0;
-    master.layerEnd = masterLayers - 1;
-
-    let cursorLayer = masterLayers;
+    // Lay out strictly contiguous non-overlapping spans bounded by each node's real
+    // non-uniform per-layer memory budget (never silently clamping overflowing layers).
+    const orderedNodes = [master, ...workers];
+    const desiredCounts = new Map<string, number>();
+    desiredCounts.set(master.nodeId, plannedMasterLayers);
     for (const w of workers) {
-      const count = workerLayerMap.get(w.nodeId) ?? 0;
-      if (count > 0 && cursorLayer < totalLayers) {
-        w.allocatedLayers = count;
-        w.layerStart = cursorLayer;
-        w.layerEnd = cursorLayer + count - 1;
-        cursorLayer += count;
-      } else {
-        w.allocatedLayers = 0;
-        w.layerStart = 0;
-        w.layerEnd = -1;
-      }
+      desiredCounts.set(w.nodeId, workerLayerMap.get(w.nodeId) ?? 0);
     }
 
-    // Ensure 100% of layers are assigned contiguously
-    if (cursorLayer < totalLayers) {
-      const remaining = totalLayers - cursorLayer;
-      const lastActive = [...workers].reverse().find((w) => w.allocatedLayers > 0) || master;
-      lastActive.allocatedLayers += remaining;
-      lastActive.layerEnd = totalLayers - 1;
-    }
-
-    // Exact per-node allocatedMb & kvCacheMb derived from assigned contiguous slices
-    for (const n of active) {
-      if (n.allocatedLayers > 0) {
-        let weightMb = 0;
-        let kvMb = 0;
-        for (let l = n.layerStart; l <= n.layerEnd; l++) {
-          const prof = nonUniform.perLayerProfiles[l];
-          if (prof) {
-            weightMb += prof.totalWeightMb;
-            kvMb += prof.kvCacheMb;
-          }
+    const packContiguous = (counts: Map<string, number>): number => {
+      let cursor = 0;
+      for (const n of orderedNodes) {
+        const pinned = n.nodeId === master.nodeId ? masterPinned : 0;
+        const budget = Math.max(0, n.effectiveCapMb - pinned);
+        const want = Math.max(0, Math.min(counts.get(n.nodeId) ?? 0, totalLayers - cursor));
+        const fit = want > 0 ? fitContiguousLayersFrom(cursor, want, budget) : { count: 0, weightMb: 0, kvMb: 0 };
+        n.allocatedLayers = fit.count;
+        if (fit.count > 0) {
+          n.layerStart = cursor;
+          n.layerEnd = cursor + fit.count - 1;
+          n.allocatedMb = fit.weightMb + fit.kvMb + pinned;
+          n.kvCacheMb = fit.kvMb;
+          cursor += fit.count;
+        } else {
+          n.layerStart = 0;
+          n.layerEnd = -1;
+          n.allocatedMb = 0;
+          n.kvCacheMb = 0;
         }
-        n.allocatedMb = weightMb + kvMb + (n.nodeId === master.nodeId ? masterPinned : 0);
-        n.kvCacheMb = kvMb;
-      } else {
-        n.allocatedMb = 0;
-        n.kvCacheMb = 0;
       }
+      return cursor;
+    };
+
+    let cursorLayer = packContiguous(desiredCounts);
+
+    // If any layers remain unassigned after the initial pass, try to place them ONLY on nodes
+    // that have genuine remaining memory headroom, then re-pack contiguously.
+    if (cursorLayer < totalLayers) {
+      const topUpCounts = new Map<string, number>(
+        orderedNodes.map((n) => [n.nodeId, n.allocatedLayers])
+      );
+      let remaining = totalLayers - cursorLayer;
+      for (const n of orderedNodes) {
+        if (remaining <= 0) break;
+        const pinned = n.nodeId === master.nodeId ? masterPinned : 0;
+        const usedMb = n.allocatedLayers > 0 ? n.allocatedMb : pinned;
+        let spareMb = Math.max(0, n.effectiveCapMb - usedMb);
+        let extra = 0;
+        while (remaining > 0 && cursorLayer < totalLayers) {
+          const prof = nonUniform.perLayerProfiles[cursorLayer];
+          if (!prof) break;
+          const layerMb = prof.totalWeightMb + prof.kvCacheMb;
+          if (layerMb > spareMb + 1e-6) break;
+          spareMb -= layerMb;
+          extra++;
+          cursorLayer++;
+          remaining--;
+        }
+        if (extra > 0) {
+          topUpCounts.set(n.nodeId, (topUpCounts.get(n.nodeId) ?? 0) + extra);
+        }
+      }
+      cursorLayer = packContiguous(topUpCounts);
     }
+
+    unassignedLayers = Math.max(0, totalLayers - cursorLayer);
+  } else {
+    unassignedLayers = totalLayers;
   }
 
-  // Hard Zero-OOM clamp invariant & integer rounding
+  // Integer rounding (every assigned layer was verified against effectiveCapMb <= hardCap)
   for (const n of evaluated) {
     const hardCap = n.safeRamMb + n.safeVramMb;
     n.allocatedMb = Math.min(hardCap, Math.round(n.allocatedMb));
@@ -1112,12 +1164,23 @@ export function planStarCluster(
     node.tuningFlags = flags;
   }
 
-  const coveragePct = Math.min(100, Math.round((totalSafePoolMb / Math.max(1, neededMb)) * 100));
-  const fitVerdict: FitVerdict = useNoMmap
-    ? 'Fast'
-    : totalSafePoolMb >= neededMb
-      ? 'Best Fit'
-      : 'Streaming';
+  const assignedLayersTotal = active.reduce((sum, n) => sum + n.allocatedLayers, 0);
+  const fitsInMemory = unassignedLayers === 0 && totalSafePoolMb >= neededMb;
+  const coveragePct =
+    unassignedLayers > 0
+      ? Math.min(99, Math.round((assignedLayersTotal / Math.max(1, totalLayers)) * 100))
+      : Math.min(100, Math.round((totalSafePoolMb / Math.max(1, neededMb)) * 100));
+  const fitVerdict: FitVerdict =
+    unassignedLayers > 0
+      ? 'Does Not Fit'
+      : useNoMmap
+        ? 'Fast'
+        : totalSafePoolMb >= neededMb
+          ? 'Best Fit'
+          : 'Streaming';
+  if (unassignedLayers > 0 && master) {
+    master.statusNote = `Insufficient cluster memory (${assignedLayersTotal}/${totalLayers} layers fit · ${unassignedLayers} unassigned)`;
+  }
 
   const tierCode: ClusterTierCode =
     totalSafePoolMb >= 32000
@@ -1316,6 +1379,8 @@ export function planStarCluster(
     tierLabel,
     masterId: masterNode?.label ?? 'Local Master',
     fitVerdict,
+    fitsInMemory,
+    unassignedLayers,
     totalSafePoolMb,
     totalVramPoolMb,
     neededMb,
