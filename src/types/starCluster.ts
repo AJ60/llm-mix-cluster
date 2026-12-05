@@ -1094,6 +1094,7 @@ export interface HealthResponse {
   version: string;
   runtime?: string;
   rpcProtocolVersion?: number;
+  bootId?: string;
   timestamp: string;
 }
 

@@ -9,6 +9,7 @@ import {
   decodeV11Request,
   encodeV11Reply,
 } from '../domain/clusterAuth.ts';
+import { evaluateHealthBootTransition } from '../service/devHealthReloader.ts';
 
 describe('clusterd canonical HTTP API', () => {
   let harness: ClusterdHarness;
@@ -25,6 +26,13 @@ describe('clusterd canonical HTTP API', () => {
     const health = await (await fetch(`${harness.baseUrl}/health`)).json();
     assert.equal(health.status, 'ok');
     assert.equal(health.runtime, 'rust-clusterd');
+    assert.ok(typeof health.bootId === 'string' && health.bootId.length > 0);
+    const secondHealth = await (await fetch(`${harness.baseUrl}/health`)).json();
+    assert.equal(secondHealth.bootId, health.bootId);
+    const sameBoot = evaluateHealthBootTransition(health.bootId, secondHealth.bootId);
+    assert.equal(sameBoot.shouldReload, false);
+    const restarted = evaluateHealthBootTransition(health.bootId, `${health.bootId}-restarted`);
+    assert.equal(restarted.shouldReload, true);
     const version = await (await fetch(`${harness.baseUrl}/api/version`)).json();
     assert.equal(version.runtime, 'rust-clusterd');
     assert.ok(version.version);

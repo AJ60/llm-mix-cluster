@@ -2727,6 +2727,7 @@ async function startServer() {
   loadChatSessionsFromDisk();
   loadSettingsFromDisk();
 
+  const bootId = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
   const app = express();
   app.use(express.json({ limit: '16mb' }));
 
@@ -2759,6 +2760,7 @@ async function startServer() {
         version: '1.0.0',
         runtime: process.env.SILICA_RUNTIME_LABEL || 'rust-clusterd',
         rpcProtocolVersion: 10,
+        bootId,
         timestamp: new Date().toISOString(),
       });
     }
@@ -5050,11 +5052,19 @@ async function startServer() {
     }
   );
 
-  // Frontend serving: Vite middleware in dev, static dist/ in production
+  const server = http.createServer(app);
+
+  // Frontend serving: Vite middleware + port-3000 HMR in dev, static dist/ in production
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
+      server: {
+        middlewareMode: true,
+        hmr: {
+          server,
+          path: '/__vite_hmr',
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -5069,7 +5079,6 @@ async function startServer() {
     });
   }
 
-  const server = http.createServer(app);
   server.listen(PORT, HOST, () => {
     console.log(`[silica] dev server listening on http://${HOST}:${PORT}`);
   });
