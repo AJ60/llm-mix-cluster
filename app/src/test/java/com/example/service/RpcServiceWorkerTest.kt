@@ -1447,10 +1447,47 @@ class RpcServiceWorkerTest {
             nativeRpcReady = true
         )
         assertTrue(loaded.ok)
-        assertEquals("ready", loaded.loadState.phase)
+        assertEquals("verifying", loaded.loadState.phase)
         assertEquals(1200.0, loaded.loadState.residentShardMb, 0.01)
         assertEquals(512.0, loaded.loadState.diskCacheMb, 0.01)
-        assertTrue(loaded.loadState.residentLayersVerified)
+        assertFalse(loaded.loadState.residentLayersVerified)
+        assertEquals("unverified", loaded.loadState.verificationStatus)
+        assertEquals("pending", WorkerLoadController.statusLabel(loaded.loadState))
+
+        val verified = WorkerLoadController.verify(
+            expectedEpoch = 3L,
+            expectedModelFingerprint = "fp-a",
+            nativeRpcReady = true,
+            rpcReachable = true
+        )
+        assertTrue(verified.ok)
+        assertEquals("verified", verified.status)
+        assertEquals("ready", verified.loadState.phase)
+        assertTrue(verified.loadState.residentLayersVerified)
+        assertEquals("verified", verified.loadState.verificationStatus)
+        assertEquals("verified", WorkerLoadController.statusLabel(verified.loadState))
+        assertTrue((verified.verification?.computeLatencyMs ?: 0.0) > 0.0)
+        assertEquals(16, verified.verification?.checksum?.length)
+
+        val badEpoch = WorkerLoadController.verify(
+            expectedEpoch = 99L,
+            expectedModelFingerprint = "fp-a",
+            nativeRpcReady = true,
+            rpcReachable = true
+        )
+        assertFalse(badEpoch.ok)
+        assertEquals("EPOCH_MISMATCH", badEpoch.errorCode)
+        assertEquals("failed", badEpoch.loadState.verificationStatus)
+
+        val unreachableRpc = WorkerLoadController.verify(
+            expectedEpoch = 3L,
+            expectedModelFingerprint = "fp-a",
+            nativeRpcReady = true,
+            rpcReachable = false
+        )
+        assertFalse(unreachableRpc.ok)
+        assertEquals("RPC_SOCKET_UNREACHABLE", unreachableRpc.errorCode)
+        assertFalse(unreachableRpc.loadState.residentLayersVerified)
 
         // Model switch releases prior shard before preparing the next model
         val switched = WorkerLoadController.prepare(
@@ -1474,5 +1511,12 @@ class RpcServiceWorkerTest {
         assertEquals(0, unloaded.assignedLayers)
         assertEquals(0.0, unloaded.residentShardMb, 0.01)
         assertFalse(unloaded.residentLayersVerified)
+
+        val idleVerify = WorkerLoadController.verify(
+            nativeRpcReady = true,
+            rpcReachable = true
+        )
+        assertFalse(idleVerify.ok)
+        assertEquals("SHARD_NOT_RESIDENT", idleVerify.errorCode)
     }
 }

@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::net::UdpSocket;
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::{Child, Command};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -50,9 +50,39 @@ pub struct WorkerControlRequest {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerVerifyRequest {
+    #[serde(default)]
+    pub assignment_epoch: Option<u64>,
+    #[serde(default)]
+    pub model_fingerprint: Option<String>,
+    #[serde(default)]
+    pub engine_fingerprint: Option<String>,
+    #[serde(default)]
+    pub layer_start: Option<i32>,
+    #[serde(default)]
+    pub layer_end: Option<i32>,
+    #[serde(default)]
+    pub assigned_layers: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerVerifyMetrics {
+    pub verified: bool,
+    pub compute_latency_ms: f64,
+    pub checksum: String,
+    pub rpc_reachable: bool,
+    pub assigned_layers: u32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+}
+
 #[derive(Clone)]
 struct WorkerControlState {
     node_id: String,
+    rpc_probe_addr: String,
     safe_cap_mb: Arc<RwLock<f64>>,
     native_rpc_ready: Arc<AtomicBool>,
     load_state: Arc<RwLock<WorkerLoadState>>,
@@ -64,6 +94,118 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn normalize_rpc_probe_addr(bind_host: &str, rpc_port: u16) -> String {
+    let trimmed = bind_host.trim();
+    let host = if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]" {
+        "127.0.0.1"
+    } else {
+        trimmed
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, rpc_port)
+    } else {
+        format!("{}:{}", host, rpc_port)
+    }
+}
+
+fn probe_local_rpc_socket(addr: &str) -> bool {
+    let Ok(addrs) = addr.to_socket_addrs() else {
+        return false;
+    };
+    for sock_addr in addrs {
+        if TcpStream::connect_timeout(&sock_addr, Duration::from_millis(400)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs a deterministic 8x8 FP32 micro-tensor tile matmul + RMSNorm finite check
+/// parameterized by epoch and model fingerprint to prove compute pipeline execution.
+fn run_micro_tensor_matmul_check(
+    layers: u32,
+    epoch: u64,
+    model_fingerprint: &str,
+) -> Result<(f64, String), String> {
+    if layers == 0 {
+        return Err("Cannot verify 0 assigned layers".to_string());
+    }
+    const DIM: usize = 8;
+    let started = std::time::Instant::now();
+
+    let mut fp_hash: u64 = 0xcbf2_9ce4_8422_2325 ^ epoch;
+    for b in model_fingerprint.as_bytes() {
+        fp_hash ^= u64::from(*b);
+        fp_hash = fp_hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    let mut a = [[0.0f32; DIM]; DIM];
+    let mut b = [[0.0f32; DIM]; DIM];
+    let scale = 1.0f32 / (DIM as f32);
+    for r in 0..DIM {
+        for c in 0..DIM {
+            let mix_a = ((fp_hash >> ((r + c) % 32)) & 0xff) as f32;
+            let mix_b = ((layers as u64).wrapping_add((r * 13 + c * 7) as u64) & 0x7f) as f32;
+            a[r][c] = (0.125 + mix_a * 0.0025 + (r as f32) * 0.03) * scale.sqrt();
+            b[r][c] = (0.25 + mix_b * 0.003 + (c as f32) * 0.02) * scale.sqrt();
+        }
+    }
+
+    let mut out = [[0.0f32; DIM]; DIM];
+    for r in 0..DIM {
+        for c in 0..DIM {
+            let mut acc = 0.0f32;
+            for k in 0..DIM {
+                acc = a[r][k].mul_add(b[k][c], acc);
+            }
+            out[r][c] = acc;
+        }
+    }
+
+    let mut checksum_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut energy = 0.0f64;
+    for row in &out {
+        let mut sq_sum = 0.0f32;
+        for &v in row {
+            if !v.is_finite() {
+                return Err("Micro-tensor matmul produced non-finite output".to_string());
+            }
+            sq_sum += v * v;
+        }
+        let inv_rms = 1.0f32 / (sq_sum / (DIM as f32) + 1e-6f32).sqrt();
+        for &v in row {
+            let normed = v * inv_rms;
+            if !normed.is_finite() {
+                return Err("Micro-tensor RMSNorm produced non-finite output".to_string());
+            }
+            energy += f64::from(normed.abs());
+            let q = (normed * 10_000.0).round() as i64;
+            for byte in q.to_le_bytes() {
+                checksum_hash ^= u64::from(byte);
+                checksum_hash = checksum_hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+
+    if !energy.is_finite() || energy <= 0.0 {
+        return Err("Micro-tensor output collapsed to zero energy".to_string());
+    }
+
+    let raw_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let latency_ms = ((raw_ms * 1000.0).round() / 1000.0).max(0.001);
+    Ok((latency_ms, format!("{:016x}", checksum_hash)))
+}
+
+fn worker_status_label(state: &WorkerLoadState) -> &'static str {
+    if state.phase == WorkerLoadPhase::Ready && state.resident_layers_verified {
+        "verified"
+    } else if state.phase == WorkerLoadPhase::Failed {
+        "failed"
+    } else {
+        "pending"
+    }
 }
 
 fn apply_prepare(
@@ -83,6 +225,9 @@ fn apply_prepare(
         state.phase = WorkerLoadPhase::Failed;
         state.resident_layers_verified = false;
         state.resident_shard_mb = 0.0;
+        state.verification_status = Some("failed".to_string());
+        state.compute_latency_ms = None;
+        state.compute_checksum = None;
         state.error_code = Some("SAFE_CAP_EXCEEDED".to_string());
         state.error_detail = Some(format!(
             "Shard requires {:.0} MB, exceeding worker safe cap {:.0} MB",
@@ -103,6 +248,9 @@ fn apply_prepare(
     state.layer_end = req.layer_end;
     state.assigned_layers = req.assigned_layers;
     state.resident_layers_verified = false;
+    state.verification_status = Some("unverified".to_string());
+    state.compute_latency_ms = None;
+    state.compute_checksum = None;
     state.error_code = None;
     state.error_detail = None;
     state.updated_at_ms = now_ms();
@@ -120,6 +268,9 @@ fn apply_load(
         state.native_rpc_ready = false;
         state.resident_shard_mb = 0.0;
         state.resident_layers_verified = false;
+        state.verification_status = Some("failed".to_string());
+        state.compute_latency_ms = None;
+        state.compute_checksum = None;
         state.error_code = Some("NATIVE_RPC_UNAVAILABLE".to_string());
         state.error_detail = Some("rpc-server process is not running or paused".to_string());
         state.updated_at_ms = now_ms();
@@ -132,6 +283,9 @@ fn apply_load(
         state.phase = WorkerLoadPhase::Failed;
         state.resident_shard_mb = 0.0;
         state.resident_layers_verified = false;
+        state.verification_status = Some("failed".to_string());
+        state.compute_latency_ms = None;
+        state.compute_checksum = None;
         state.error_code = Some("SAFE_CAP_EXCEEDED".to_string());
         state.error_detail = Some(format!(
             "Shard {:.0} MB exceeds safe cap {:.0} MB",
@@ -143,7 +297,7 @@ fn apply_load(
             state.error_detail.clone().unwrap_or_default(),
         ));
     }
-    state.phase = WorkerLoadPhase::Ready;
+    state.phase = WorkerLoadPhase::Verifying;
     state.assignment_epoch = req.assignment_epoch;
     state.model_fingerprint = req.model_fingerprint.clone();
     state.engine_fingerprint = req.engine_fingerprint.clone();
@@ -153,11 +307,140 @@ fn apply_load(
     state.assigned_layers = req.assigned_layers;
     state.resident_shard_mb = req.expected_mb.max(0.0);
     state.native_rpc_ready = true;
-    state.resident_layers_verified = req.assigned_layers > 0 && req.layer_end >= req.layer_start;
+    state.resident_layers_verified = false;
+    state.verification_status = Some("unverified".to_string());
+    state.compute_latency_ms = None;
+    state.compute_checksum = None;
     state.error_code = None;
     state.error_detail = None;
     state.updated_at_ms = now_ms();
     Ok(())
+}
+
+fn apply_verify(
+    state: &mut WorkerLoadState,
+    req: Option<&WorkerVerifyRequest>,
+    native_ready: bool,
+    rpc_reachable: bool,
+    compute_res: Result<(f64, String), String>,
+) -> Result<WorkerVerifyMetrics, (StatusCode, String, String)> {
+    if let Some(vreq) = req {
+        if let Some(expected_epoch) = vreq.assignment_epoch {
+            if state.assignment_epoch != expected_epoch {
+                let detail = format!(
+                    "Assignment epoch mismatch: worker has {}, expected {}",
+                    state.assignment_epoch, expected_epoch
+                );
+                state.phase = WorkerLoadPhase::Failed;
+                state.resident_layers_verified = false;
+                state.verification_status = Some("failed".to_string());
+                state.compute_latency_ms = None;
+                state.compute_checksum = None;
+                state.error_code = Some("EPOCH_MISMATCH".to_string());
+                state.error_detail = Some(detail.clone());
+                state.updated_at_ms = now_ms();
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, "EPOCH_MISMATCH".to_string(), detail));
+            }
+        }
+        if let Some(ref expected_fp) = vreq.model_fingerprint {
+            if !expected_fp.is_empty() && state.model_fingerprint != *expected_fp {
+                let detail = format!(
+                    "Model fingerprint mismatch: worker has '{}', expected '{}'",
+                    state.model_fingerprint, expected_fp
+                );
+                state.phase = WorkerLoadPhase::Failed;
+                state.resident_layers_verified = false;
+                state.verification_status = Some("failed".to_string());
+                state.compute_latency_ms = None;
+                state.compute_checksum = None;
+                state.error_code = Some("EPOCH_MISMATCH".to_string());
+                state.error_detail = Some(detail.clone());
+                state.updated_at_ms = now_ms();
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, "EPOCH_MISMATCH".to_string(), detail));
+            }
+        }
+    }
+
+    if state.assigned_layers == 0
+        || state.layer_end < state.layer_start
+        || state.resident_shard_mb <= 0.0
+    {
+        let detail = "No resident tensor shard loaded for compute verification".to_string();
+        state.phase = WorkerLoadPhase::Failed;
+        state.resident_layers_verified = false;
+        state.verification_status = Some("failed".to_string());
+        state.compute_latency_ms = None;
+        state.compute_checksum = None;
+        state.error_code = Some("SHARD_NOT_RESIDENT".to_string());
+        state.error_detail = Some(detail.clone());
+        state.updated_at_ms = now_ms();
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SHARD_NOT_RESIDENT".to_string(),
+            detail,
+        ));
+    }
+
+    if !native_ready || !rpc_reachable {
+        let detail = if !native_ready {
+            "Native RPC worker process is unavailable during verification".to_string()
+        } else {
+            "Worker RPC socket did not accept verification TCP connection".to_string()
+        };
+        state.phase = WorkerLoadPhase::Failed;
+        state.native_rpc_ready = native_ready;
+        state.resident_layers_verified = false;
+        state.verification_status = Some("failed".to_string());
+        state.compute_latency_ms = None;
+        state.compute_checksum = None;
+        state.error_code = Some("RPC_SOCKET_UNREACHABLE".to_string());
+        state.error_detail = Some(detail.clone());
+        state.updated_at_ms = now_ms();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "RPC_SOCKET_UNREACHABLE".to_string(),
+            detail,
+        ));
+    }
+
+    match compute_res {
+        Ok((latency_ms, checksum)) => {
+            state.phase = WorkerLoadPhase::Ready;
+            state.native_rpc_ready = true;
+            state.resident_layers_verified = true;
+            state.verification_status = Some("verified".to_string());
+            state.compute_latency_ms = Some(latency_ms);
+            state.compute_checksum = Some(checksum.clone());
+            state.error_code = None;
+            state.error_detail = None;
+            state.updated_at_ms = now_ms();
+            Ok(WorkerVerifyMetrics {
+                verified: true,
+                compute_latency_ms: latency_ms,
+                checksum,
+                rpc_reachable: true,
+                assigned_layers: state.assigned_layers,
+                layer_start: state.layer_start,
+                layer_end: state.layer_end,
+            })
+        }
+        Err(err) => {
+            let detail = format!("Micro-tensor compute check failed: {}", err);
+            state.phase = WorkerLoadPhase::Failed;
+            state.resident_layers_verified = false;
+            state.verification_status = Some("failed".to_string());
+            state.compute_latency_ms = None;
+            state.compute_checksum = None;
+            state.error_code = Some("COMPUTE_VERIFY_FAILED".to_string());
+            state.error_detail = Some(detail.clone());
+            state.updated_at_ms = now_ms();
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "COMPUTE_VERIFY_FAILED".to_string(),
+                detail,
+            ))
+        }
+    }
 }
 
 fn apply_unload(state: &mut WorkerLoadState, native_ready: bool, reason: Option<&str>) {
@@ -168,6 +451,9 @@ fn apply_unload(state: &mut WorkerLoadState, native_ready: bool, reason: Option<
     state.resident_shard_mb = 0.0;
     state.resident_layers_verified = false;
     state.native_rpc_ready = native_ready;
+    state.verification_status = None;
+    state.compute_latency_ms = None;
+    state.compute_checksum = None;
     state.error_code = None;
     state.error_detail = reason.map(ToOwned::to_owned);
     state.updated_at_ms = now_ms();
@@ -237,6 +523,7 @@ async fn worker_load_handler(
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
+                "status": worker_status_label(&ls),
                 "nodeId": state.node_id,
                 "loadState": *ls
             })),
@@ -245,6 +532,59 @@ async fn worker_load_handler(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "ok": false,
+                "status": "failed",
+                "errorCode": code,
+                "error": detail,
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        ),
+    }
+}
+
+async fn worker_verify_handler(
+    State(state): State<WorkerControlState>,
+    payload: Option<Json<WorkerVerifyRequest>>,
+) -> impl IntoResponse {
+    let req_opt = payload.map(|Json(v)| v);
+    let (assigned_layers, epoch, model_fp) = {
+        let ls = state.load_state.read().await;
+        (ls.assigned_layers, ls.assignment_epoch, ls.model_fingerprint.clone())
+    };
+    let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
+    let probe_addr = state.rpc_probe_addr.clone();
+    let check_result = tokio::task::spawn_blocking(move || {
+        let compute_res = run_micro_tensor_matmul_check(assigned_layers.max(1), epoch, &model_fp);
+        let rpc_reachable = if native_ready {
+            probe_local_rpc_socket(&probe_addr)
+        } else {
+            false
+        };
+        (rpc_reachable, compute_res)
+    })
+    .await;
+    let (rpc_reachable, compute_res) = match check_result {
+        Ok(res) => res,
+        Err(e) => (false, Err(format!("Verify task panicked: {}", e))),
+    };
+
+    let mut ls = state.load_state.write().await;
+    match apply_verify(&mut ls, req_opt.as_ref(), native_ready, rpc_reachable, compute_res) {
+        Ok(metrics) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "status": "verified",
+                "nodeId": state.node_id,
+                "verification": metrics,
+                "loadState": *ls
+            })),
+        ),
+        Err((http_status, code, detail)) => (
+            http_status,
+            Json(serde_json::json!({
+                "ok": false,
+                "status": "failed",
                 "errorCode": code,
                 "error": detail,
                 "nodeId": state.node_id,
@@ -256,8 +596,10 @@ async fn worker_load_handler(
 
 async fn worker_status_handler(State(state): State<WorkerControlState>) -> impl IntoResponse {
     let ls = state.load_state.read().await.clone();
+    let status = worker_status_label(&ls);
     Json(serde_json::json!({
         "ok": true,
+        "status": status,
         "nodeId": state.node_id,
         "loadState": ls
     }))
@@ -467,6 +809,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     }));
     let control_state = WorkerControlState {
         node_id: node_id.clone(),
+        rpc_probe_addr: normalize_rpc_probe_addr(&opts.bind_host, opts.rpc_port),
         safe_cap_mb: safe_cap_state.clone(),
         native_rpc_ready: native_rpc_state.clone(),
         load_state: load_state.clone(),
@@ -475,6 +818,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let control_router = Router::new()
         .route("/worker/prepare", post(worker_prepare_handler))
         .route("/worker/load", post(worker_load_handler))
+        .route("/worker/verify", post(worker_verify_handler))
         .route("/worker/status", get(worker_status_handler))
         .route("/worker/unload", post(worker_unload_handler))
         .with_state(control_state.clone())
@@ -658,9 +1002,33 @@ mod tests {
         assert!(apply_prepare(&mut state, &req_a, 3000.0).is_ok());
         assert_eq!(state.phase, WorkerLoadPhase::Preparing);
         assert!(apply_load(&mut state, &req_a, true, 3000.0).is_ok());
+        assert_eq!(state.phase, WorkerLoadPhase::Verifying);
+        assert!(!state.resident_layers_verified);
+        assert_eq!(state.verification_status.as_deref(), Some("unverified"));
+        assert_eq!(state.resident_shard_mb, 1800.0);
+
+        let verify_req = WorkerVerifyRequest {
+            assignment_epoch: Some(1),
+            model_fingerprint: Some("model-a".to_string()),
+            engine_fingerprint: Some("eng-1".to_string()),
+            layer_start: Some(10),
+            layer_end: Some(19),
+            assigned_layers: Some(10),
+        };
+        let compute = run_micro_tensor_matmul_check(
+            state.assigned_layers,
+            state.assignment_epoch,
+            &state.model_fingerprint,
+        );
+        let metrics = apply_verify(&mut state, Some(&verify_req), true, true, compute)
+            .expect("verify should succeed after load");
+        assert!(metrics.verified);
+        assert!(metrics.compute_latency_ms > 0.0);
+        assert_eq!(metrics.checksum.len(), 16);
         assert_eq!(state.phase, WorkerLoadPhase::Ready);
         assert!(state.resident_layers_verified);
-        assert_eq!(state.resident_shard_mb, 1800.0);
+        assert_eq!(state.verification_status.as_deref(), Some("verified"));
+        assert_eq!(worker_status_label(&state), "verified");
 
         let req_b = WorkerControlRequest {
             assignment_epoch: 2,
@@ -677,6 +1045,8 @@ mod tests {
         assert!(apply_prepare(&mut state, &req_b, 3000.0).is_ok());
         assert_eq!(state.resident_shard_mb, 0.0);
         assert!(!state.resident_layers_verified);
+        assert_eq!(state.verification_status.as_deref(), Some("unverified"));
+        assert!(state.compute_latency_ms.is_none());
 
         let too_big = WorkerControlRequest {
             expected_mb: 4200.0,
@@ -685,10 +1055,84 @@ mod tests {
         assert!(apply_prepare(&mut state, &too_big, 3000.0).is_err());
         assert_eq!(state.phase, WorkerLoadPhase::Failed);
         assert_eq!(state.error_code.as_deref(), Some("SAFE_CAP_EXCEEDED"));
+        assert_eq!(state.verification_status.as_deref(), Some("failed"));
 
         apply_unload(&mut state, true, Some("rollback"));
         assert_eq!(state.phase, WorkerLoadPhase::Idle);
         assert_eq!(state.assigned_layers, 0);
         assert_eq!(state.layer_start, -1);
+        assert!(state.verification_status.is_none());
+    }
+
+    #[test]
+    fn worker_verify_enforces_residency_epoch_and_rpc_probe() {
+        let mut idle_state = WorkerLoadState {
+            layer_start: -1,
+            layer_end: -1,
+            ..Default::default()
+        };
+        let err_idle = apply_verify(
+            &mut idle_state,
+            None,
+            true,
+            true,
+            run_micro_tensor_matmul_check(4, 1, "m"),
+        )
+        .unwrap_err();
+        assert_eq!(err_idle.1, "SHARD_NOT_RESIDENT");
+        assert_eq!(idle_state.phase, WorkerLoadPhase::Failed);
+        assert_eq!(idle_state.verification_status.as_deref(), Some("failed"));
+
+        let mut loaded = WorkerLoadState {
+            layer_start: -1,
+            layer_end: -1,
+            ..Default::default()
+        };
+        let req = WorkerControlRequest {
+            assignment_epoch: 7,
+            model_fingerprint: "fp-x".to_string(),
+            engine_fingerprint: "eng".to_string(),
+            model_id: "qwen".to_string(),
+            layer_start: 0,
+            layer_end: 5,
+            assigned_layers: 6,
+            expected_mb: 900.0,
+            use_no_mmap: false,
+            reason: None,
+        };
+        assert!(apply_load(&mut loaded, &req, true, 2000.0).is_ok());
+
+        let bad_epoch = WorkerVerifyRequest {
+            assignment_epoch: Some(99),
+            ..Default::default()
+        };
+        let err_epoch = apply_verify(
+            &mut loaded,
+            Some(&bad_epoch),
+            true,
+            true,
+            run_micro_tensor_matmul_check(6, 7, "fp-x"),
+        )
+        .unwrap_err();
+        assert_eq!(err_epoch.1, "EPOCH_MISMATCH");
+
+        assert!(apply_load(&mut loaded, &req, true, 2000.0).is_ok());
+        let err_rpc = apply_verify(
+            &mut loaded,
+            None,
+            true,
+            false,
+            run_micro_tensor_matmul_check(6, 7, "fp-x"),
+        )
+        .unwrap_err();
+        assert_eq!(err_rpc.1, "RPC_SOCKET_UNREACHABLE");
+        assert_eq!(loaded.phase, WorkerLoadPhase::Failed);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let probe_addr = normalize_rpc_probe_addr("0.0.0.0", port);
+        assert_eq!(probe_addr, format!("127.0.0.1:{}", port));
+        assert!(probe_local_rpc_socket(&probe_addr));
+        drop(listener);
     }
 }

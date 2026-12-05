@@ -19,6 +19,18 @@ export type WorkerLoadPhase =
   | 'failed'
   | 'unloading';
 
+export type WorkerVerificationStatus = 'verified' | 'unverified' | 'failed';
+
+export interface WorkerVerificationMetrics {
+  verified: boolean;
+  computeLatencyMs: number;
+  checksum: string;
+  rpcReachable: boolean;
+  assignedLayers: number;
+  layerStart: number;
+  layerEnd: number;
+}
+
 export interface WorkerLoadState {
   assignmentEpoch: number;
   modelFingerprint: string;
@@ -32,6 +44,9 @@ export interface WorkerLoadState {
   diskCacheMb: number;
   residentLayersVerified: boolean;
   nativeRpcReady: boolean;
+  verificationStatus?: WorkerVerificationStatus | string | null;
+  computeLatencyMs?: number | null;
+  computeChecksum?: string | null;
   errorCode?: string | null;
   errorDetail?: string | null;
   updatedAtMs: number;
@@ -52,8 +67,11 @@ export interface WorkerControlRequest {
 
 export interface WorkerStatusResponse {
   ok: boolean;
+  status?: string;
   nodeId: string;
   controlPort?: number | null;
+  verificationStatus?: string | null;
+  verification?: WorkerVerificationMetrics | null;
   loadState: WorkerLoadState;
 }
 

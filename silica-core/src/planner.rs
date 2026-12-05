@@ -81,6 +81,12 @@ pub struct WorkerLoadState {
     pub disk_cache_mb: f64,
     pub resident_layers_verified: bool,
     pub native_rpc_ready: bool,
+    #[serde(default)]
+    pub verification_status: Option<String>,
+    #[serde(default)]
+    pub compute_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub compute_checksum: Option<String>,
     pub error_code: Option<String>,
     pub error_detail: Option<String>,
     pub updated_at_ms: u64,

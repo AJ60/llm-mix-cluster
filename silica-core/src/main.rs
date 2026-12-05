@@ -544,10 +544,35 @@ async fn worker_status_handler(
     } else {
         worker.load_state.clone().unwrap_or_default()
     };
+    let status_label = if load_state.phase == planner::WorkerLoadPhase::Ready
+        && load_state.resident_layers_verified
+    {
+        "verified"
+    } else if load_state.phase == planner::WorkerLoadPhase::Failed {
+        "failed"
+    } else {
+        "pending"
+    };
+    let verification_status = load_state
+        .verification_status
+        .clone()
+        .unwrap_or_else(|| {
+            if load_state.phase == planner::WorkerLoadPhase::Ready
+                && load_state.resident_layers_verified
+            {
+                "verified".to_string()
+            } else if load_state.phase == planner::WorkerLoadPhase::Failed {
+                "failed".to_string()
+            } else {
+                "unverified".to_string()
+            }
+        });
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
+            "status": status_label,
+            "verificationStatus": verification_status,
             "nodeId": worker.node_id,
             "controlPort": worker.control_port,
             "loadState": load_state,
@@ -569,8 +594,10 @@ async fn inspect_gguf_handler(
     }
     let (default_ctx, default_kvq) = inspect_context(&state).await;
     let ctx = req.context_length.unwrap_or(default_ctx);
-    let kvq = req.kv_cache_quant.unwrap_or(default_kvq);
-    let inspected = tokio::task::spawn_blocking(move || inspect_gguf_file(&path, ctx, &kvq)).await;
+    let kvq = req.kv_cache_quant.as_ref().unwrap_or(&default_kvq).clone();
+    let kvq_for_inspect = kvq.clone();
+    let inspected =
+        tokio::task::spawn_blocking(move || inspect_gguf_file(&path, ctx, &kvq_for_inspect)).await;
     let inspected = match inspected {
         Ok(result) => result,
         Err(error) => Err(format!("GGUF inspect task failed: {}", error)),
@@ -650,6 +677,25 @@ async fn post_worker_control(
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{} returned HTTP {}", endpoint, status));
         return Err((err_code, err_msg, load_state));
+    }
+    if endpoint == "/worker/verify" {
+        let verified_status = json.get("status").and_then(|v| v.as_str());
+        let verified_flag = load_state
+            .as_ref()
+            .is_some_and(|ls| ls.resident_layers_verified && ls.phase == planner::WorkerLoadPhase::Ready);
+        if verified_status != Some("verified") || !verified_flag {
+            let err_msg = json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        "/worker/verify did not report status=\"verified\" (got {:?})",
+                        verified_status
+                    )
+                });
+            return Err(("VERIFY_FAILED".to_string(), err_msg, load_state));
+        }
     }
     load_state.ok_or_else(|| {
         (
@@ -1063,6 +1109,9 @@ async fn execute_transactional_reload(
                     disk_cache_mb: 0.0,
                     resident_layers_verified: false,
                     native_rpc_ready: node.native_rpc_ready,
+                    verification_status: Some("failed".to_string()),
+                    compute_latency_ms: None,
+                    compute_checksum: None,
                     error_code: Some(code.clone()),
                     error_detail: Some(msg.clone()),
                     updated_at_ms: 0,
@@ -1100,12 +1149,58 @@ async fn execute_transactional_reload(
                     disk_cache_mb: 0.0,
                     resident_layers_verified: false,
                     native_rpc_ready: node.native_rpc_ready,
+                    verification_status: Some("failed".to_string()),
+                    compute_latency_ms: None,
+                    compute_checksum: None,
                     error_code: Some(code.clone()),
                     error_detail: Some(msg.clone()),
                     updated_at_ms: 0,
                 });
                 state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
                 worker_failure = Some((node.node_id.clone(), format!("Worker {} load failed: {}", node.node_id, msg)));
+                break;
+            }
+        }
+
+        let verify_res = post_worker_control(
+            &state,
+            &node.ip,
+            ctrl_port,
+            "/worker/verify",
+            &control_req,
+            Duration::from_secs(10),
+        )
+        .await;
+        match verify_res {
+            Ok(ls) => {
+                state.registry.set_worker_load_state(&node.node_id, ls).await;
+            }
+            Err((code, msg, maybe_ls)) => {
+                let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
+                    assignment_epoch: epoch,
+                    model_fingerprint: plan.model_fingerprint.clone(),
+                    engine_fingerprint: plan.engine_fingerprint.clone(),
+                    model_id: card.basename.clone(),
+                    phase: planner::WorkerLoadPhase::Failed,
+                    layer_start,
+                    layer_end,
+                    assigned_layers: alloc.layer_count,
+                    resident_shard_mb: 0.0,
+                    disk_cache_mb: 0.0,
+                    resident_layers_verified: false,
+                    native_rpc_ready: node.native_rpc_ready,
+                    verification_status: Some("failed".to_string()),
+                    compute_latency_ms: None,
+                    compute_checksum: None,
+                    error_code: Some(code.clone()),
+                    error_detail: Some(msg.clone()),
+                    updated_at_ms: 0,
+                });
+                state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                worker_failure = Some((
+                    node.node_id.clone(),
+                    format!("Worker {} compute verify failed: {}", node.node_id, msg),
+                ));
                 break;
             }
         }

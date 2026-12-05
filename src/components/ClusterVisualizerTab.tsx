@@ -1617,7 +1617,9 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
                     title={loadState.errorDetail ?? undefined}
                   >
                     {loadState.phase.toUpperCase()} (E{loadState.assignmentEpoch}) · {Math.round(loadState.residentShardMb)} MB RAM · {Math.round(loadState.diskCacheMb)} MB Disk Cache
-                    {loadState.residentLayersVerified ? ' · Verified' : ''}
+                    {loadState.residentLayersVerified
+                      ? ` · Verified${typeof loadState.computeLatencyMs === 'number' ? ` (${loadState.computeLatencyMs.toFixed(1)}ms)` : ''}`
+                      : ''}
                   </div>
                 )}
               </div>

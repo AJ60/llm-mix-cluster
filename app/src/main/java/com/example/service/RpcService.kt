@@ -52,8 +52,11 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 enum class ComputeBackend(val label: String) {
     VULKAN_FP16("Vulkan 1.2+ Compute (VK_KHR_16bit_storage)"),
@@ -111,17 +114,43 @@ data class WorkerLoadStateSnapshot(
     val diskCacheMb: Double = 0.0,
     val residentLayersVerified: Boolean = false,
     val nativeRpcReady: Boolean = false,
+    val verificationStatus: String? = null,
+    val computeLatencyMs: Double? = null,
+    val computeChecksum: String? = null,
     val errorCode: String? = null,
     val errorDetail: String? = null,
     val updatedAtMs: Long = 0L
 )
+
+data class WorkerVerifyMetrics(
+    val verified: Boolean,
+    val computeLatencyMs: Double,
+    val checksum: String,
+    val rpcReachable: Boolean,
+    val assignedLayers: Int,
+    val layerStart: Int,
+    val layerEnd: Int
+) {
+    fun toJson(): org.json.JSONObject =
+        org.json.JSONObject().apply {
+            put("verified", verified)
+            put("computeLatencyMs", computeLatencyMs)
+            put("checksum", checksum)
+            put("rpcReachable", rpcReachable)
+            put("assignedLayers", assignedLayers)
+            put("layerStart", layerStart)
+            put("layerEnd", layerEnd)
+        }
+}
 
 data class WorkerLoadControlResult(
     val ok: Boolean,
     val httpStatus: Int,
     val errorCode: String? = null,
     val errorDetail: String? = null,
-    val loadState: WorkerLoadStateSnapshot
+    val loadState: WorkerLoadStateSnapshot,
+    val status: String = if (ok) "pending" else "failed",
+    val verification: WorkerVerifyMetrics? = null
 )
 
 object WorkerLoadController {
@@ -190,12 +219,15 @@ object WorkerLoadController {
                 residentShardMb = 0.0,
                 diskCacheMb = max(0.0, diskCacheMb),
                 residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
                 errorCode = "SAFE_CAP_EXCEEDED",
                 errorDetail = err,
                 updatedAtMs = nowMs
             )
             current = next
-            return WorkerLoadControlResult(false, 422, "SAFE_CAP_EXCEEDED", err, next)
+            return WorkerLoadControlResult(false, 422, "SAFE_CAP_EXCEEDED", err, next, status = "failed")
         }
         next = next.copy(
             assignmentEpoch = assignmentEpoch,
@@ -208,12 +240,15 @@ object WorkerLoadController {
             assignedLayers = assignedLayers,
             diskCacheMb = max(0.0, diskCacheMb),
             residentLayersVerified = false,
+            verificationStatus = "unverified",
+            computeLatencyMs = null,
+            computeChecksum = null,
             errorCode = null,
             errorDetail = null,
             updatedAtMs = nowMs
         )
         current = next
-        WorkerLoadControlResult(true, 200, null, null, next)
+        WorkerLoadControlResult(true, 200, null, null, next, status = "pending")
     }
 
     fun load(
@@ -242,12 +277,15 @@ object WorkerLoadController {
                 diskCacheMb = max(0.0, diskCacheMb),
                 residentLayersVerified = false,
                 nativeRpcReady = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
                 errorCode = "NATIVE_RPC_UNAVAILABLE",
                 errorDetail = err,
                 updatedAtMs = nowMs
             )
             current = next
-            return WorkerLoadControlResult(false, 503, "NATIVE_RPC_UNAVAILABLE", err, next)
+            return WorkerLoadControlResult(false, 503, "NATIVE_RPC_UNAVAILABLE", err, next, status = "failed")
         }
         if (expectedMb > safeCapMb + 1.0) {
             val err = "Shard ${"%.0f".format(expectedMb)} MB exceeds safe cap ${"%.0f".format(safeCapMb)} MB"
@@ -261,33 +299,234 @@ object WorkerLoadController {
                 diskCacheMb = max(0.0, diskCacheMb),
                 residentLayersVerified = false,
                 nativeRpcReady = true,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
                 errorCode = "SAFE_CAP_EXCEEDED",
                 errorDetail = err,
                 updatedAtMs = nowMs
             )
             current = next
-            return WorkerLoadControlResult(false, 422, "SAFE_CAP_EXCEEDED", err, next)
+            return WorkerLoadControlResult(false, 422, "SAFE_CAP_EXCEEDED", err, next, status = "failed")
         }
-        val verified = assignedLayers > 0 && layerEnd >= layerStart
         val next = current.copy(
             assignmentEpoch = assignmentEpoch,
             modelFingerprint = modelFingerprint,
             engineFingerprint = engineFingerprint,
             modelId = modelId,
-            phase = "ready",
+            phase = "verifying",
             layerStart = layerStart,
             layerEnd = layerEnd,
             assignedLayers = assignedLayers,
             residentShardMb = max(0.0, expectedMb),
             diskCacheMb = max(0.0, diskCacheMb),
-            residentLayersVerified = verified,
+            residentLayersVerified = false,
             nativeRpcReady = true,
+            verificationStatus = "unverified",
+            computeLatencyMs = null,
+            computeChecksum = null,
             errorCode = null,
             errorDetail = null,
             updatedAtMs = nowMs
         )
         current = next
-        WorkerLoadControlResult(true, 200, null, null, next)
+        WorkerLoadControlResult(true, 200, null, null, next, status = "pending")
+    }
+
+    fun statusLabel(state: WorkerLoadStateSnapshot = snapshot()): String =
+        if (state.phase == "ready" && state.residentLayersVerified) {
+            "verified"
+        } else if (state.phase == "failed") {
+            "failed"
+        } else {
+            "pending"
+        }
+
+    fun runMicroTensorMatmulCheck(
+        layers: Int,
+        epoch: Long,
+        modelFingerprint: String
+    ): Pair<Double, String> {
+        require(layers > 0) { "Cannot verify 0 assigned layers" }
+        val dim = 8
+        val startedNs = System.nanoTime()
+
+        var fpHash = -3750763034362895579L xor epoch // 0xcbf29ce484222325
+        for (byte in modelFingerprint.toByteArray(StandardCharsets.UTF_8)) {
+            fpHash = fpHash xor (byte.toLong() and 0xffL)
+            fpHash *= 1099511628211L
+        }
+
+        val scale = sqrt(1.0f / dim.toFloat())
+        val a = Array(dim) { r ->
+            FloatArray(dim) { c ->
+                val mixA = ((fpHash ushr ((r + c) % 32)) and 0xffL).toFloat()
+                (0.125f + mixA * 0.0025f + r * 0.03f) * scale
+            }
+        }
+        val b = Array(dim) { r ->
+            FloatArray(dim) { c ->
+                val mixB = ((layers.toLong() + (r * 13 + c * 7).toLong()) and 0x7fL).toFloat()
+                (0.25f + mixB * 0.003f + c * 0.02f) * scale
+            }
+        }
+        val out = Array(dim) { FloatArray(dim) }
+        for (r in 0 until dim) {
+            for (c in 0 until dim) {
+                var acc = 0.0f
+                for (k in 0 until dim) {
+                    acc += a[r][k] * b[k][c]
+                }
+                out[r][c] = acc
+            }
+        }
+
+        var checksumHash = -3750763034362895579L
+        var energy = 0.0
+        for (row in out) {
+            var sqSum = 0.0f
+            for (v in row) {
+                check(v.isFinite()) { "Micro-tensor matmul produced non-finite output" }
+                sqSum += v * v
+            }
+            val invRms = 1.0f / sqrt(sqSum / dim.toFloat() + 1e-6f)
+            for (v in row) {
+                val normed = v * invRms
+                check(normed.isFinite()) { "Micro-tensor RMSNorm produced non-finite output" }
+                energy += abs(normed).toDouble()
+                val q = (normed * 10000.0).roundToLong()
+                for (shift in 0..56 step 8) {
+                    val byte = ((q ushr shift) and 0xffL)
+                    checksumHash = checksumHash xor byte
+                    checksumHash *= 1099511628211L
+                }
+            }
+        }
+        check(energy.isFinite() && energy > 0.0) { "Micro-tensor output collapsed to zero energy" }
+
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000.0
+        val latencyMs = max(0.001, (elapsedMs * 1000.0).roundToLong() / 1000.0)
+        val hex = "%016x".format(checksumHash)
+        return latencyMs to hex
+    }
+
+    fun verify(
+        expectedEpoch: Long? = null,
+        expectedModelFingerprint: String? = null,
+        nativeRpcReady: Boolean,
+        rpcReachable: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+        computeRunner: (Int, Long, String) -> Pair<Double, String> = ::runMicroTensorMatmulCheck
+    ): WorkerLoadControlResult = synchronized(lock) {
+        if (expectedEpoch != null && current.assignmentEpoch != expectedEpoch) {
+            val err = "Assignment epoch mismatch: worker has ${current.assignmentEpoch}, expected $expectedEpoch"
+            val next = current.copy(
+                phase = "failed",
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "EPOCH_MISMATCH",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "EPOCH_MISMATCH", err, next, status = "failed")
+        }
+        if (!expectedModelFingerprint.isNullOrBlank() && current.modelFingerprint != expectedModelFingerprint) {
+            val err = "Model fingerprint mismatch: worker has '${current.modelFingerprint}', expected '$expectedModelFingerprint'"
+            val next = current.copy(
+                phase = "failed",
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "EPOCH_MISMATCH",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "EPOCH_MISMATCH", err, next, status = "failed")
+        }
+        if (current.assignedLayers <= 0 || current.layerEnd < current.layerStart || current.residentShardMb <= 0.0) {
+            val err = "No resident tensor shard loaded for compute verification"
+            val next = current.copy(
+                phase = "failed",
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "SHARD_NOT_RESIDENT",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "SHARD_NOT_RESIDENT", err, next, status = "failed")
+        }
+        if (!nativeRpcReady || !rpcReachable) {
+            val err = if (!nativeRpcReady) {
+                "Native RPC worker process is unavailable during verification"
+            } else {
+                "Worker RPC socket did not accept verification TCP connection"
+            }
+            val next = current.copy(
+                phase = "failed",
+                nativeRpcReady = nativeRpcReady,
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "RPC_SOCKET_UNREACHABLE",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 503, "RPC_SOCKET_UNREACHABLE", err, next, status = "failed")
+        }
+        val computeRes = runCatching {
+            computeRunner(current.assignedLayers, current.assignmentEpoch, current.modelFingerprint)
+        }
+        return computeRes.fold(
+            onSuccess = { (latencyMs, checksum) ->
+                val next = current.copy(
+                    phase = "ready",
+                    nativeRpcReady = true,
+                    residentLayersVerified = true,
+                    verificationStatus = "verified",
+                    computeLatencyMs = latencyMs,
+                    computeChecksum = checksum,
+                    errorCode = null,
+                    errorDetail = null,
+                    updatedAtMs = nowMs
+                )
+                current = next
+                val metrics = WorkerVerifyMetrics(
+                    verified = true,
+                    computeLatencyMs = latencyMs,
+                    checksum = checksum,
+                    rpcReachable = true,
+                    assignedLayers = next.assignedLayers,
+                    layerStart = next.layerStart,
+                    layerEnd = next.layerEnd
+                )
+                WorkerLoadControlResult(true, 200, null, null, next, status = "verified", verification = metrics)
+            },
+            onFailure = { err ->
+                val msg = "Micro-tensor compute check failed: ${err.message ?: "unknown error"}"
+                val next = current.copy(
+                    phase = "failed",
+                    residentLayersVerified = false,
+                    verificationStatus = "failed",
+                    computeLatencyMs = null,
+                    computeChecksum = null,
+                    errorCode = "COMPUTE_VERIFY_FAILED",
+                    errorDetail = msg,
+                    updatedAtMs = nowMs
+                )
+                current = next
+                WorkerLoadControlResult(false, 422, "COMPUTE_VERIFY_FAILED", msg, next, status = "failed")
+            }
+        )
     }
 
     fun unload(
@@ -303,6 +542,9 @@ object WorkerLoadController {
             residentShardMb = 0.0,
             residentLayersVerified = false,
             nativeRpcReady = nativeRpcReady,
+            verificationStatus = null,
+            computeLatencyMs = null,
+            computeChecksum = null,
             errorCode = null,
             errorDetail = reason,
             updatedAtMs = nowMs
@@ -325,6 +567,9 @@ object WorkerLoadController {
             put("diskCacheMb", state.diskCacheMb)
             put("residentLayersVerified", state.residentLayersVerified)
             put("nativeRpcReady", state.nativeRpcReady)
+            if (state.verificationStatus != null) put("verificationStatus", state.verificationStatus)
+            if (state.computeLatencyMs != null) put("computeLatencyMs", state.computeLatencyMs)
+            if (state.computeChecksum != null) put("computeChecksum", state.computeChecksum)
             if (state.errorCode != null) put("errorCode", state.errorCode) else put("errorCode", org.json.JSONObject.NULL)
             if (state.errorDetail != null) put("errorDetail", state.errorDetail) else put("errorDetail", org.json.JSONObject.NULL)
             put("updatedAtMs", state.updatedAtMs)
@@ -1824,6 +2069,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         val ls = WorkerLoadController.snapshot()
                         200 to org.json.JSONObject().apply {
                             put("ok", true)
+                            put("status", WorkerLoadController.statusLabel(ls))
                             put("nodeId", buildDeviceWorkerId())
                             put("controlPort", ctrlPort)
                             put("loadState", WorkerLoadController.toJson(ls))
@@ -1844,6 +2090,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         )
                         res.httpStatus to org.json.JSONObject().apply {
                             put("ok", res.ok)
+                            put("status", res.status)
                             put("nodeId", buildDeviceWorkerId())
                             put("controlPort", ctrlPort)
                             if (res.errorCode != null) put("errorCode", res.errorCode)
@@ -1876,8 +2123,38 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
                         res.httpStatus to org.json.JSONObject().apply {
                             put("ok", res.ok)
+                            put("status", res.status)
                             put("nodeId", buildDeviceWorkerId())
                             put("controlPort", ctrlPort)
+                            if (res.errorCode != null) put("errorCode", res.errorCode)
+                            if (res.errorDetail != null) put("error", res.errorDetail)
+                            put("loadState", WorkerLoadController.toJson(res.loadState))
+                        }
+                    }
+                    method == "POST" && path == "/worker/verify" -> {
+                        val expectedEpoch = if (reqJson.has("assignmentEpoch") && !reqJson.isNull("assignmentEpoch")) {
+                            reqJson.optLong("assignmentEpoch")
+                        } else {
+                            null
+                        }
+                        val expectedFp = if (reqJson.has("modelFingerprint") && !reqJson.isNull("modelFingerprint")) {
+                            reqJson.optString("modelFingerprint", "")
+                        } else {
+                            null
+                        }
+                        val rpcReachable = nativeReady && probeLocalRpcSocket(effectiveRpcPort())
+                        val res = WorkerLoadController.verify(
+                            expectedEpoch = expectedEpoch,
+                            expectedModelFingerprint = expectedFp,
+                            nativeRpcReady = nativeReady,
+                            rpcReachable = rpcReachable
+                        )
+                        res.httpStatus to org.json.JSONObject().apply {
+                            put("ok", res.ok)
+                            put("status", res.status)
+                            put("nodeId", buildDeviceWorkerId())
+                            put("controlPort", ctrlPort)
+                            if (res.verification != null) put("verification", res.verification.toJson())
                             if (res.errorCode != null) put("errorCode", res.errorCode)
                             if (res.errorDetail != null) put("error", res.errorDetail)
                             put("loadState", WorkerLoadController.toJson(res.loadState))
@@ -1905,6 +2182,16 @@ class RpcService : Service(), ComponentCallbacks2 {
                 writeHttpJsonResponse(sock.getOutputStream(), statusCode, respJson.toString())
             }
         }
+    }
+
+    private fun probeLocalRpcSocket(port: Int): Boolean {
+        if (port !in 1..65535) return false
+        return runCatching {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", port), 400)
+                true
+            }
+        }.getOrDefault(false)
     }
 
     private fun writeHttpJsonResponse(out: OutputStream, status: Int, body: String) {

@@ -107,6 +107,7 @@ import {
   WorkerStatusResponse,
   WorkerUnregisterRequest,
   WorkerUnregisterResponse,
+  WorkerVerificationMetrics,
 } from './src/types/starCluster';
 import {
   classifyNodeAccelerationProfile,
@@ -175,6 +176,8 @@ async function callWorkerControlEndpoint(
 ): Promise<{
   ok: boolean;
   status: number;
+  verifyStatus?: string;
+  verification?: WorkerVerificationMetrics;
   loadState?: WorkerLoadState;
   errorCode?: string;
   error?: string;
@@ -198,6 +201,8 @@ async function callWorkerControlEndpoint(
     });
     const json = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      status?: string;
+      verification?: WorkerVerificationMetrics;
       loadState?: WorkerLoadState;
       errorCode?: string;
       error?: string;
@@ -205,6 +210,8 @@ async function callWorkerControlEndpoint(
     return {
       ok: res.ok && json.ok !== false,
       status: res.status,
+      verifyStatus: typeof json.status === 'string' ? json.status : undefined,
+      verification: json.verification,
       loadState: json.loadState,
       errorCode: json.errorCode,
       error: json.error || (!res.ok ? `HTTP ${res.status}` : undefined),
@@ -3262,6 +3269,22 @@ async function startServer() {
       if (!node) {
         return res.status(404).json({ ok: false, error: `Unknown worker '${id}'` });
       }
+      const formatStatusMeta = (ls: WorkerLoadState) => {
+        const statusLabel =
+          ls.phase === 'ready' && ls.residentLayersVerified
+            ? 'verified'
+            : ls.phase === 'failed'
+              ? 'failed'
+              : 'pending';
+        const verificationStatus =
+          ls.verificationStatus ??
+          (ls.phase === 'ready' && ls.residentLayersVerified
+            ? 'verified'
+            : ls.phase === 'failed'
+              ? 'failed'
+              : 'unverified');
+        return { status: statusLabel, verificationStatus };
+      };
       const ctrlPort = workerControlPorts.get(id) ?? node.controlPort ?? null;
       if (ctrlPort && ctrlPort > 0) {
         const live = await callWorkerControlEndpoint(node.ip, ctrlPort, 'GET', '/worker/status');
@@ -3270,19 +3293,27 @@ async function startServer() {
           if (extNode) {
             extNode.loadState = live.loadState;
           }
+          const meta = formatStatusMeta(live.loadState);
           return res.json({
             ok: true,
+            status: live.verifyStatus ?? meta.status,
+            verificationStatus: meta.verificationStatus,
+            verification: live.verification ?? null,
             nodeId: id,
             controlPort: ctrlPort,
             loadState: live.loadState,
           });
         }
       }
+      const fallbackLs = defaultWorkerLoadState(node);
+      const fallbackMeta = formatStatusMeta(fallbackLs);
       return res.json({
         ok: true,
+        status: fallbackMeta.status,
+        verificationStatus: fallbackMeta.verificationStatus,
         nodeId: id,
         controlPort: ctrlPort,
-        loadState: defaultWorkerLoadState(node),
+        loadState: fallbackLs,
       });
     }
   );
@@ -3849,6 +3880,9 @@ async function startServer() {
         diskCacheMb: 0,
         residentLayersVerified: false,
         nativeRpcReady: alloc.rpcNativeReady ?? true,
+        verificationStatus: 'failed',
+        computeLatencyMs: null,
+        computeChecksum: null,
         errorCode: code,
         errorDetail: detail,
         updatedAtMs: Date.now(),
@@ -3920,6 +3954,41 @@ async function startServer() {
         if (ext) ext.loadState = loadRes.loadState;
       }
 
+      const verifyRes = await callWorkerControlEndpoint(
+        alloc.ip,
+        ctrlPort,
+        'POST',
+        '/worker/verify',
+        ctrlReq,
+        10000
+      );
+      if (verifyRes.loadState) {
+        workerLoadStates.set(alloc.nodeId, verifyRes.loadState);
+        const ext = externalRegisteredWorkers.get(alloc.nodeId);
+        if (ext) ext.loadState = verifyRes.loadState;
+      }
+      const verifyPassed =
+        verifyRes.ok &&
+        verifyRes.verifyStatus === 'verified' &&
+        Boolean(verifyRes.loadState?.residentLayersVerified) &&
+        verifyRes.loadState?.phase === 'ready';
+      if (!verifyPassed) {
+        const msg =
+          verifyRes.error ||
+          `/worker/verify did not report status="verified" for worker ${alloc.nodeId}`;
+        setFailedLoadState(
+          alloc,
+          verifyRes.errorCode || 'VERIFY_FAILED',
+          msg,
+          verifyRes.loadState
+        );
+        workerFailure = {
+          nodeId: alloc.nodeId,
+          reason: `Worker ${alloc.nodeId} compute verify failed: ${msg}`,
+        };
+        break;
+      }
+
       const statusRes = await callWorkerControlEndpoint(
         alloc.ip,
         ctrlPort,
@@ -3939,6 +4008,7 @@ async function startServer() {
         Boolean(ls) &&
         ls?.phase === 'ready' &&
         ls.residentLayersVerified &&
+        (!statusRes.verifyStatus || statusRes.verifyStatus === 'verified') &&
         ls.assignmentEpoch === epoch &&
         ls.modelFingerprint === (previewPlan.modelFingerprint ?? '');
       if (!verified) {

@@ -543,11 +543,15 @@ describe('clusterd canonical HTTP API', () => {
     interface ControlLog {
       prepareCalls: number;
       loadCalls: number;
+      verifyCalls: number;
       statusCalls: number;
       unloadReasons: string[];
     }
 
-    const startControlledWorker = async (failLoad: () => boolean) => {
+    const startControlledWorker = async (
+      failLoad: () => boolean,
+      failVerify: () => boolean = () => false
+    ) => {
       const rpcSockets = new Set<net.Socket>();
       const rpcServer = net.createServer((socket) => {
         rpcSockets.add(socket);
@@ -584,7 +588,13 @@ describe('clusterd canonical HTTP API', () => {
         });
       });
 
-      const log: ControlLog = { prepareCalls: 0, loadCalls: 0, statusCalls: 0, unloadReasons: [] };
+      const log: ControlLog = {
+        prepareCalls: 0,
+        loadCalls: 0,
+        verifyCalls: 0,
+        statusCalls: 0,
+        unloadReasons: [],
+      };
       let loadState = {
         assignmentEpoch: 0,
         modelFingerprint: '',
@@ -598,6 +608,9 @@ describe('clusterd canonical HTTP API', () => {
         diskCacheMb: 0,
         residentLayersVerified: false,
         nativeRpcReady: true,
+        verificationStatus: null as string | null,
+        computeLatencyMs: null as number | null,
+        computeChecksum: null as string | null,
         errorCode: null as string | null,
         errorDetail: null as string | null,
         updatedAtMs: Date.now(),
@@ -625,6 +638,9 @@ describe('clusterd canonical HTTP API', () => {
               diskCacheMb: 0,
               residentLayersVerified: false,
               nativeRpcReady: true,
+              verificationStatus: 'unverified',
+              computeLatencyMs: null,
+              computeChecksum: null,
               errorCode: null,
               errorDetail: null,
               updatedAtMs: Date.now(),
@@ -639,6 +655,9 @@ describe('clusterd canonical HTTP API', () => {
                 ...loadState,
                 phase: 'failed',
                 residentLayersVerified: false,
+                verificationStatus: 'failed',
+                computeLatencyMs: null,
+                computeChecksum: null,
                 errorCode: 'SYNTHETIC_OOM',
                 errorDetail: 'Simulated shard load failure',
                 updatedAtMs: Date.now(),
@@ -647,6 +666,7 @@ describe('clusterd canonical HTTP API', () => {
               res.end(
                 JSON.stringify({
                   ok: false,
+                  status: 'failed',
                   error: 'Simulated shard load failure',
                   errorCode: 'SYNTHETIC_OOM',
                   loadState,
@@ -656,18 +676,82 @@ describe('clusterd canonical HTTP API', () => {
             }
             loadState = {
               ...loadState,
-              phase: 'ready',
+              phase: 'verifying',
               residentShardMb: Math.round(body.expectedMb || 256),
               diskCacheMb: Math.round(body.expectedMb || 256),
-              residentLayersVerified: true,
+              residentLayersVerified: false,
+              verificationStatus: 'unverified',
+              computeLatencyMs: null,
+              computeChecksum: null,
               updatedAtMs: Date.now(),
             };
-            res.end(JSON.stringify({ ok: true, loadState }));
+            res.end(JSON.stringify({ ok: true, status: 'pending', loadState }));
+            return;
+          }
+          if (req.method === 'POST' && req.url === '/worker/verify') {
+            log.verifyCalls += 1;
+            if (failVerify()) {
+              loadState = {
+                ...loadState,
+                phase: 'failed',
+                residentLayersVerified: false,
+                verificationStatus: 'failed',
+                computeLatencyMs: null,
+                computeChecksum: null,
+                errorCode: 'RPC_SOCKET_UNREACHABLE',
+                errorDetail: 'Simulated compute/RPC verification failure',
+                updatedAtMs: Date.now(),
+              };
+              res.statusCode = 503;
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  status: 'failed',
+                  error: 'Simulated compute/RPC verification failure',
+                  errorCode: 'RPC_SOCKET_UNREACHABLE',
+                  loadState,
+                })
+              );
+              return;
+            }
+            loadState = {
+              ...loadState,
+              phase: 'ready',
+              residentLayersVerified: true,
+              verificationStatus: 'verified',
+              computeLatencyMs: 1.42,
+              computeChecksum: 'deadbeef0000cafe',
+              errorCode: null,
+              errorDetail: null,
+              updatedAtMs: Date.now(),
+            };
+            res.end(
+              JSON.stringify({
+                ok: true,
+                status: 'verified',
+                verification: {
+                  verified: true,
+                  computeLatencyMs: 1.42,
+                  checksum: 'deadbeef0000cafe',
+                  rpcReachable: true,
+                  assignedLayers: loadState.assignedLayers,
+                  layerStart: loadState.layerStart,
+                  layerEnd: loadState.layerEnd,
+                },
+                loadState,
+              })
+            );
             return;
           }
           if (req.method === 'GET' && req.url === '/worker/status') {
             log.statusCalls += 1;
-            res.end(JSON.stringify({ ok: true, loadState }));
+            const status =
+              loadState.phase === 'ready' && loadState.residentLayersVerified
+                ? 'verified'
+                : loadState.phase === 'failed'
+                  ? 'failed'
+                  : 'pending';
+            res.end(JSON.stringify({ ok: true, status, loadState }));
             return;
           }
           if (req.method === 'POST' && req.url === '/worker/unload') {
@@ -678,6 +762,9 @@ describe('clusterd canonical HTTP API', () => {
               assignedLayers: 0,
               residentShardMb: 0,
               residentLayersVerified: false,
+              verificationStatus: null,
+              computeLatencyMs: null,
+              computeChecksum: null,
               updatedAtMs: Date.now(),
             };
             res.end(JSON.stringify({ ok: true, loadState }));
@@ -708,8 +795,9 @@ describe('clusterd canonical HTTP API', () => {
     };
 
     let failB = false;
-    const workerA = await startControlledWorker(() => false);
-    const workerB = await startControlledWorker(() => failB);
+    let failVerifyB = false;
+    const workerA = await startControlledWorker(() => false, () => false);
+    const workerB = await startControlledWorker(() => failB, () => failVerifyB);
 
     try {
       for (const [id, worker, totalRamMb, availableRamMb] of [
@@ -794,13 +882,68 @@ describe('clusterd canonical HTTP API', () => {
       assert.equal(happyRes.status, 200, `Expected 200, got ${happyRes.status}: ${JSON.stringify(happyBody)}`);
       assert.equal(happyBody.ok, true);
       assert.equal(happyBody.degradedFallback, false);
-      assert.ok(workerA.log.prepareCalls >= 1 && workerA.log.loadCalls >= 1 && workerA.log.statusCalls >= 1);
-      assert.ok(workerB.log.prepareCalls >= 1 && workerB.log.loadCalls >= 1 && workerB.log.statusCalls >= 1);
+      assert.ok(
+        workerA.log.prepareCalls >= 1 &&
+          workerA.log.loadCalls >= 1 &&
+          workerA.log.verifyCalls >= 1 &&
+          workerA.log.statusCalls >= 1
+      );
+      assert.ok(
+        workerB.log.prepareCalls >= 1 &&
+          workerB.log.loadCalls >= 1 &&
+          workerB.log.verifyCalls >= 1 &&
+          workerB.log.statusCalls >= 1
+      );
 
       const statusRes = await (await fetch(`${isolated.baseUrl}/api/cluster/workers/txn-worker-a/status`)).json();
       assert.equal(statusRes.ok, true);
+      assert.equal(statusRes.status, 'verified');
+      assert.equal(statusRes.verificationStatus, 'verified');
       assert.equal(statusRes.loadState?.residentLayersVerified, true);
+      assert.equal(statusRes.loadState?.verificationStatus, 'verified');
+      assert.equal(statusRes.loadState?.computeChecksum, 'deadbeef0000cafe');
       assert.equal(statusRes.loadState?.phase, 'ready');
+
+      // Simulate worker B failing /worker/verify -> worker A must roll back via /worker/unload
+      failVerifyB = true;
+      const verifyFailRes = await fetch(`${isolated.baseUrl}/api/engine/reload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: syntheticModel,
+          tuningConfig: {
+            contextLength: 2048,
+            manualTensorSplit: '40,30,30',
+          },
+        }),
+      });
+      const verifyFailBody = await verifyFailRes.json();
+      assert.equal(verifyFailRes.status, 200);
+      assert.equal(verifyFailBody.ok, true);
+      assert.equal(verifyFailBody.degradedFallback, true);
+      assert.equal(verifyFailBody.rolledBack, true);
+      assert.ok(
+        workerA.log.unloadReasons.includes('reload_rollback'),
+        `Expected reload_rollback on verify failure, got ${JSON.stringify(workerA.log.unloadReasons)}`
+      );
+      failVerifyB = false;
+
+      // Recover distributed cluster cleanly before testing /worker/load failure rollback
+      const recoverRes = await fetch(`${isolated.baseUrl}/api/engine/reload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: syntheticModel,
+          tuningConfig: {
+            contextLength: 2048,
+            manualTensorSplit: '40,30,30',
+          },
+        }),
+      });
+      const recoverBody = await recoverRes.json();
+      assert.equal(recoverRes.status, 200);
+      assert.equal(recoverBody.ok, true);
+      assert.equal(recoverBody.degradedFallback, false);
 
       // Now simulate worker B failing /worker/load -> worker A must be rolled back via /worker/unload
       failB = true;
@@ -823,8 +966,8 @@ describe('clusterd canonical HTTP API', () => {
       assert.equal(failBody.snapshot?.plan?.fitVerdict, 'Degraded Fallback');
       assert.equal(failBody.snapshot?.plan?.degradedFallback, true);
       assert.ok(
-        workerA.log.unloadReasons.includes('reload_rollback'),
-        `Expected reload_rollback unload on worker A, got ${JSON.stringify(workerA.log.unloadReasons)}`
+        workerA.log.unloadReasons.filter((r) => r === 'reload_rollback').length >= 2,
+        `Expected >= 2 reload_rollback unloads on worker A, got A=${JSON.stringify(workerA.log)} B=${JSON.stringify(workerB.log)} verifyReason=${JSON.stringify(verifyFailBody.degradedReason)} loadReason=${JSON.stringify(failBody.degradedReason)}`
       );
 
       const histRec = await fetch(`${isolated.baseUrl}/api/history/record`, {
