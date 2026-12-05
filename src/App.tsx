@@ -914,6 +914,9 @@ export function App() {
       }).length
     : plannedWorkerCount;
   const totalConnectedWorkers = connectedWorkers.length;
+  const verifyingWorkerCount = connectedWorkers.filter(
+    (w) => w.loadState?.phase === 'verifying'
+  ).length;
   const isClusterView = activeTab === 'cluster' || activeTab === 'visualizer';
 
   const selectPrimaryNav = (id: 'chat' | 'cluster' | 'models' | 'connect' | 'settings') => {
@@ -1004,7 +1007,14 @@ export function App() {
               <div className="flex items-center justify-between text-[var(--text-muted)]">
                 <span>Workers</span>
                 <span className="font-mono-num text-[var(--text-primary)]">
-                  {totalConnectedWorkers} ({shardedWorkerCount} active)
+                  {totalConnectedWorkers} ({shardedWorkerCount} active
+                  {verifyingWorkerCount > 0 ? (
+                    <span className="text-amber-500 dark:text-amber-400">
+                      {' '}
+                      · {verifyingWorkerCount} verifying
+                    </span>
+                  ) : null}
+                  )
                 </span>
               </div>
             </div>
@@ -1049,10 +1059,16 @@ export function App() {
               className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)] text-xs font-mono-num transition-colors"
               title="View cluster topology & worker memory"
             >
-              <Activity className={`w-3.5 h-3.5 ${totalConnectedWorkers > 0 ? 'text-emerald-500' : 'text-[var(--text-muted)]'}`} />
+              <Activity className={`w-3.5 h-3.5 ${verifyingWorkerCount > 0 ? 'text-amber-500' : totalConnectedWorkers > 0 ? 'text-emerald-500' : 'text-[var(--text-muted)]'}`} />
               <span>
                 {totalConnectedWorkers} {totalConnectedWorkers === 1 ? 'worker' : 'workers'}
                 {totalConnectedWorkers > 0 ? ` · ${shardedWorkerCount} sharded` : ''}
+                {verifyingWorkerCount > 0 ? (
+                  <span className="text-amber-500 dark:text-amber-400">
+                    {' '}
+                    · {verifyingWorkerCount} verifying
+                  </span>
+                ) : null}
               </span>
             </button>
 
@@ -1196,6 +1212,12 @@ export function App() {
                 </div>
                 <span className="text-xs font-mono-num text-[var(--text-muted)]">
                   {totalConnectedWorkers} connected · {shardedWorkerCount} active in plan
+                  {verifyingWorkerCount > 0 ? (
+                    <span className="text-amber-500 dark:text-amber-400">
+                      {' '}
+                      · {verifyingWorkerCount} verifying
+                    </span>
+                  ) : null}
                 </span>
               </div>
 

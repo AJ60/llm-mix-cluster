@@ -1453,6 +1453,9 @@ class RpcServiceWorkerTest {
         assertFalse(loaded.loadState.residentLayersVerified)
         assertEquals("unverified", loaded.loadState.verificationStatus)
         assertEquals("pending", WorkerLoadController.statusLabel(loaded.loadState))
+        RpcService.syncWorkerVerificationTelemetry(loaded.loadState)
+        assertEquals("verifying", RpcService.telemetry.value.workerLoadPhase)
+        assertEquals("unverified", RpcService.telemetry.value.workerVerificationStatus)
 
         val verified = WorkerLoadController.verify(
             expectedEpoch = 3L,
@@ -1468,6 +1471,44 @@ class RpcServiceWorkerTest {
         assertEquals("verified", WorkerLoadController.statusLabel(verified.loadState))
         assertTrue((verified.verification?.computeLatencyMs ?: 0.0) > 0.0)
         assertEquals(16, verified.verification?.checksum?.length)
+        RpcService.syncWorkerVerificationTelemetry(verified.loadState)
+        assertEquals("ready", RpcService.telemetry.value.workerLoadPhase)
+        assertEquals("verified", RpcService.telemetry.value.workerVerificationStatus)
+
+        // Heartbeat drop-out of native RPC revokes ready status immediately
+        val droppedRpc = WorkerLoadController.recordDiskManifest(
+            modelId = "qwen-70b",
+            layerStart = 0,
+            layerEnd = 7,
+            diskCacheMb = 512.0,
+            nativeRpcReady = false
+        )
+        assertEquals("failed", droppedRpc.phase)
+        assertFalse(droppedRpc.residentLayersVerified)
+        assertEquals("failed", droppedRpc.verificationStatus)
+        RpcService.syncWorkerVerificationTelemetry(droppedRpc)
+        assertEquals("failed", RpcService.telemetry.value.workerLoadPhase)
+        assertEquals("failed", RpcService.telemetry.value.workerVerificationStatus)
+
+        // Reload and re-verify before testing error guards
+        WorkerLoadController.load(
+            assignmentEpoch = 3L,
+            modelFingerprint = "fp-a",
+            engineFingerprint = "eng-1",
+            modelId = "qwen-70b",
+            layerStart = 0,
+            layerEnd = 7,
+            assignedLayers = 8,
+            expectedMb = 1200.0,
+            safeCapMb = 2400.0,
+            nativeRpcReady = true
+        )
+        WorkerLoadController.verify(
+            expectedEpoch = 3L,
+            expectedModelFingerprint = "fp-a",
+            nativeRpcReady = true,
+            rpcReachable = true
+        )
 
         val badEpoch = WorkerLoadController.verify(
             expectedEpoch = 99L,

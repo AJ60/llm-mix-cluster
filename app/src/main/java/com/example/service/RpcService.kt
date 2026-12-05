@@ -174,12 +174,42 @@ object WorkerLoadController {
         nativeRpcReady: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ): WorkerLoadStateSnapshot = synchronized(lock) {
-        val verified = nativeRpcReady && current.residentLayersVerified && current.residentShardMb > 0.0
+        val verified = nativeRpcReady &&
+            current.residentLayersVerified &&
+            current.residentShardMb > 0.0 &&
+            current.verificationStatus == "verified"
+        val nextPhase = when {
+            !nativeRpcReady && (current.phase == "ready" || current.phase == "verifying") -> "failed"
+            current.phase == "ready" && !verified -> "verifying"
+            else -> current.phase
+        }
+        val nextVerificationStatus = when {
+            !nativeRpcReady && (current.phase == "ready" || current.phase == "verifying") -> "failed"
+            verified && nextPhase == "ready" -> "verified"
+            current.phase == "failed" -> "failed"
+            else -> "unverified"
+        }
+        val nextErrorCode = if (!nativeRpcReady && (current.phase == "ready" || current.phase == "verifying")) {
+            current.errorCode ?: "NATIVE_RPC_UNAVAILABLE"
+        } else {
+            current.errorCode
+        }
+        val nextErrorDetail = if (!nativeRpcReady && (current.phase == "ready" || current.phase == "verifying")) {
+            current.errorDetail ?: "Native RPC worker process became unavailable"
+        } else {
+            current.errorDetail
+        }
         current = current.copy(
             modelId = if (current.modelId.isBlank()) modelId else current.modelId,
+            phase = nextPhase,
             diskCacheMb = max(0.0, diskCacheMb),
             nativeRpcReady = nativeRpcReady,
-            residentLayersVerified = verified,
+            residentLayersVerified = verified && nextPhase == "ready",
+            verificationStatus = nextVerificationStatus,
+            computeLatencyMs = if (verified && nextPhase == "ready") current.computeLatencyMs else null,
+            computeChecksum = if (verified && nextPhase == "ready") current.computeChecksum else null,
+            errorCode = nextErrorCode,
+            errorDetail = nextErrorDetail,
             updatedAtMs = nowMs
         )
         current
@@ -853,7 +883,10 @@ data class DeviceTelemetryState(
     val masterThreadCap: Int = 0,
     val loadBalancerReason: String = "Nominal",
     val eventLogs: List<String> = emptyList(),
-    val workerId: String = ""
+    val workerId: String = "",
+    val workerLoadPhase: String = "idle",
+    val workerVerificationStatus: String = "unverified",
+    val workerVerifiedLatencyMs: Double? = null
 )
 
 class RpcService : Service(), ComponentCallbacks2 {
@@ -1128,6 +1161,26 @@ class RpcService : Service(), ComponentCallbacks2 {
                         layersShedCount = if (clampedLayers == 0 && state.shouldShedLayers) state.layersShedCount else 0
                     )
                 }
+            }
+        }
+
+        fun syncWorkerVerificationTelemetry(ls: WorkerLoadStateSnapshot) {
+            val resolvedVerificationStatus = ls.verificationStatus ?: when {
+                ls.phase == "ready" && ls.residentLayersVerified -> "verified"
+                ls.phase == "failed" -> "failed"
+                else -> "unverified"
+            }
+            _telemetry.update { state ->
+                val clearLayers = ls.phase == "idle" || ls.phase == "failed"
+                state.copy(
+                    workerLoadPhase = ls.phase,
+                    workerVerificationStatus = resolvedVerificationStatus,
+                    workerVerifiedLatencyMs = ls.computeLatencyMs,
+                    activeLayersAssigned = if (clearLayers) 0 else state.activeLayersAssigned,
+                    assignedLayerStart = if (clearLayers) -1 else state.assignedLayerStart,
+                    assignedLayerEnd = if (clearLayers) -1 else state.assignedLayerEnd,
+                    assignedRamMb = if (clearLayers) 0L else state.assignedRamMb
+                )
             }
         }
 
@@ -2088,6 +2141,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             safeCapMb = safeCapMb,
                             diskCacheMb = diskMb
                         )
+                        syncWorkerVerificationTelemetry(res.loadState)
                         res.httpStatus to org.json.JSONObject().apply {
                             put("ok", res.ok)
                             put("status", res.status)
@@ -2120,7 +2174,14 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 allocatedMb = res.loadState.residentShardMb.toLong()
                             )
                             lastAppliedAssignmentEpoch = res.loadState.assignmentEpoch
+                            appendLog(
+                                "Shard loaded (${res.loadState.assignedLayers}L ${res.loadState.layerStart}-${res.loadState.layerEnd}) — verifying compute & RPC"
+                            )
+                        } else {
+                            appendLog("Worker load rejected (${res.errorCode}): ${res.errorDetail}")
                         }
+                        syncWorkerVerificationTelemetry(res.loadState)
+                        updateNotification()
                         res.httpStatus to org.json.JSONObject().apply {
                             put("ok", res.ok)
                             put("status", res.status)
@@ -2149,6 +2210,16 @@ class RpcService : Service(), ComponentCallbacks2 {
                             nativeRpcReady = nativeReady,
                             rpcReachable = rpcReachable
                         )
+                        if (!res.ok) {
+                            syncAssignedLayersFromMaster(layers = 0, layerStart = -1, layerEnd = -1, allocatedMb = 0L)
+                            appendLog("Compute verification failed (${res.errorCode}): ${res.errorDetail}")
+                        } else {
+                            appendLog(
+                                "Compute & RPC verified (${res.verification?.computeLatencyMs} ms, checksum=${res.verification?.checksum})"
+                            )
+                        }
+                        syncWorkerVerificationTelemetry(res.loadState)
+                        updateNotification()
                         res.httpStatus to org.json.JSONObject().apply {
                             put("ok", res.ok)
                             put("status", res.status)
@@ -2165,6 +2236,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                         val ls = WorkerLoadController.unload(reason = reason, nativeRpcReady = nativeReady)
                         lastResidency = null
                         syncAssignedLayersFromMaster(layers = 0, layerStart = -1, layerEnd = -1, allocatedMb = 0L)
+                        syncWorkerVerificationTelemetry(ls)
+                        updateNotification()
                         200 to org.json.JSONObject().apply {
                             put("ok", true)
                             put("nodeId", buildDeviceWorkerId())
@@ -3581,6 +3654,18 @@ class RpcService : Service(), ComponentCallbacks2 {
                         diskCacheMb = diskMb,
                         nativeRpcReady = nativeRpcOpcodeReady
                     )
+                    syncWorkerVerificationTelemetry(curLs)
+                    put("workerLoadPhase", curLs.phase)
+                    put(
+                        "verificationStatus",
+                        curLs.verificationStatus ?: if (curLs.phase == "ready" && curLs.residentLayersVerified) {
+                            "verified"
+                        } else if (curLs.phase == "failed") {
+                            "failed"
+                        } else {
+                            "unverified"
+                        }
+                    )
                     put("loadState", WorkerLoadController.toJson(curLs))
                     lastResidency?.let { residency ->
                         put("cachedLayerStart", residency.layerStart)
@@ -3804,6 +3889,12 @@ class RpcService : Service(), ComponentCallbacks2 {
             it.copy(
                 workerState = WorkerRunState.STOPPED,
                 activeLayersAssigned = 0,
+                assignedLayerStart = -1,
+                assignedLayerEnd = -1,
+                assignedRamMb = 0L,
+                workerLoadPhase = "idle",
+                workerVerificationStatus = "unverified",
+                workerVerifiedLatencyMs = null,
                 availableRamMb = freshMem.availableMb,
                 safeCapMb = freshMem.safeCapMb,
                 swapTotalMb = freshMem.swapTotalMb,
@@ -3875,7 +3966,15 @@ class RpcService : Service(), ComponentCallbacks2 {
     private fun updateNotification() {
         val snap = _telemetry.value
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val text = "SafeCap: ${snap.safeCapMb}MB (<=50%) • ${snap.bigCoreCount} Big Cores • ${"%.1f".format(snap.temperatureCelsius)}°C"
+        val phaseLabel = when (snap.workerLoadPhase) {
+            "verifying" -> "Verifying compute"
+            "ready" -> "Verified (${snap.activeLayersAssigned}L)"
+            "failed" -> "Verify failed"
+            "preparing", "loading" -> "Preparing shard"
+            else -> null
+        }
+        val suffix = phaseLabel?.let { " • $it" } ?: ""
+        val text = "SafeCap: ${snap.safeCapMb}MB (<=50%) • ${snap.bigCoreCount} Big Cores • ${"%.1f".format(snap.temperatureCelsius)}°C$suffix"
         nm.notify(NOTIFICATION_ID, buildForegroundNotification(text))
     }
 

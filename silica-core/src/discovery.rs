@@ -473,6 +473,25 @@ impl WorkerRegistry {
                 .get(worker_id)
                 .and_then(|rec| rec.node.load_state.clone());
         }
+        if let Some(ref mut ls) = stored_node.load_state {
+            if !stored_node.native_rpc_ready {
+                ls.native_rpc_ready = false;
+                ls.resident_layers_verified = false;
+                if ls.phase == crate::planner::WorkerLoadPhase::Ready
+                    || ls.phase == crate::planner::WorkerLoadPhase::Verifying
+                {
+                    ls.phase = crate::planner::WorkerLoadPhase::Failed;
+                    ls.verification_status = Some("failed".to_string());
+                }
+            } else if ls.phase == crate::planner::WorkerLoadPhase::Ready
+                && (!ls.resident_layers_verified
+                    || ls.verification_status.as_deref() != Some("verified"))
+            {
+                ls.phase = crate::planner::WorkerLoadPhase::Verifying;
+                ls.resident_layers_verified = false;
+                ls.verification_status = Some("unverified".to_string());
+            }
+        }
         map.insert(
             worker_id.to_string(),
             VerifiedWorkerRecord {

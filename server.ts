@@ -3270,15 +3270,18 @@ async function startServer() {
         return res.status(404).json({ ok: false, error: `Unknown worker '${id}'` });
       }
       const formatStatusMeta = (ls: WorkerLoadState) => {
-        const statusLabel =
-          ls.phase === 'ready' && ls.residentLayersVerified
-            ? 'verified'
-            : ls.phase === 'failed'
-              ? 'failed'
-              : 'pending';
+        const isReady =
+          ls.phase === 'ready' &&
+          ls.residentLayersVerified &&
+          ls.verificationStatus === 'verified';
+        const statusLabel = isReady
+          ? 'verified'
+          : ls.phase === 'failed'
+            ? 'failed'
+            : 'pending';
         const verificationStatus =
           ls.verificationStatus ??
-          (ls.phase === 'ready' && ls.residentLayersVerified
+          (isReady
             ? 'verified'
             : ls.phase === 'failed'
               ? 'failed'
@@ -3949,9 +3952,20 @@ async function startServer() {
         break;
       }
       if (loadRes.loadState) {
-        workerLoadStates.set(alloc.nodeId, loadRes.loadState);
+        const normalizedLoadState: WorkerLoadState =
+          loadRes.loadState.phase === 'ready' ||
+          loadRes.loadState.residentLayersVerified ||
+          loadRes.loadState.verificationStatus === 'verified'
+            ? {
+                ...loadRes.loadState,
+                phase: 'verifying',
+                residentLayersVerified: false,
+                verificationStatus: 'unverified',
+              }
+            : loadRes.loadState;
+        workerLoadStates.set(alloc.nodeId, normalizedLoadState);
         const ext = externalRegisteredWorkers.get(alloc.nodeId);
-        if (ext) ext.loadState = loadRes.loadState;
+        if (ext) ext.loadState = normalizedLoadState;
       }
 
       const verifyRes = await callWorkerControlEndpoint(
@@ -3971,7 +3985,8 @@ async function startServer() {
         verifyRes.ok &&
         verifyRes.verifyStatus === 'verified' &&
         Boolean(verifyRes.loadState?.residentLayersVerified) &&
-        verifyRes.loadState?.phase === 'ready';
+        verifyRes.loadState?.phase === 'ready' &&
+        verifyRes.loadState?.verificationStatus === 'verified';
       if (!verifyPassed) {
         const msg =
           verifyRes.error ||
@@ -4008,6 +4023,7 @@ async function startServer() {
         Boolean(ls) &&
         ls?.phase === 'ready' &&
         ls.residentLayersVerified &&
+        ls.verificationStatus === 'verified' &&
         (!statusRes.verifyStatus || statusRes.verifyStatus === 'verified') &&
         ls.assignmentEpoch === epoch &&
         ls.modelFingerprint === (previewPlan.modelFingerprint ?? '');

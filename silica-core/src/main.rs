@@ -544,9 +544,8 @@ async fn worker_status_handler(
     } else {
         worker.load_state.clone().unwrap_or_default()
     };
-    let status_label = if load_state.phase == planner::WorkerLoadPhase::Ready
-        && load_state.resident_layers_verified
-    {
+    let ready = is_worker_load_ready(&load_state);
+    let status_label = if ready {
         "verified"
     } else if load_state.phase == planner::WorkerLoadPhase::Failed {
         "failed"
@@ -557,9 +556,7 @@ async fn worker_status_handler(
         .verification_status
         .clone()
         .unwrap_or_else(|| {
-            if load_state.phase == planner::WorkerLoadPhase::Ready
-                && load_state.resident_layers_verified
-            {
+            if ready {
                 "verified".to_string()
             } else if load_state.phase == planner::WorkerLoadPhase::Failed {
                 "failed".to_string()
@@ -579,6 +576,12 @@ async fn worker_status_handler(
         })),
     )
         .into_response()
+}
+
+fn is_worker_load_ready(ls: &planner::WorkerLoadState) -> bool {
+    ls.phase == planner::WorkerLoadPhase::Ready
+        && ls.resident_layers_verified
+        && ls.verification_status.as_deref() == Some("verified")
 }
 
 async fn inspect_gguf_handler(
@@ -678,11 +681,21 @@ async fn post_worker_control(
             .unwrap_or_else(|| format!("{} returned HTTP {}", endpoint, status));
         return Err((err_code, err_msg, load_state));
     }
+    let load_state = load_state.map(|mut ls| {
+        if endpoint == "/worker/load"
+            && (ls.phase == planner::WorkerLoadPhase::Ready
+                || ls.resident_layers_verified
+                || ls.verification_status.as_deref() == Some("verified"))
+        {
+            ls.phase = planner::WorkerLoadPhase::Verifying;
+            ls.resident_layers_verified = false;
+            ls.verification_status = Some("unverified".to_string());
+        }
+        ls
+    });
     if endpoint == "/worker/verify" {
         let verified_status = json.get("status").and_then(|v| v.as_str());
-        let verified_flag = load_state
-            .as_ref()
-            .is_some_and(|ls| ls.resident_layers_verified && ls.phase == planner::WorkerLoadPhase::Ready);
+        let verified_flag = load_state.as_ref().is_some_and(is_worker_load_ready);
         if verified_status != Some("verified") || !verified_flag {
             let err_msg = json
                 .get("error")
@@ -1134,6 +1147,7 @@ async fn execute_transactional_reload(
         match load_res {
             Ok(ls) => {
                 state.registry.set_worker_load_state(&node.node_id, ls).await;
+                invalidate_snapshot_cache(&state).await;
             }
             Err((code, msg, maybe_ls)) => {
                 let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
@@ -1157,10 +1171,23 @@ async fn execute_transactional_reload(
                     updated_at_ms: 0,
                 });
                 state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                invalidate_snapshot_cache(&state).await;
                 worker_failure = Some((node.node_id.clone(), format!("Worker {} load failed: {}", node.node_id, msg)));
                 break;
             }
         }
+
+        report_reload_progress(
+            &state,
+            None,
+            "verifying",
+            60,
+            &format!(
+                "Verifying compute residency & RPC reachability on {}",
+                node.node_id
+            ),
+        )
+        .await;
 
         let verify_res = post_worker_control(
             &state,
@@ -1174,6 +1201,7 @@ async fn execute_transactional_reload(
         match verify_res {
             Ok(ls) => {
                 state.registry.set_worker_load_state(&node.node_id, ls).await;
+                invalidate_snapshot_cache(&state).await;
             }
             Err((code, msg, maybe_ls)) => {
                 let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
@@ -1197,6 +1225,7 @@ async fn execute_transactional_reload(
                     updated_at_ms: 0,
                 });
                 state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                invalidate_snapshot_cache(&state).await;
                 worker_failure = Some((
                     node.node_id.clone(),
                     format!("Worker {} compute verify failed: {}", node.node_id, msg),
@@ -1207,13 +1236,13 @@ async fn execute_transactional_reload(
 
         let verified_ls = query_worker_control_status(&state, node).await;
         let valid = verified_ls.as_ref().is_some_and(|ls| {
-            ls.phase == planner::WorkerLoadPhase::Ready
-                && ls.resident_layers_verified
+            is_worker_load_ready(ls)
                 && ls.assignment_epoch == epoch
                 && ls.model_fingerprint == plan.model_fingerprint
         });
         if let Some(ls) = verified_ls {
             state.registry.set_worker_load_state(&node.node_id, ls).await;
+            invalidate_snapshot_cache(&state).await;
         }
         if !valid {
             worker_failure = Some((
@@ -4251,5 +4280,32 @@ mod tests {
         assert_eq!(payload["layerEnd"], 27);
         assert_eq!(payload["allocatedMb"], 1400.0);
         assert!(payload["recommendedConfig"].is_object());
+    }
+
+    #[test]
+    fn worker_load_ready_gate_requires_verify_completion() {
+        let verifying = planner::WorkerLoadState {
+            phase: planner::WorkerLoadPhase::Verifying,
+            resident_layers_verified: false,
+            verification_status: Some("unverified".to_string()),
+            ..Default::default()
+        };
+        assert!(!is_worker_load_ready(&verifying));
+
+        let unverified_ready = planner::WorkerLoadState {
+            phase: planner::WorkerLoadPhase::Ready,
+            resident_layers_verified: true,
+            verification_status: Some("unverified".to_string()),
+            ..Default::default()
+        };
+        assert!(!is_worker_load_ready(&unverified_ready));
+
+        let verified_ready = planner::WorkerLoadState {
+            phase: planner::WorkerLoadPhase::Ready,
+            resident_layers_verified: true,
+            verification_status: Some("verified".to_string()),
+            ..Default::default()
+        };
+        assert!(is_worker_load_ready(&verified_ready));
     }
 }
