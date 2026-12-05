@@ -375,9 +375,9 @@ fn build_register_worker_payload(
         .and_then(|p| p.get("nodes"))
         .and_then(|n| n.as_array())
         .and_then(|nodes| {
-            nodes.iter().find(|n| {
-                n.get("nodeId").and_then(|v| v.as_str()) == Some(node.node_id.as_str())
-            })
+            nodes
+                .iter()
+                .find(|n| n.get("nodeId").and_then(|v| v.as_str()) == Some(node.node_id.as_str()))
         });
     let allocated_layers = assigned
         .and_then(|n| n.get("allocatedLayers"))
