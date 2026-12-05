@@ -20,8 +20,8 @@ android {
     versionCode = 1
     versionName = "1.0"
 
-    val silicaWithVulkan = (project.findProperty("silicaWithVulkan") as String?)?.toBoolean() ?: true
-    val silicaWithGgml = ((project.findProperty("silicaWithGgml") as String?)?.toBoolean() ?: true) || silicaWithVulkan
+    val silicaWithVulkan = (project.findProperty("silicaWithVulkan") as String?)?.toBoolean() ?: false
+    val silicaWithGgml = (project.findProperty("silicaWithGgml") as String?)?.toBoolean() ?: true
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
 
