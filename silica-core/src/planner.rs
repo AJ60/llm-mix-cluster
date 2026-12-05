@@ -3033,7 +3033,7 @@ mod tests {
         samsung.vram_free_mb = 3100.0;
 
         let (ram_cap, vram_cap, _) = compute_safe_caps(&samsung);
-        let expected_total = (3100.0 * 0.80 - 256.0).min(7299.0 * 0.50);
+        let expected_total = (3100.0_f64 * 0.80 - 256.0).min(7299.0 * 0.50);
         assert!(vram_cap > 0.0);
         assert!(
             (ram_cap + vram_cap - expected_total).abs() < 1e-6,

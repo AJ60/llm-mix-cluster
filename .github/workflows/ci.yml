@@ -66,8 +66,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --manifest-path silica-core/Cargo.toml --all-targets
 
-      - name: Verify v10 protocol vectors (Python)
-        run: python3 -m unittest tests.test_protocol_vectors -v
+      - name: Verify v10 protocol vectors and loopback proxy bypass (Python)
+        run: python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass -v
 
       - name: Build release clusterd binary & run Rust tests
         working-directory: silica-core
@@ -93,11 +93,44 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "ndk;26.1.10909125" "cmake;3.22.1"
 
+      - name: Resolve latest LunarG Vulkan SDK version
+        id: vulkan_ver
+        run: |
+          VER=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt | tr -d '[:space:]')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LunarG Vulkan glslc and headers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/silica-vulkan-sdk
+          key: lunarg-vulkan-linux-${{ steps.vulkan_ver.outputs.version }}
+
+      - name: Setup LunarG Vulkan glslc and headers
+        run: |
+          SDK_DIR="${{ runner.temp }}/silica-vulkan-sdk"
+          if [ ! -x "$SDK_DIR/bin/glslc" ] || [ ! -f "$SDK_DIR/include/vulkan/vulkan.hpp" ]; then
+            VER="${{ steps.vulkan_ver.outputs.version }}"
+            mkdir -p "$SDK_DIR" "${{ runner.temp }}/vk-extract"
+            curl -fsSL "https://sdk.lunarg.com/sdk/download/${VER}/linux/vulkansdk-linux-x86_64-${VER}.tar.xz" \
+              -o "${{ runner.temp }}/vulkansdk.tar.xz"
+            tar -xJf "${{ runner.temp }}/vulkansdk.tar.xz" \
+              -C "${{ runner.temp }}/vk-extract" \
+              --wildcards \
+              '*/x86_64/bin/glslc' \
+              '*/x86_64/include'
+            cp -r "${{ runner.temp }}"/vk-extract/*/x86_64/* "$SDK_DIR/"
+            rm -rf "${{ runner.temp }}/vulkansdk.tar.xz" "${{ runner.temp }}/vk-extract"
+          fi
+          echo "SILICA_VULKAN_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
+          "$SDK_DIR/bin/glslc" --version
+          test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
+
       - name: Compile Android Debug Kotlin sources
         run: chmod +x ./gradlew && ./gradlew :app:compileDebugKotlin
 
       - name: Build Vulkan probe native libraries
-        run: ./gradlew :app:externalNativeBuildDebug
+        run: ./gradlew :app:externalNativeBuildDebug --stacktrace
 
       - name: Run Android worker JVM unit tests
         run: ./gradlew :app:testDebugUnitTest
@@ -175,11 +208,44 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Resolve latest LunarG Vulkan SDK version
+        id: release_vulkan_ver
+        run: |
+          VER=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt | tr -d '[:space:]')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LunarG Vulkan glslc and headers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/silica-vulkan-sdk
+          key: lunarg-vulkan-linux-${{ steps.release_vulkan_ver.outputs.version }}
+
+      - name: Setup LunarG Vulkan glslc and headers
+        run: |
+          SDK_DIR="${{ runner.temp }}/silica-vulkan-sdk"
+          if [ ! -x "$SDK_DIR/bin/glslc" ] || [ ! -f "$SDK_DIR/include/vulkan/vulkan.hpp" ]; then
+            VER="${{ steps.release_vulkan_ver.outputs.version }}"
+            mkdir -p "$SDK_DIR" "${{ runner.temp }}/vk-extract"
+            curl -fsSL "https://sdk.lunarg.com/sdk/download/${VER}/linux/vulkansdk-linux-x86_64-${VER}.tar.xz" \
+              -o "${{ runner.temp }}/vulkansdk.tar.xz"
+            tar -xJf "${{ runner.temp }}/vulkansdk.tar.xz" \
+              -C "${{ runner.temp }}/vk-extract" \
+              --wildcards \
+              '*/x86_64/bin/glslc' \
+              '*/x86_64/include'
+            cp -r "${{ runner.temp }}"/vk-extract/*/x86_64/* "$SDK_DIR/"
+            rm -rf "${{ runner.temp }}/vulkansdk.tar.xz" "${{ runner.temp }}/vk-extract"
+          fi
+          echo "SILICA_VULKAN_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
+          "$SDK_DIR/bin/glslc" --version
+          test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
+
       - name: Build Android debug APK
         run: |
           echo "sdk.dir=${ANDROID_HOME}" > local.properties
           chmod +x ./gradlew
-          ./gradlew :app:assembleDebug
+          ./gradlew :app:assembleDebug --stacktrace
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4

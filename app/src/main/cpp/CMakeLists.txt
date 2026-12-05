@@ -93,7 +93,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
             # PATH, not the exe dir), and vulkan-shaders-gen spawns it with CreateProcessA
             # (which cannot run .cmd wrappers). So compile a tiny wrapper .exe that prepends
             # the DLL dir to PATH and re-execs the real glslc, and point FindVulkan at it.
-            find_program(SILICA_HOST_GLSLC NAMES glslc HINTS "C:/msys64/ucrt64/bin" "C:/msys64/mingw64/bin" NO_CMAKE_FIND_ROOT_PATH)
+            find_program(SILICA_HOST_GLSLC NAMES glslc HINTS "$ENV{SILICA_VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/bin" "C:/msys64/ucrt64/bin" "C:/msys64/mingw64/bin" NO_CMAKE_FIND_ROOT_PATH)
             if(SILICA_HOST_GLSLC)
                 file(TO_CMAKE_PATH "${SILICA_HOST_GLSLC}" SILICA_HOST_GLSLC_FWD)
                 get_filename_component(SILICA_GLSLC_BIN_DIR "${SILICA_HOST_GLSLC_FWD}" DIRECTORY)
@@ -160,10 +160,13 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
 ")
-            find_program(SILICA_HOST_GLSLC NAMES glslc NO_CMAKE_FIND_ROOT_PATH)
+            find_program(SILICA_HOST_GLSLC NAMES glslc HINTS "$ENV{SILICA_VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/bin" NO_CMAKE_FIND_ROOT_PATH)
             if(SILICA_HOST_GLSLC)
                 set(Vulkan_GLSLC_EXECUTABLE "${SILICA_HOST_GLSLC}" CACHE FILEPATH "" FORCE)
             endif()
+        endif()
+        if(NOT Vulkan_GLSLC_EXECUTABLE)
+            message(FATAL_ERROR "SILICA_WITH_VULKAN=ON requires a host glslc compiler (set SILICA_VULKAN_SDK or VULKAN_SDK, or install glslc on PATH)")
         endif()
         set(GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "${VULKAN_HOST_TOOLCHAIN}" CACHE FILEPATH "" FORCE)
     endif()
@@ -237,7 +240,26 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
     # whole ucrt64/include would shadow the NDK libc++ headers with mingw's _mingw.h),
     # and expose that to the ggml-vulkan target.
     if(SILICA_WITH_VULKAN AND TARGET ggml-vulkan)
-        find_path(SILICA_VULKAN_HPP_ROOT vulkan/vulkan.hpp HINTS "C:/msys64/ucrt64/include" "C:/msys64/mingw64/include" NO_CMAKE_FIND_ROOT_PATH)
+        find_path(
+            SILICA_VULKAN_HPP_ROOT
+            vulkan/vulkan.hpp
+            HINTS
+                "$ENV{SILICA_VULKAN_SDK}/include"
+                "$ENV{VULKAN_SDK}/include"
+                "C:/msys64/ucrt64/include"
+                "C:/msys64/mingw64/include"
+            NO_CMAKE_FIND_ROOT_PATH
+        )
+        if(NOT SILICA_VULKAN_HPP_ROOT)
+            FetchContent_Declare(
+                vulkan_headers
+                GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers
+                GIT_TAG main
+                GIT_SHALLOW TRUE
+            )
+            FetchContent_Populate(vulkan_headers)
+            set(SILICA_VULKAN_HPP_ROOT "${vulkan_headers_SOURCE_DIR}/include")
+        endif()
         if(SILICA_VULKAN_HPP_ROOT)
             set(SILICA_VULKAN_ISOLATED_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/vulkan-headers-isolated")
             file(REMOVE_RECURSE "${SILICA_VULKAN_ISOLATED_INCLUDE}")
@@ -245,11 +267,11 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
             if(EXISTS "${SILICA_VULKAN_HPP_ROOT}/vk_video")
                 file(COPY "${SILICA_VULKAN_HPP_ROOT}/vk_video" DESTINATION "${SILICA_VULKAN_ISOLATED_INCLUDE}")
             endif()
-            target_include_directories(ggml-vulkan PRIVATE "${SILICA_VULKAN_ISOLATED_INCLUDE}")
+            target_include_directories(ggml-vulkan BEFORE PRIVATE "${SILICA_VULKAN_ISOLATED_INCLUDE}")
         endif()
         # ggml-vulkan-types.h includes <spirv/unified1/spirv.hpp> from SPIRV-Headers.
         if(DEFINED spirv_headers_SOURCE_DIR)
-            target_include_directories(ggml-vulkan PRIVATE "${spirv_headers_SOURCE_DIR}/include")
+            target_include_directories(ggml-vulkan BEFORE PRIVATE "${spirv_headers_SOURCE_DIR}/include")
         endif()
     endif()
     # llama.cpp v1.0.0 ggml targets: `ggml` PUBLIC-links ggml-base plus every enabled
