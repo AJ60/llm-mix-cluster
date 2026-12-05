@@ -140,9 +140,78 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror app/src/main/cpp/rpc_server_test.cpp -ldl -pthread -o /tmp/rpc_server_test
           /tmp/rpc_server_test
 
+  python-e2e:
+    name: Python & Android-C++ E2E (Live Server)
+    needs: [frontend-verify, rust-verify]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Install dependencies & build web bundle
+        run: npm ci && npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build clusterd debug binary
+        run: cargo build --manifest-path silica-core/Cargo.toml
+
+      - name: Run Rust clusterd + compiled C++ Android worker E2E
+        env:
+          CLUSTER_SECRET: clusterd-default-hmac-key
+          SILICA_DISABLE_ADB_AUTO_CONNECT: '1'
+        run: |
+          set -euo pipefail
+          ./silica-core/target/debug/clusterd --port 3000 --bind 127.0.0.1 > /tmp/clusterd-e2e.log 2>&1 &
+          CLUSTERD_PID=$!
+          trap 'kill "$CLUSTERD_PID" 2>/dev/null || true; wait "$CLUSTERD_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/health > /dev/null; then
+              break
+            fi
+            if ! kill -0 "$CLUSTERD_PID" 2>/dev/null; then
+              cat /tmp/clusterd-e2e.log
+              exit 1
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:3000/health > /dev/null
+          python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass tests.test_android_app_e2e -v
+
+      - name: Run Express bridge full multi-VM Python E2E suite
+        env:
+          NODE_ENV: production
+          CLUSTER_SECRET: clusterd-default-hmac-key
+          SILICA_DISABLE_ADB_AUTO_CONNECT: '1'
+        run: |
+          set -euo pipefail
+          npx tsx server.ts > /tmp/express-e2e.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/health > /dev/null; then
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              cat /tmp/express-e2e.log
+              exit 1
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:3000/health > /dev/null
+          python3 -m unittest discover -s tests -p "test_*.py" -v
+
   nightly:
     name: Nightly Artifacts (main pushes)
-    needs: [frontend-verify, rust-verify]
+    needs: [frontend-verify, rust-verify, android-verify, python-e2e]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -164,6 +233,71 @@ jobs:
       - name: Build clusterd release
         run: cargo build --release --manifest-path silica-core/Cargo.toml
 
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Resolve latest LunarG Vulkan SDK version
+        id: nightly_vulkan_ver
+        run: |
+          VER=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt | tr -d '[:space:]')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LunarG Vulkan glslc and headers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/silica-vulkan-sdk
+          key: lunarg-vulkan-linux-${{ steps.nightly_vulkan_ver.outputs.version }}
+
+      - name: Setup LunarG Vulkan glslc and headers
+        run: |
+          SDK_DIR="${{ runner.temp }}/silica-vulkan-sdk"
+          if [ ! -x "$SDK_DIR/bin/glslc" ] || [ ! -f "$SDK_DIR/include/vulkan/vulkan.hpp" ]; then
+            VER="${{ steps.nightly_vulkan_ver.outputs.version }}"
+            mkdir -p "$SDK_DIR" "${{ runner.temp }}/vk-extract"
+            curl -fsSL "https://sdk.lunarg.com/sdk/download/${VER}/linux/vulkansdk-linux-x86_64-${VER}.tar.xz" \
+              -o "${{ runner.temp }}/vulkansdk.tar.xz"
+            tar -xJf "${{ runner.temp }}/vulkansdk.tar.xz" \
+              -C "${{ runner.temp }}/vk-extract" \
+              --wildcards \
+              '*/x86_64/bin/glslc' \
+              '*/x86_64/include'
+            cp -r "${{ runner.temp }}"/vk-extract/*/x86_64/* "$SDK_DIR/"
+            rm -rf "${{ runner.temp }}/vulkansdk.tar.xz" "${{ runner.temp }}/vk-extract"
+          fi
+          echo "SILICA_VULKAN_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
+          "$SDK_DIR/bin/glslc" --version
+          test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
+
+      - name: Ensure Android debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Android debug APK
+        run: |
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug --stacktrace
+
       - name: Upload nightly artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -171,10 +305,11 @@ jobs:
           path: |
             dist/
             silica-core/target/release/clusterd
+            app/build/outputs/apk/debug/app-debug.apk
 
   release:
     name: Release Artifacts (tag v*)
-    needs: [frontend-verify, rust-verify]
+    needs: [frontend-verify, rust-verify, android-verify, python-e2e]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -208,6 +343,12 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Install Android NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;26.1.10909125" "cmake;3.22.1"
+
       - name: Resolve latest LunarG Vulkan SDK version
         id: release_vulkan_ver
         run: |
@@ -240,6 +381,20 @@ jobs:
           echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
           "$SDK_DIR/bin/glslc" --version
           test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
+
+      - name: Ensure Android debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Build Android debug APK
         run: |

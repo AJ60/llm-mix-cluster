@@ -119,20 +119,20 @@ const CodeBlock: React.FC<{ code: string; language?: string }> = ({ code, langua
 
   return (
     <div className="relative my-3 rounded-xl overflow-hidden border border-slate-700/80 bg-[var(--code-bg)] shadow-sm">
-      <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#0D1524] border-b border-slate-700/60 text-[11px] font-mono text-[var(--chat-muted)]">
-        <span className="uppercase tracking-wider font-semibold text-slate-300">
+      <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#0D1524] border-b border-slate-700/60 text-[11px] font-mono text-slate-400">
+        <span className="uppercase tracking-wider font-semibold text-slate-200">
           {language || 'code'}
         </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 text-[var(--chat-muted)] hover:text-white transition-colors"
+          className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition-colors"
         >
           {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      <pre className="p-3.5 text-xs font-mono text-[var(--chat-text)] overflow-x-auto leading-relaxed whitespace-pre">
+      <pre className="p-3.5 text-xs font-mono text-slate-100 overflow-x-auto leading-relaxed whitespace-pre">
         <code>{code}</code>
       </pre>
     </div>
@@ -179,14 +179,14 @@ function renderFormattedContent(text: string) {
           }
           if (trimmed.startsWith('## ')) {
             return (
-              <h3 key={pIdx} className="text-base font-semibold text-white pt-2.5 pb-1">
+              <h3 key={pIdx} className="text-base font-semibold text-[var(--chat-text)] pt-2.5 pb-1">
                 {renderInlineStyles(trimmed.slice(3))}
               </h3>
             );
           }
           if (trimmed.startsWith('# ')) {
             return (
-              <h2 key={pIdx} className="text-lg font-bold text-white pt-3 pb-1">
+              <h2 key={pIdx} className="text-lg font-bold text-[var(--chat-text)] pt-3 pb-1">
                 {renderInlineStyles(trimmed.slice(2))}
               </h2>
             );
@@ -233,7 +233,7 @@ function renderInlineStyles(str: string): React.ReactNode {
       return (
         <code
           key={idx}
-          className="px-1.5 py-0.5 rounded-md bg-slate-800 text-sky-300 font-mono text-[12px] border border-slate-700/60"
+          className="px-1.5 py-0.5 rounded-md bg-[var(--surface-2)] text-sky-700 dark:text-sky-300 font-mono text-[12px] border border-[var(--border-subtle)]"
         >
           {t.slice(1, -1)}
         </code>
@@ -241,14 +241,14 @@ function renderInlineStyles(str: string): React.ReactNode {
     }
     if (t.startsWith('**') && t.endsWith('**') && t.length > 3) {
       return (
-        <strong key={idx} className="font-semibold text-white">
+        <strong key={idx} className="font-semibold text-[var(--chat-text)]">
           {t.slice(2, -2)}
         </strong>
       );
     }
     if (t.startsWith('*') && t.endsWith('*') && t.length > 2) {
       return (
-        <em key={idx} className="italic text-slate-300">
+        <em key={idx} className="italic text-[var(--text-secondary)]">
           {t.slice(1, -1)}
         </em>
       );
@@ -289,19 +289,19 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
             turn.role === 'user'
               ? 'max-w-[85%] sm:max-w-[75%] px-4 py-3 bg-emerald-600 text-white shadow-md'
               : turn.isError
-                ? 'w-full max-w-4xl p-4 sm:p-5 border border-rose-500/40 bg-rose-500/10 text-rose-300'
-                : 'w-full max-w-4xl p-4 sm:p-5 border border-slate-800/90 bg-[var(--chat-header)] text-[var(--chat-text)] shadow-sm'
+                ? 'w-full max-w-4xl p-4 sm:p-5 border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                : 'w-full max-w-4xl p-4 sm:p-5 border border-[var(--border-subtle)] bg-[var(--chat-header)] text-[var(--chat-text)] shadow-sm'
           }`}
         >
           {/* Assistant Message Header Pill */}
           {turn.role === 'assistant' && (
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800/60 text-[11px] text-[var(--chat-muted)]">
-              <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
-                <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+            <div className="flex items-center justify-between pb-2 border-b border-[var(--border-subtle)] text-[11px] text-[var(--chat-muted)]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
                 <span>{modelName}</span>
               </span>
               {turn.tokPerSec ? (
-                <span className="font-mono text-emerald-400 font-semibold">
+                <span className="font-mono text-emerald-600 dark:text-emerald-400 font-semibold">
                   {turn.tokPerSec} tok/s
                 </span>
               ) : null}
@@ -399,7 +399,7 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
           {/* Content with Markdown code blocks */}
           <div className="leading-relaxed break-words">
             {turn.isError ? (
-              <div className="flex items-center gap-2 text-rose-300">
+              <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{turn.content}</span>
               </div>
@@ -412,26 +412,26 @@ const ChatTurnRow: React.FC<ChatTurnRowProps> = React.memo(
 
           {/* Individual Turn Performance Stamp */}
           {turn.role === 'assistant' && !turn.isError && (turn.ttftMs || turn.tokPerSec) && (
-            <div className="text-[11px] font-mono text-[var(--chat-muted)] pt-2 border-t border-slate-800/80 flex items-center gap-3 flex-wrap">
+            <div className="text-[11px] font-mono text-[var(--chat-muted)] pt-2 border-t border-[var(--border-subtle)] flex items-center gap-3 flex-wrap">
               {turn.ttftMs ? (
                 <span>
                   TTFT:{' '}
-                  <strong className="text-emerald-400 font-semibold">{turn.ttftMs} ms</strong>
+                  <strong className="text-emerald-600 dark:text-emerald-400 font-semibold">{turn.ttftMs} ms</strong>
                 </span>
               ) : null}
-              {turn.ttftMs && turn.tokPerSec ? <span className="text-slate-600">·</span> : null}
+              {turn.ttftMs && turn.tokPerSec ? <span className="text-[var(--border-strong)]">·</span> : null}
               {turn.tokPerSec ? (
                 <span>
                   Speed:{' '}
-                  <strong className="text-sky-400 font-semibold">{turn.tokPerSec} tok/s</strong>
+                  <strong className="text-sky-600 dark:text-sky-400 font-semibold">{turn.tokPerSec} tok/s</strong>
                 </span>
               ) : null}
               {turn.totalTokens ? (
                 <>
-                  <span className="text-slate-600">·</span>
+                  <span className="text-[var(--border-strong)]">·</span>
                   <span>
                     Tokens:{' '}
-                    <strong className="text-amber-400 font-semibold">{turn.totalTokens}</strong>
+                    <strong className="text-amber-600 dark:text-amber-400 font-semibold">{turn.totalTokens}</strong>
                   </span>
                 </>
               ) : null}
@@ -1147,22 +1147,22 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     <div
       ref={chatRootRef}
       data-testid="chat-view-root"
-      className="flex flex-col h-full min-h-0 max-w-5xl mx-auto space-y-3"
+      className="flex flex-col flex-1 h-full min-h-0 w-full max-w-5xl mx-auto space-y-3"
     >
       {/* Top Engine Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl border border-slate-800 bg-[var(--chat-header)] backdrop-blur-md shadow-xs">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--chat-header)] backdrop-blur-md shadow-xs">
         <div className="flex items-center gap-2.5 min-w-0">
           <div
             title={isLive ? 'Engine online' : 'Engine offline'}
             className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-              isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-600'
+              isLive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400 dark:bg-slate-600'
             }`}
           />
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-xs font-semibold text-[var(--chat-text)] truncate">
               {activeModel.name}
             </span>
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 font-mono whitespace-nowrap shrink-0">
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 font-mono whitespace-nowrap shrink-0">
               {activeModel.architecture || 'LLM'} · {activeModel.quant || 'Q4_K_M'}
             </span>
           </div>
@@ -1173,7 +1173,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             <button
               type="button"
               onClick={onOpenLoadConfig}
-              className="px-2.5 py-1 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition-colors inline-flex items-center gap-1.5"
+              className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)] text-[var(--text-secondary)] transition-colors inline-flex items-center gap-1.5"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
               <span>Config</span>
@@ -1187,9 +1187,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   void onStopEngine?.();
                 }
               }}
-              className="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 transition-colors inline-flex items-center gap-1.5"
+              className="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 transition-colors inline-flex items-center gap-1.5"
             >
-              <Square className="w-3 h-3 fill-rose-300" />
+              <Square className="w-3 h-3 fill-current" />
               <span>Stop Engine</span>
             </button>
           )}
@@ -1199,7 +1199,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               if (window.confirm('Clear this chat history?')) handleClearHistory();
             }}
             title="Clear Chat History"
-            className="p-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-[var(--chat-muted)] hover:text-white transition-colors"
+            className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)] text-[var(--chat-muted)] hover:text-[var(--text-primary)] transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -1216,15 +1216,15 @@ export const ChatTab: React.FC<ChatTabProps> = ({
       />
 
       {/* Main Chat Thread */}
-      <div className="relative flex-1 rounded-2xl border border-slate-800/90 bg-[var(--chat-surface)] flex flex-col overflow-hidden shadow-inner">
+      <div className="relative flex-1 min-h-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--chat-surface)] flex flex-col overflow-hidden shadow-xs">
         <div
           ref={chatScrollRef}
           onScroll={handleChatScroll}
-          className="flex-1 p-4 sm:p-6 space-y-5 overflow-y-auto"
+          className="flex-1 min-h-0 p-4 sm:p-6 space-y-5 overflow-y-auto"
         >
           {messages.length === 0 ? (
-            <div className="h-full min-h-[320px] flex flex-col items-center justify-center text-center max-w-lg mx-auto space-y-4">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shadow-lg">
+            <div className="min-h-full py-4 flex flex-col items-center justify-center text-center max-w-lg mx-auto space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shadow-xs">
                 <Zap className="w-6 h-6" />
               </div>
               <div className="space-y-1">
@@ -1310,83 +1310,83 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         )}
 
         {/* Real-Time Cake Performance Status Bar */}
-        <div className="px-4 py-2 bg-[var(--chat-header)] border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-[var(--chat-muted)] overflow-x-auto gap-4">
-          <div className="flex items-center gap-4 shrink-0">
+        <div className="shrink-0 px-4 py-2 bg-[var(--chat-header)] border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between text-[11px] font-mono text-[var(--chat-muted)] gap-x-4 gap-y-1.5">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span
               data-testid="chat-sse-status"
               data-phase={streamStatus.phase}
-              className="inline-flex items-center gap-1.5 text-slate-300"
+              className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
                   sseBadge.tone === 'live'
-                    ? 'bg-emerald-400 animate-pulse'
+                    ? 'bg-emerald-500 animate-pulse'
                     : sseBadge.tone === 'ok'
-                      ? 'bg-emerald-400'
+                      ? 'bg-emerald-500'
                       : sseBadge.tone === 'warn'
-                        ? 'bg-amber-400'
+                        ? 'bg-amber-500'
                         : sseBadge.tone === 'error'
-                          ? 'bg-rose-400'
-                          : 'bg-slate-500'
+                          ? 'bg-rose-500'
+                          : 'bg-slate-400 dark:bg-slate-500'
                 }`}
               />
               <span>SSE:</span>
               <strong
                 className={`font-semibold ${
                   sseBadge.tone === 'live' || sseBadge.tone === 'ok'
-                    ? 'text-emerald-400'
+                    ? 'text-emerald-600 dark:text-emerald-400'
                     : sseBadge.tone === 'warn'
-                      ? 'text-amber-300'
+                      ? 'text-amber-600 dark:text-amber-300'
                       : sseBadge.tone === 'error'
-                        ? 'text-rose-400'
-                        : 'text-slate-300'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-[var(--text-primary)]'
                 }`}
               >
                 {sseBadge.label}
               </strong>
             </span>
-            <span className="text-slate-300">
+            <span className="text-[var(--text-secondary)]">
               TTFT:{' '}
-              <strong className="text-emerald-400 font-semibold">
+              <strong className="text-emerald-600 dark:text-emerald-400 font-semibold">
                 {liveMetrics.ttftMs > 0 ? `${liveMetrics.ttftMs} ms` : '—'}
               </strong>
             </span>
-            <span className="text-slate-300">
+            <span className="text-[var(--text-secondary)]">
               Speed:{' '}
-              <strong className="text-sky-400 font-semibold">
+              <strong className="text-sky-600 dark:text-sky-400 font-semibold">
                 {liveMetrics.tokPerSec > 0 ? `${liveMetrics.tokPerSec} tok/s` : '—'}
               </strong>
             </span>
-            <span className="text-slate-300">
+            <span className="text-[var(--text-secondary)]">
               Tokens:{' '}
-              <strong className="text-amber-400 font-semibold">
+              <strong className="text-amber-600 dark:text-amber-400 font-semibold">
                 {liveMetrics.totalTokens > 0 ? liveMetrics.totalTokens : '—'}
               </strong>
             </span>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
-            <span className="text-slate-300">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="text-[var(--text-secondary)]">
               Cluster RAM:{' '}
               <strong className="text-[var(--chat-text)] font-semibold">{liveMetrics.ramPct}%</strong>
             </span>
-            <span className="text-slate-300">
+            <span className="text-[var(--text-secondary)]">
               Link RTT:{' '}
-              <strong className="text-emerald-400 font-semibold">{liveMetrics.rttMs} ms</strong>
+              <strong className="text-emerald-600 dark:text-emerald-400 font-semibold">{liveMetrics.rttMs} ms</strong>
             </span>
           </div>
         </div>
 
         {/* Input Bar */}
-        <div className="p-3 bg-[#0D1524] border-t border-slate-800 space-y-2">
+        <div className="shrink-0 p-3 bg-[var(--chat-header)] border-t border-[var(--border-subtle)] space-y-2">
           {attachments.length > 0 && (
-            <div className="flex items-center gap-2 pb-1 border-b border-slate-800 overflow-x-auto">
+            <div className="flex items-center gap-2 pb-1 border-b border-[var(--border-subtle)] overflow-x-auto">
               {attachments.map((att, idx) => (
                 <div key={idx} className="relative group shrink-0">
                   <img
                     src={att.dataUrl}
                     alt={att.name}
-                    className="h-14 w-14 rounded-lg object-cover border border-slate-700"
+                    className="h-14 w-14 rounded-lg object-cover border border-[var(--border-strong)]"
                   />
                   <button
                     type="button"
@@ -1407,8 +1407,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 onClick={() => setAgentToolsEnabled((v) => !v)}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
                   agentToolsEnabled
-                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                    : 'border-slate-800 bg-slate-900 text-[var(--chat-muted)] hover:text-slate-300'
+                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--chat-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)]'
                 }`}
               >
                 <Globe className="w-3 h-3" />
@@ -1423,10 +1423,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 title="Cycle Thinking mode: Auto (model default), Off (fast direct answer), On (force reasoning)"
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors ${
                   thinkingMode === 'off'
-                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                     : thinkingMode === 'on'
-                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                      : 'border-slate-800 bg-slate-900 text-[var(--chat-muted)] hover:text-slate-300'
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--chat-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)]'
                 }`}
               >
                 <span>
@@ -1459,7 +1459,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               title="Attach Image (--mmproj)"
-              className="p-2.5 rounded-xl border border-slate-700 bg-slate-800 text-[var(--chat-muted)] hover:text-white hover:bg-slate-700 transition-colors"
+              className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--chat-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] transition-colors"
             >
               <ImagePlus className="w-4 h-4" />
             </button>
@@ -1482,7 +1482,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   : 'Engine offline — load model to chat'
               }
               disabled={!isLive && !upstreamUrl}
-              className="flex-1 resize-none bg-[var(--chat-input)] border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-[var(--chat-text)] placeholder-[var(--chat-muted)] focus:outline-hidden focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors disabled:opacity-50"
+              className="flex-1 resize-none bg-[var(--chat-input)] border border-[var(--border-strong)] rounded-xl px-4 py-2.5 text-xs sm:text-sm text-[var(--chat-text)] placeholder-[var(--chat-muted)] focus:outline-hidden focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors disabled:opacity-50"
             />
 
             {sending ? (

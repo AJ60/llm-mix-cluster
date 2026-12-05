@@ -38,7 +38,7 @@ export const ChatStatePersister: React.FC<ChatStatePersisterProps> = ({
       data-persister-key={STABLE_CHAT_PERSISTER_KEY}
       data-active={visible ? 'true' : 'false'}
       aria-hidden={!visible}
-      className={visible ? 'block' : 'hidden'}
+      className={visible ? 'h-full flex flex-col min-h-0' : 'hidden'}
     >
       <MemoizedChatView key={STABLE_CHAT_PERSISTER_KEY} {...chatProps} />
     </div>

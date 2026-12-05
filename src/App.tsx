@@ -95,9 +95,25 @@ const EMPTY_PLAN: StarClusterPlan = {
 
 initApiTokenFromUrl();
 
+function resolveInitialNavTab(): NavTab {
+  if (typeof window === 'undefined') return 'chat';
+  const requested = new URLSearchParams(window.location.search).get('tab');
+  if (
+    requested === 'chat' ||
+    requested === 'visualizer' ||
+    requested === 'cluster' ||
+    requested === 'models' ||
+    requested === 'connect' ||
+    requested === 'settings'
+  ) {
+    return requested;
+  }
+  return 'chat';
+}
+
 export function App() {
   const toast = useToast();
-  const [activeTab, setActiveTab] = useState<NavTab>('chat');
+  const [activeTab, setActiveTab] = useState<NavTab>(resolveInitialNavTab);
   const [clusterSubTab, setClusterSubTab] = useState<'topology' | 'nodes'>('topology');
   const [railCollapsed, setRailCollapsed] = useState<boolean>(false);
   const [connectingUsb, setConnectingUsb] = useState<boolean>(false);
@@ -384,13 +400,6 @@ export function App() {
         setServerVersion(data)
       )
       .catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
-    const requested = new URLSearchParams(window.location.search).get('tab');
-    if (requested && ['chat', 'visualizer', 'cluster', 'models', 'connect', 'settings'].includes(requested)) {
-      setActiveTab(requested as NavTab);
-    }
   }, []);
 
   useEffect(() => {

@@ -1,0 +1,8 @@
+{
+  "engine": {
+    "defaultGpuAssist": false,
+    "defaultContextSize": 4096,
+    "agentToolsEnabled": false
+  },
+  "updateChannel": "stable"
+}
