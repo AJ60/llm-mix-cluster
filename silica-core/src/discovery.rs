@@ -6,7 +6,8 @@
 
 use crate::planner::{LinkTransport, LiveNodeInput, NodeOs};
 use crate::protocol::{
-    is_handshake_debug_enabled, probe_worker_handshake, probe_worker_link_quality,
+    is_handshake_debug_enabled, probe_worker_bandwidth, probe_worker_handshake,
+    probe_worker_link_quality,
 };
 use crate::protocol::{GgufHandshakeFrame, LinkQuality, WorkerHandshakeStatus};
 use serde::{Deserialize, Serialize};
@@ -151,14 +152,13 @@ impl WorkerRegistry {
 
         let browser_worker = req.worker_kind.as_deref() == Some("browser")
             || req.os_type.eq_ignore_ascii_case("webgpu");
-        let cached_bw = {
+        let existing_bw = {
             let map = self.inner.read().await;
             map.get(req.id.trim()).and_then(|rec| {
-                if rec.node.ip == req.ip
-                    && rec.node.rpc_port == port
-                    && rec.last_bw_probe.elapsed().as_secs() < BANDWIDTH_PROBE_INTERVAL_SECS
-                {
-                    Some((rec.node.bandwidth_mbps, rec.last_bw_probe))
+                if rec.node.ip == req.ip && rec.node.rpc_port == port {
+                    let stale =
+                        rec.last_bw_probe.elapsed().as_secs() >= BANDWIDTH_PROBE_INTERVAL_SECS;
+                    Some((rec.node.bandwidth_mbps, rec.last_bw_probe, stale))
                 } else {
                     None
                 }
@@ -192,7 +192,31 @@ impl WorkerRegistry {
                 },
                 Instant::now(),
             )
-        } else if let Some((cached_bw_mbps, prev_bw_ts)) = cached_bw {
+        } else if let Some((cached_bw_mbps, prev_bw_ts, bw_stale)) = existing_bw {
+            if bw_stale {
+                // Trigger heavy 256 KB bandwidth refresh asynchronously so worker heartbeats stay lightweight.
+                let bg_registry = self.clone();
+                let bg_worker_id = req.id.trim().to_string();
+                let bg_ip = req.ip.clone();
+                let bg_secret = self.cluster_secret.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(measured_mbps)) = tokio::task::spawn_blocking(move || {
+                        probe_worker_bandwidth(sock_addr, &bg_secret, Duration::from_millis(3000))
+                    })
+                    .await
+                    {
+                        if measured_mbps.is_finite() && measured_mbps > 0.0 {
+                            let mut map = bg_registry.inner.write().await;
+                            if let Some(rec) = map.get_mut(&bg_worker_id) {
+                                if rec.node.ip == bg_ip && rec.node.rpc_port == port {
+                                    rec.node.bandwidth_mbps = measured_mbps;
+                                    rec.last_bw_probe = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             let secret = self.cluster_secret.clone();
             let probe_res = tokio::task::spawn_blocking(move || {
                 probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000)).or_else(
@@ -213,7 +237,7 @@ impl WorkerRegistry {
                         bandwidth_mbps: cached_bw_mbps,
                         pkt_loss_pct: 0.0,
                     },
-                    prev_bw_ts,
+                    if bw_stale { Instant::now() } else { prev_bw_ts },
                 ),
                 Err(_) => {
                     // An already-verified worker sent a valid HTTP heartbeat while its reverse
@@ -828,7 +852,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let server_secret = secret.to_string();
         let server = std::thread::spawn(move || {
-            for _ in 0..16 {
+            for _ in 0..32 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };

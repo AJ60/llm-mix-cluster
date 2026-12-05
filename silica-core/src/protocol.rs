@@ -83,9 +83,120 @@ pub const HANDSHAKE_CHALLENGE_V10: &[u8] = b"GGUF_PROBE_V10";
 pub const REPLY_CHALLENGE_V10: &[u8] = b"GGUF_REPLY_V10";
 pub const HANDSHAKE_MAGIC_V10: &[u8; 4] = b"NONC";
 pub const HANDSHAKE_VERSION_V10: u32 = 10;
+pub const HANDSHAKE_CHALLENGE_V11: &[u8] = b"GGUF_PROBE_V11";
+pub const REPLY_CHALLENGE_V11: &[u8] = b"GGUF_REPLY_V11";
+pub const HANDSHAKE_MAGIC_V11: &[u8; 4] = b"N11C";
+pub const HANDSHAKE_VERSION_V11: u32 = 11;
 pub const BANDWIDTH_REQUEST_MAGIC: &[u8; 4] = b"BWPR";
 pub const BANDWIDTH_REPLY_MAGIC: &[u8; 4] = b"BWOK";
 pub const BANDWIDTH_PROBE_BYTES: usize = 256 * 1024;
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Pure RFC 6234 SHA-256 digest (zero external crates).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            *slot = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for (i, &k) in SHA256_K.iter().enumerate() {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (idx, word) in h.iter().enumerate() {
+        out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure RFC 2104 HMAC-SHA256 authenticator.
+pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(message);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = [0u8; 96];
+    for (idx, &b) in key_block.iter().enumerate() {
+        outer[idx] = b ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V10Request {
@@ -199,6 +310,136 @@ pub fn encode_v10_reply(
     let packed = (status as u32) | ((flags as u32) << 8) | ((big_cores as u32) << 24);
     out[28..32].copy_from_slice(&packed.to_le_bytes());
     out
+}
+
+pub fn encode_v11_request(secret: &str, nonce: &[u8; 8]) -> [u8; 32] {
+    let mac = hmac_sha256_bytes(
+        secret.as_bytes(),
+        &v10_challenge(HANDSHAKE_CHALLENGE_V11, nonce),
+    );
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(HANDSHAKE_MAGIC_V11);
+    out[4..12].copy_from_slice(nonce);
+    out[12..32].copy_from_slice(&mac[0..20]);
+    out
+}
+
+pub fn decode_v11_request(secret: &str, frame: &[u8; 32]) -> Option<V10Request> {
+    if &frame[0..4] != HANDSHAKE_MAGIC_V11 {
+        return None;
+    }
+    let mut nonce = [0u8; 8];
+    nonce.copy_from_slice(&frame[4..12]);
+    let expected = encode_v11_request(secret, &nonce);
+    let mut diff = 0u8;
+    for (&e, &f) in expected[12..32].iter().zip(&frame[12..32]) {
+        diff |= e ^ f;
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(V10Request { nonce })
+}
+
+fn reply_mac_v11(
+    secret: &str,
+    nonce: &[u8; 8],
+    safe_cap_mb: u32,
+    big_cores: u8,
+    flags: u16,
+    status: WorkerHandshakeStatus,
+) -> [u8; 8] {
+    let mut data = v10_challenge(REPLY_CHALLENGE_V11, nonce);
+    data.extend_from_slice(&safe_cap_mb.to_le_bytes());
+    data.extend_from_slice(&[big_cores]);
+    data.extend_from_slice(&flags.to_le_bytes());
+    data.extend_from_slice(&[status as u8]);
+    let mac = hmac_sha256_bytes(secret.as_bytes(), &data);
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&mac[0..8]);
+    out
+}
+
+pub fn encode_v11_reply(
+    secret: &str,
+    nonce: &[u8; 8],
+    safe_cap_mb: u32,
+    big_cores: u8,
+    flags: u16,
+    status: WorkerHandshakeStatus,
+) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(b"GGUF");
+    out[4..8].copy_from_slice(&HANDSHAKE_VERSION_V11.to_le_bytes());
+    out[8..16].copy_from_slice(nonce);
+    out[16..24].copy_from_slice(&reply_mac_v11(
+        secret,
+        nonce,
+        safe_cap_mb,
+        big_cores,
+        flags,
+        status,
+    ));
+    out[24..28].copy_from_slice(&safe_cap_mb.to_le_bytes());
+    let packed = (status as u32) | ((flags as u32) << 8) | ((big_cores as u32) << 24);
+    out[28..32].copy_from_slice(&packed.to_le_bytes());
+    out
+}
+
+pub fn inspect_v11_reply(
+    secret: &str,
+    frame: &[u8; 32],
+    expected_nonce: &[u8; 8],
+) -> (&'static str, Option<V10Reply>) {
+    if &frame[0..4] != b"GGUF" {
+        return ("REJECTED_BAD_MAGIC", None);
+    }
+    let version_bytes: [u8; 4] = [frame[4], frame[5], frame[6], frame[7]];
+    if u32::from_le_bytes(version_bytes) != HANDSHAKE_VERSION_V11 {
+        return ("REJECTED_BAD_VERSION", None);
+    }
+    let mut nonce = [0u8; 8];
+    nonce.copy_from_slice(&frame[8..16]);
+    if &nonce != expected_nonce {
+        return ("REJECTED_NONCE_MISMATCH", None);
+    }
+    let safe_cap_mb = u32::from_le_bytes([frame[24], frame[25], frame[26], frame[27]]);
+    let packed = u32::from_le_bytes([frame[28], frame[29], frame[30], frame[31]]);
+    let status_bits = packed & 0xff;
+    let status = match status_bits {
+        0 => WorkerHandshakeStatus::Ready,
+        1 => WorkerHandshakeStatus::Throttled,
+        2 => WorkerHandshakeStatus::ShedLayers,
+        _ => return ("REJECTED_BAD_STATUS", None),
+    };
+    let big_cores = ((packed >> 24) & 0xff) as u8;
+    let flags = ((packed >> 8) & 0xffff) as u16;
+    let expected_mac = reply_mac_v11(secret, expected_nonce, safe_cap_mb, big_cores, flags, status);
+    let mut diff = 0u8;
+    for (&e, &f) in expected_mac.iter().zip(&frame[16..24]) {
+        diff |= e ^ f;
+    }
+    if diff != 0 {
+        return ("REJECTED_MAC_MISMATCH", None);
+    }
+    (
+        "VERIFIED",
+        Some(V10Reply {
+            nonce,
+            safe_cap_mb,
+            big_cores,
+            flags,
+            status,
+        }),
+    )
+}
+
+pub fn verify_v11_reply(
+    secret: &str,
+    frame: &[u8; 32],
+    expected_nonce: &[u8; 8],
+) -> Option<V10Reply> {
+    inspect_v11_reply(secret, frame, expected_nonce).1
 }
 
 pub fn is_handshake_debug_enabled() -> bool {
@@ -378,46 +619,38 @@ pub fn decode_handshake_frame(raw: &[u8; 32]) -> Result<GgufHandshakeFrame, Stri
     })
 }
 
-/// Performs a live TCP + 32-byte keyed GGUF/RPC v9/v1.0.0 handshake probe against a worker.
-pub fn probe_worker_handshake(
+fn probe_worker_handshake_version(
     addr: SocketAddr,
     secret: &str,
     timeout: Duration,
+    version: u32,
 ) -> Result<(GgufHandshakeFrame, f64), String> {
     let start = Instant::now();
     let nonce = random_nonce();
-
-    // Stage 1: native ggml-rpc v7 HELLO is only a liveness probe and never authenticates.
-    {
-        let mut hello = [0u8; 33];
-        hello[0] = 14;
-        hello[1..9].copy_from_slice(&24u64.to_le_bytes());
-        hello[9] = 7;
-        if let Ok(mut native) = TcpStream::connect_timeout(&addr, timeout) {
-            let _ = native.set_read_timeout(Some(Duration::from_millis(200)));
-            let _ = native.set_write_timeout(Some(timeout));
-            let _ = native.write_all(&hello);
-            let _ = native.flush();
-        }
-    }
-
-    // Stage 2: v10 nonce-bound 32-byte request, verified reply.
-    let request = encode_v10_request(secret, &nonce);
+    let request = if version == HANDSHAKE_VERSION_V11 {
+        encode_v11_request(secret, &nonce)
+    } else {
+        encode_v10_request(secret, &nonce)
+    };
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TCP connect failed to {}: {}", addr, e))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     stream
         .write_all(&request)
-        .map_err(|e| format!("Failed writing v10 handshake: {}", e))?;
+        .map_err(|e| format!("Failed writing v{} handshake: {}", version, e))?;
     let _ = stream.flush();
 
     let mut reply = [0u8; 32];
     stream
         .read_exact(&mut reply)
-        .map_err(|e| format!("Failed reading v10 handshake reply: {}", e))?;
+        .map_err(|e| format!("Failed reading v{} handshake reply: {}", version, e))?;
     let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let (verdict, decoded_opt) = inspect_v10_reply(secret, &reply, &nonce);
+    let (verdict, decoded_opt) = if version == HANDSHAKE_VERSION_V11 {
+        inspect_v11_reply(secret, &reply, &nonce)
+    } else {
+        inspect_v10_reply(secret, &reply, &nonce)
+    };
     if is_handshake_debug_enabled() {
         eprintln!(
             "{}",
@@ -432,11 +665,15 @@ pub fn probe_worker_handshake(
             )
         );
     }
-    let decoded = decoded_opt
-        .ok_or_else(|| "Worker replied with invalid or replayed v10 handshake frame".to_string())?;
+    let decoded = decoded_opt.ok_or_else(|| {
+        format!(
+            "Worker replied with invalid or replayed v{} handshake frame",
+            version
+        )
+    })?;
     Ok((
         GgufHandshakeFrame {
-            rpc_version: HANDSHAKE_VERSION_V10,
+            rpc_version: version,
             version_tag: String::from_utf8_lossy(&STOCK_VERSION_TAG[0..6]).into_owned(),
             safe_cap_mb: decoded.safe_cap_mb,
             big_cores: decoded.big_cores as u32,
@@ -447,25 +684,91 @@ pub fn probe_worker_handshake(
     ))
 }
 
-pub fn probe_worker_bandwidth(
+/// Performs a live TCP + 32-byte keyed GGUF/RPC handshake probe against a worker.
+/// Prefers v11 (RFC 2104 HMAC-SHA256) and falls back once to legacy v10 for older workers.
+pub fn probe_worker_handshake(
     addr: SocketAddr,
     secret: &str,
     timeout: Duration,
-) -> Result<f64, String> {
+) -> Result<(GgufHandshakeFrame, f64), String> {
+    // Stage 1: native ggml-rpc v7 HELLO is only a liveness probe and never authenticates.
+    {
+        let mut hello = [0u8; 33];
+        hello[0] = 14;
+        hello[1..9].copy_from_slice(&24u64.to_le_bytes());
+        hello[9] = 7;
+        if let Ok(mut native) = TcpStream::connect_timeout(&addr, timeout) {
+            let _ = native.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = native.set_write_timeout(Some(timeout));
+            let _ = native.write_all(&hello);
+            let _ = native.flush();
+        }
+    }
+
+    // Stage 2: negotiate v11 HMAC-SHA256 first, falling back once to v10.
+    match probe_worker_handshake_version(addr, secret, timeout, HANDSHAKE_VERSION_V11) {
+        Ok(res) => Ok(res),
+        Err(v11_err) => {
+            probe_worker_handshake_version(addr, secret, timeout, HANDSHAKE_VERSION_V10)
+                .map_err(|_| v11_err)
+        }
+    }
+}
+
+fn open_authenticated_bandwidth_stream(
+    addr: SocketAddr,
+    secret: &str,
+    timeout: Duration,
+    version: u32,
+) -> Result<TcpStream, String> {
     let nonce = random_nonce();
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TCP connect failed to {}: {}", addr, e))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    let request = if version == HANDSHAKE_VERSION_V11 {
+        encode_v11_request(secret, &nonce)
+    } else {
+        encode_v10_request(secret, &nonce)
+    };
     stream
-        .write_all(&encode_v10_request(secret, &nonce))
-        .map_err(|e| format!("Failed writing v10 handshake: {}", e))?;
+        .write_all(&request)
+        .map_err(|e| format!("Failed writing v{} handshake: {}", version, e))?;
     let mut reply = [0u8; 32];
     stream
         .read_exact(&mut reply)
-        .map_err(|e| format!("Failed reading v10 handshake reply: {}", e))?;
-    verify_v10_reply(secret, &reply, &nonce)
-        .ok_or_else(|| "Worker replied with invalid v10 handshake frame".to_string())?;
+        .map_err(|e| format!("Failed reading v{} handshake reply: {}", version, e))?;
+    let verified = if version == HANDSHAKE_VERSION_V11 {
+        verify_v11_reply(secret, &reply, &nonce).is_some()
+    } else {
+        verify_v10_reply(secret, &reply, &nonce).is_some()
+    };
+    if !verified {
+        return Err(format!(
+            "Worker replied with invalid v{} handshake frame",
+            version
+        ));
+    }
+    Ok(stream)
+}
+
+pub fn probe_worker_bandwidth(
+    addr: SocketAddr,
+    secret: &str,
+    timeout: Duration,
+) -> Result<f64, String> {
+    let mut stream = match open_authenticated_bandwidth_stream(
+        addr,
+        secret,
+        timeout,
+        HANDSHAKE_VERSION_V11,
+    ) {
+        Ok(s) => s,
+        Err(v11_err) => {
+            open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V10)
+                .map_err(|_| v11_err)?
+        }
+    };
 
     let payload: Vec<u8> = (0..BANDWIDTH_PROBE_BYTES)
         .map(|i| (i % 251) as u8)
@@ -742,5 +1045,48 @@ mod tests {
         assert!(bad_dump.contains("result=REJECTED_MAC_MISMATCH"));
         assert!(bad_dump.contains("handshakeVerified=false"));
         assert!(!bad_dump.contains(secret));
+    }
+
+    #[test]
+    fn golden_v11_vectors_match_python_reference() {
+        let path = Path::new("../tests/fixtures/handshake_v11_vectors.json");
+        let raw = std::fs::read_to_string(path).expect("v11 golden vector fixture");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("valid v11 fixture");
+        for vector in doc
+            .get("vectors")
+            .and_then(|v| v.as_array())
+            .expect("v11 vectors")
+        {
+            let secret = vector["secret"].as_str().expect("secret");
+            let nonce = hex_to_bytes(vector["nonce_hex"].as_str().expect("nonce")).expect("nonce");
+            let mut nonce_arr = [0u8; 8];
+            nonce_arr.copy_from_slice(&nonce);
+            let request =
+                hex_to_bytes(vector["request_hex"].as_str().expect("request")).expect("request");
+            let mut request_arr = [0u8; 32];
+            request_arr.copy_from_slice(&request);
+            assert_eq!(
+                decode_v11_request(secret, &request_arr)
+                    .expect("valid v11 request")
+                    .nonce,
+                nonce_arr
+            );
+            assert_eq!(encode_v11_request(secret, &nonce_arr)[..], request_arr[..]);
+            assert!(decode_v11_request("wrong-secret", &request_arr).is_none());
+
+            let reply = hex_to_bytes(vector["reply_hex"].as_str().expect("reply")).expect("reply");
+            let mut reply_arr = [0u8; 32];
+            reply_arr.copy_from_slice(&reply);
+            let decoded = verify_v11_reply(secret, &reply_arr, &nonce_arr).expect("valid reply");
+            assert_eq!(decoded.safe_cap_mb, 4096);
+            assert_eq!(decoded.big_cores, 8);
+            assert_eq!(
+                encode_v11_reply(secret, &nonce_arr, 4096, 8, decoded.flags, decoded.status)[..],
+                reply_arr[..]
+            );
+            let mut tampered = reply_arr;
+            tampered[24] ^= 1;
+            assert!(verify_v11_reply(secret, &tampered, &nonce_arr).is_none());
+        }
     }
 }

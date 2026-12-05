@@ -873,14 +873,21 @@ export interface DiagnosticSentinelReport {
 }
 
 export interface WifiDirectQrPayload {
-  version: 'SILICA_P2P_V1';
+  version: 'SILICA_P2P_V1' | 'SILICA_PAIR_V2';
   ssid: string;
   passphrase: string;
   endpoint: string;
   authHashHex: string;
   crc8Hex: string;
   rawPayload: string;
+  matrix: boolean[][];
+  matrixSize: number;
+  svg: string;
   matrix21x21: boolean[][];
+  pairingCode?: string;
+  expiresAtEpochS?: number;
+  ttlSeconds?: number;
+  singleUse?: boolean;
 }
 
 export interface TuningAdviceItem {

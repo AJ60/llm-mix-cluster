@@ -64,6 +64,45 @@ fn measure_mem_bw_gbps() -> f64 {
     })
 }
 
+/// Runs a short deterministic FP32 multiply-add kernel on the host CPU and scales
+/// by active performance cores to produce a real calibrated throughput estimate
+/// (replacing hardcoded 24.0 / 7.8 TFLOPS constants).
+fn calibrate_compute_tflops(big_cores: u32) -> (f64, u32) {
+    const ELEMENTS: usize = 16_384;
+    const ITERS: usize = 256;
+    let a: Vec<f32> = (0..ELEMENTS)
+        .map(|i| ((i % 97) as f32) * 0.01 + 0.5)
+        .collect();
+    let b: Vec<f32> = (0..ELEMENTS)
+        .map(|i| ((i % 89) as f32) * 0.01 + 0.25)
+        .collect();
+
+    let started = std::time::Instant::now();
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    for _ in 0..ITERS {
+        let mut i = 0usize;
+        while i + 3 < ELEMENTS {
+            acc0 = a[i].mul_add(b[i], acc0);
+            acc1 = a[i + 1].mul_add(b[i + 1], acc1);
+            acc2 = a[i + 2].mul_add(b[i + 2], acc2);
+            acc3 = a[i + 3].mul_add(b[i + 3], acc3);
+            i += 4;
+        }
+    }
+    std::hint::black_box(acc0 + acc1 + acc2 + acc3);
+    let elapsed_s = started.elapsed().as_secs_f64().max(1e-6);
+    // 2 FLOPs (mul + add) per element per iteration, scaled across usable performance cores.
+    let single_core_gflops = (ELEMENTS as f64 * ITERS as f64 * 2.0) / elapsed_s / 1e9;
+    let effective_cores = (big_cores.max(1) as f64).min(32.0) * 0.85;
+    let total_tflops = ((single_core_gflops * effective_cores) / 1000.0).clamp(0.05, 128.0);
+    let rounded_tflops = (total_tflops * 100.0).round() / 100.0;
+    let score = ((rounded_tflops / 10.0) * 100.0).clamp(1.0, 100.0).round() as u32;
+    (rounded_tflops, score)
+}
+
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let hw = probe_real_host_hardware();
     let id_file = std::env::temp_dir().join("silica-rust-worker-id.txt");
@@ -115,6 +154,8 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let safe_cap_mb = ((hw.available_ram_mb * 0.80).min(hw.total_ram_mb * 0.72)).max(256.0) as u64;
     let mut rpc_child = spawn_rpc(&opts, hw.big_cores, safe_cap_mb);
     let mut paused = false;
+    let (mut measured_tflops, mut calibration_score) = calibrate_compute_tflops(hw.big_cores);
+    let mut last_calibrated = std::time::Instant::now();
 
     if rpc_child.is_some() {
         tracing::info!(
@@ -187,6 +228,12 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
             }
             _ = interval.tick() => {
                 let snap = probe_real_host_hardware();
+                if last_calibrated.elapsed() >= Duration::from_secs(300) {
+                    let (tflops, score) = calibrate_compute_tflops(snap.big_cores);
+                    measured_tflops = tflops;
+                    calibration_score = score;
+                    last_calibrated = std::time::Instant::now();
+                }
                 let thermal_peak = snap.cpu_temp_c.max(snap.gpu_temp_c);
                 // Thermal guard: pause rpc-server child if >= 85°C
                 if thermal_peak >= 85.0 && rpc_child.is_some() {
@@ -225,7 +272,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     thermal_headroom: Some((thermal_peak / 95.0).clamp(0.1, 1.0)),
                     cpu_usage_pct: Some(snap.cpu_usage_pct),
                     gpu_usage_pct: Some(snap.gpu_usage_pct),
-                    compute_tflops: Some(if snap.vram_total_mb > 0.0 { 24.0 } else { 7.8 }),
+                    compute_tflops: Some(measured_tflops),
                     storage_total_mb: Some(snap.storage_total_mb),
                     storage_free_mb: Some(snap.storage_free_mb),
                     link_bandwidth_mbps: None,
@@ -236,7 +283,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     native_rpc_ready: Some(true),
                     ggml_rpc_opcode_ready: Some(true),
                     ggml_rpc_port: None,
-                    calibration_score: None,
+                    calibration_score: Some(calibration_score),
                     backend_type: None,
                     ..Default::default()
                 };

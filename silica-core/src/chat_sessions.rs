@@ -148,13 +148,35 @@ impl ChatSessionStore {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Serialize chat_sessions.json failed: {}", e))?;
-        let temp = path.with_extension("tmp");
+        let seq = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("chat_sessions.json");
+        let temp = path.with_file_name(format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            seq
+        ));
         fs::write(&temp, json)
             .map_err(|e| format!("Write chat sessions temp file failed: {}", e))?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        match fs::rename(&temp, path) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                #[cfg(windows)]
+                {
+                    if path.exists() {
+                        let _ = fs::remove_file(path);
+                        if fs::rename(&temp, path).is_ok() {
+                            return Ok(());
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&temp);
+                Err(format!("Commit chat sessions failed: {}", first_err))
+            }
         }
-        fs::rename(&temp, path).map_err(|e| format!("Commit chat sessions failed: {}", e))
     }
 
     pub fn list_summaries(&self, model_id: Option<&str>) -> Vec<ChatSessionSummary> {

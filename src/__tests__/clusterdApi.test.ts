@@ -71,11 +71,33 @@ describe('clusterd canonical HTTP API', () => {
     assert.ok(list.history.length >= 1);
   });
 
-  it('exposes the 6-check diagnostic sentinel and Wi-Fi Direct helpers', async () => {
+  it('exposes the 6-check diagnostic sentinel and scannable single-use QR pairing', async () => {
     const sentinel = await (await fetch(`${harness.baseUrl}/api/diagnostics/sentinel`)).json();
     assert.equal(sentinel.totalChecks, 6);
     const qr = await (await fetch(`${harness.baseUrl}/api/network/wifi-direct/qr`)).json();
-    assert.equal(qr.qr.matrix21x21.length, 21);
+    const matrix = qr.qr.matrix ?? qr.qr.matrix21x21;
+    assert.ok(Array.isArray(matrix) && matrix.length >= 21);
+    assert.equal(matrix.length, matrix[0].length);
+    assert.equal(String(qr.qr.rawPayload).includes('apiToken='), false);
+    assert.ok(qr.qr.pairingCode && qr.qr.singleUse === true);
+
+    const claim1 = await fetch(`${harness.baseUrl}/api/pairing/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: qr.qr.pairingCode }),
+    });
+    assert.equal(claim1.status, 200);
+    const claim1Body = await claim1.json();
+    assert.equal(claim1Body.ok, true);
+    assert.equal(claim1Body.singleUseConsumed, true);
+
+    const claim2 = await fetch(`${harness.baseUrl}/api/pairing/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: qr.qr.pairingCode }),
+    });
+    assert.equal(claim2.status, 410);
+
     const connect = await (
       await fetch(`${harness.baseUrl}/api/network/wifi-direct/connect`, {
         method: 'POST',

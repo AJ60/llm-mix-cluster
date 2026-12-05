@@ -71,6 +71,17 @@ struct ReloadJob {
     started_at: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PairingTicket {
+    created_at: u64,
+    expires_at: u64,
+    consumed: bool,
+    endpoint: String,
+    rpc_port: u16,
+}
+
+const PAIRING_CODE_TTL_SECS: u64 = 300;
+
 type HwCache = Arc<RwLock<Option<(std::time::Instant, hardware::HostHardwareSnapshot)>>>;
 type AdbCache = Arc<RwLock<Option<(std::time::Instant, Vec<AdbTunnelMapping>)>>>;
 type SnapshotCache = Arc<RwLock<Option<(std::time::Instant, serde_json::Value)>>>;
@@ -97,6 +108,7 @@ struct AppState {
     reload_job_seq: Arc<AtomicU64>,
     assignment_epoch: Arc<AtomicU64>,
     baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
+    pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
     port: u16,
 }
 
@@ -660,6 +672,16 @@ async fn reload_model_handler(
     Json(serde_json::json!({ "ok": true, "jobId": id, "status": "running" })).into_response()
 }
 
+async fn inspect_gguf_async(
+    path: PathBuf,
+    context_length: u32,
+    kv_cache_quant: String,
+) -> Result<GgufModelCard, String> {
+    tokio::task::spawn_blocking(move || inspect_gguf_file(&path, context_length, &kv_cache_quant))
+        .await
+        .map_err(|e| format!("GGUF inspect task failed: {}", e))?
+}
+
 async fn perform_reload(
     state: AppState,
     req: ReloadModelRequest,
@@ -678,7 +700,7 @@ async fn perform_reload(
         Some(patch) => merge_load_config(&current_cfg, &patch),
         None => {
             let (ctx, kvq) = inspect_context(&state).await;
-            match inspect_gguf_file(PathBuf::from(&model_path).as_path(), ctx, &kvq) {
+            match inspect_gguf_async(PathBuf::from(&model_path), ctx, kvq).await {
                 Ok(card) => ModelLoadConfig::for_card(&card),
                 Err(e) => {
                     return (
@@ -689,11 +711,13 @@ async fn perform_reload(
             }
         }
     };
-    let card = match inspect_gguf_file(
-        PathBuf::from(&model_path).as_path(),
+    let card = match inspect_gguf_async(
+        PathBuf::from(&model_path),
         cfg.context_length,
-        &cfg.kv_cache_quant,
-    ) {
+        cfg.kv_cache_quant.clone(),
+    )
+    .await
+    {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -706,7 +730,7 @@ async fn perform_reload(
 
     if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
         if let Some(ref draft_path) = cfg.draft_model_path {
-            match inspect_gguf_file(PathBuf::from(draft_path).as_path(), 4096, "q8_0") {
+            match inspect_gguf_async(PathBuf::from(draft_path), 4096, "q8_0".to_string()).await {
                 Ok(draft_card) => {
                     let check = validate_draft_vocab(&card, &draft_card);
                     if !check.compatible {
@@ -1125,6 +1149,7 @@ async fn chat_completions_handler(
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
+        let mut last_upstream_activity = tokio::time::Instant::now();
         let mut aborted = false;
         let mut saw_done = false;
         loop {
@@ -1140,7 +1165,9 @@ async fn chat_completions_handler(
                     }
                 }
             } else {
-                let idle_deadline = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
+                let idle_deadline = tokio::time::sleep_until(
+                    last_upstream_activity + Duration::from_secs(idle_timeout_secs),
+                );
                 tokio::pin!(idle_deadline);
                 tokio::select! {
                     item = byte_stream.next() => item,
@@ -1164,6 +1191,7 @@ async fn chat_completions_handler(
 
             match next_item {
                 Some(Ok(chunk)) => {
+                    last_upstream_activity = tokio::time::Instant::now();
                     if chunk.windows(6).any(|w| w == b"[DONE]") {
                         saw_done = true;
                     }
@@ -1558,8 +1586,7 @@ fn parse_chat_turns(value: Option<&serde_json::Value>) -> Vec<chat_sessions::Cha
         .collect()
 }
 
-async fn persist_chat_sessions(store: &ChatSessionStore) -> Result<(), String> {
-    let snapshot = store.clone();
+async fn persist_chat_sessions(snapshot: ChatSessionStore) -> Result<(), String> {
     tokio::task::spawn_blocking(move || snapshot.save(&chat_sessions::default_path()))
         .await
         .map_err(|e| format!("Chat session save task failed: {}", e))?
@@ -1596,9 +1623,12 @@ async fn chat_sessions_create_handler(
         .and_then(|v| v.as_str())
         .map(|v| v.to_string());
     let messages = parse_chat_turns(payload.get("messages"));
-    let mut store = state.chat_sessions.write().await;
-    let session = store.create(&model_id, title, messages);
-    if let Err(error) = persist_chat_sessions(&store).await {
+    let (session, snapshot) = {
+        let mut store = state.chat_sessions.write().await;
+        let session = store.create(&model_id, title, messages);
+        (session, store.clone())
+    };
+    if let Err(error) = persist_chat_sessions(snapshot).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": error })),
@@ -1637,15 +1667,20 @@ async fn chat_sessions_update_handler(
     let messages = payload
         .get("messages")
         .map(|value| parse_chat_turns(Some(value)));
-    let mut store = state.chat_sessions.write().await;
-    let Some(session) = store.update(&id, title, messages) else {
+    let updated = {
+        let mut store = state.chat_sessions.write().await;
+        store
+            .update(&id, title, messages)
+            .map(|session| (session, store.clone()))
+    };
+    let Some((session, snapshot)) = updated else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "Session not found" })),
         )
             .into_response();
     };
-    if let Err(error) = persist_chat_sessions(&store).await {
+    if let Err(error) = persist_chat_sessions(snapshot).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": error })),
@@ -1659,10 +1694,17 @@ async fn chat_sessions_delete_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let mut store = state.chat_sessions.write().await;
-    let removed = store.delete(&id);
-    if removed {
-        if let Err(error) = persist_chat_sessions(&store).await {
+    let snapshot_if_removed = {
+        let mut store = state.chat_sessions.write().await;
+        if store.delete(&id) {
+            Some(store.clone())
+        } else {
+            None
+        }
+    };
+    let removed = snapshot_if_removed.is_some();
+    if let Some(snapshot) = snapshot_if_removed {
+        if let Err(error) = persist_chat_sessions(snapshot).await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "ok": false, "error": error })),
@@ -2124,7 +2166,20 @@ async fn hf_models_handler(
                 .unwrap_or("")
                 .to_string();
             let name = id.rsplit('/').next().unwrap_or(&id).to_string();
-            let params_b = infer_params_from_name(&name);
+            let real_safetensors_params_b = m
+                .get("safetensors")
+                .and_then(|s| s.get("total"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| *v > 1e6)
+                .map(|total| (total / 1e9 * 10.0).round() / 10.0);
+            let metadata_estimated = real_safetensors_params_b.is_none();
+            let metadata_source = if metadata_estimated {
+                "name_heuristic"
+            } else {
+                "hf_safetensors"
+            };
+            let params_b =
+                real_safetensors_params_b.unwrap_or_else(|| infer_params_from_name(&name));
             let layers = infer_layers_from_name(&name, params_b);
             let lower = name.to_ascii_lowercase();
             let (architecture, active_ratio) =
@@ -2158,7 +2213,14 @@ async fn hf_models_handler(
                 "downloads": m.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0),
                 "likes": m.get("likes").and_then(|v| v.as_u64()).unwrap_or(0),
                 "tags": m.get("tags").cloned().unwrap_or_else(|| serde_json::json!([])),
-                "summary": "Hugging Face GGUF repository",
+                "metadataEstimated": metadata_estimated,
+                "metadataSource": metadata_source,
+                "verifiedGguf": false,
+                "summary": if metadata_estimated {
+                    "Hugging Face GGUF repository (layer count & size estimated from repo name until local GGUF header inspection)"
+                } else {
+                    "Hugging Face GGUF repository (parameter count from HF safetensors metadata; layers estimated until GGUF inspection)"
+                },
                 "source": "huggingface"
             })
         })
@@ -2384,6 +2446,7 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
         let path = request.uri().path().to_string();
         let public = path == "/health"
             || path == "/api/cluster/beacon"
+            || path == "/api/pairing/claim"
             || (!path.starts_with("/api") && !path.starts_with("/v1"));
         let authorized = request
             .headers()
@@ -2622,6 +2685,7 @@ async fn benchmarks_run_handler(
         .get("maxTokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(48);
+    let engine_running = state.engine.status().await.running;
     let result = serde_json::json!({
         "id": format!("bench-{}", chrono_like_now()),
         "modelId": model,
@@ -2635,8 +2699,14 @@ async fn benchmarks_run_handler(
         "speculativeDraftK": 4,
         "speculativeAcceptanceRate": 0.0,
         "activeNodesCount": state.registry.active_verified_workers().await.len() + 1,
-        "mode": "offline",
-        "note": "Rust benchmark endpoint (no live engine)",
+        "mode": if engine_running { "live_pending" } else { "offline" },
+        "measuredLive": false,
+        "isSimulated": false,
+        "note": if engine_running {
+            "Engine active; run /v1/chat/completions benchmark probe for live token throughput"
+        } else {
+            "No live inference engine running — unmeasured offline record (not simulated)"
+        },
         "timestamp": chrono_like_now(),
         "nodes": []
     });
@@ -2680,28 +2750,153 @@ async fn wifi_status_handler() -> impl IntoResponse {
     }}))
 }
 
-fn pairing_payload(port: u16) -> String {
-    format!("clusterd://pair?master=127.0.0.1:{}&rpc=50055", port)
+fn generate_ephemeral_pairing_code() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes.copy_from_slice(&seed.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn pairing_payload(port: u16, code: &str) -> String {
+    format!(
+        "clusterd://pair?master=127.0.0.1:{}&rpc=50055&code={}",
+        port, code
+    )
 }
 
 async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let mut payload = pairing_payload(state.port);
-    if let Some(ref tok) = state.api_token {
-        if !tok.is_empty() {
-            payload.push_str("&apiToken=");
-            payload.push_str(tok);
-        }
+    let now = chrono_like_now();
+    let code = generate_ephemeral_pairing_code();
+    let expires_at = now.saturating_add(PAIRING_CODE_TTL_SECS);
+    let endpoint = format!("127.0.0.1:{}", state.port);
+    // Never embed CLUSTER_API_TOKEN or CLUSTER_SECRET in QR payloads; issue a short-lived single-use code.
+    let payload = pairing_payload(state.port, &code);
+    {
+        let mut store = state.pairing_codes.write().await;
+        store.retain(|_, ticket| !ticket.consumed && ticket.expires_at > now);
+        store.insert(
+            code.clone(),
+            PairingTicket {
+                created_at: now,
+                expires_at,
+                consumed: false,
+                endpoint: endpoint.clone(),
+                rpc_port: 50055,
+            },
+        );
     }
+
     let crc = crc8(payload.as_bytes());
-    let mut matrix = vec![vec![false; 21]; 21];
-    for (i, b) in payload.bytes().enumerate().take(21 * 21) {
-        matrix[i / 21][i % 21] = b & 1 == 1;
+    let (matrix, matrix_size, svg) =
+        match qrcode::QrCode::with_error_correction_level(payload.as_bytes(), qrcode::EcLevel::M) {
+            Ok(qr) => {
+                let width = qr.width();
+                let colors = qr.to_colors();
+                let rows: Vec<Vec<bool>> = colors
+                    .chunks(width)
+                    .map(|row| {
+                        row.iter()
+                            .map(|c| matches!(c, qrcode::Color::Dark))
+                            .collect()
+                    })
+                    .collect();
+                let svg_str = qr
+                    .render::<qrcode::render::svg::Color>()
+                    .min_dimensions(200, 200)
+                    .build();
+                (rows, width, svg_str)
+            }
+            Err(_) => (Vec::new(), 0, String::new()),
+        };
+
+    let qr_obj = serde_json::json!({
+        "version": "SILICA_PAIR_V2",
+        "rawPayload": payload,
+        "matrix": matrix,
+        "matrixSize": matrix_size,
+        "matrix21x21": matrix,
+        "svg": svg,
+        "pairingCode": code,
+        "expiresAtEpochS": expires_at,
+        "ttlSeconds": PAIRING_CODE_TTL_SECS,
+        "singleUse": true,
+        "ssid": "SILICA-P2P",
+        "passphrase": "",
+        "crc8Hex": format!("{:02X}", crc),
+        "endpoint": endpoint,
+        "authHashHex": "ephemeral-code"
+    });
+    Json(serde_json::json!({ "ok": true, "qr": qr_obj }))
+}
+
+async fn pairing_claim_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let code = payload
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if code.is_empty() || code.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Pairing code is required" })),
+        )
+            .into_response();
     }
-    Json(serde_json::json!({"qr":{
-        "rawPayload": payload, "matrix21x21": matrix, "ssid": "SILICA-P2P",
-        "crc8Hex": format!("{:02X}", crc), "endpoint": "192.168.49.1:50052",
-        "authHashHex": "0000000000000000"
-    }}))
+    let now = chrono_like_now();
+    let mut store = state.pairing_codes.write().await;
+    let ticket = match store.get_mut(&code) {
+        Some(t) => t,
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "ok": false, "error": "Invalid or unknown pairing code" })),
+            )
+                .into_response();
+        }
+    };
+    if ticket.consumed {
+        return (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "ok": false, "error": "Pairing code already redeemed" })),
+        )
+            .into_response();
+    }
+    if now >= ticket.expires_at {
+        store.remove(&code);
+        return (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "ok": false, "error": "Pairing code expired" })),
+        )
+            .into_response();
+    }
+    ticket.consumed = true;
+    let endpoint = ticket.endpoint.clone();
+    let rpc_port = ticket.rpc_port;
+    let created_at = ticket.created_at;
+    drop(store);
+
+    Json(serde_json::json!({
+        "ok": true,
+        "endpoint": endpoint,
+        "rpcPort": rpc_port,
+        "issuedAtEpochS": created_at,
+        "singleUseConsumed": true,
+        "apiToken": state.api_token,
+    }))
+    .into_response()
 }
 
 fn crc8(data: &[u8]) -> u8 {
@@ -2728,7 +2923,7 @@ async fn wifi_connect_handler(Json(payload): Json<serde_json::Value>) -> impl In
         .get("crc8Hex")
         .and_then(|v| v.as_str())
         .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-    if raw.starts_with("clusterd://pair?")
+    if (raw.starts_with("clusterd://pair?") || raw.starts_with("silica://pair?"))
         && raw.len() > 20
         && expected_crc == Some(crc8(raw.as_bytes()))
     {
@@ -2853,9 +3048,10 @@ async fn local_models_add_handler(
         .get("path")
         .or_else(|| payload.get("filePath"))
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let (ctx, kvq) = inspect_context(&state).await;
-    match inspect_gguf_file(PathBuf::from(path).as_path(), ctx, &kvq) {
+    match inspect_gguf_async(PathBuf::from(path), ctx, kvq).await {
         Ok(card) => {
             *state.active_card.write().await = Some(card.clone());
             (
@@ -2940,12 +3136,26 @@ async fn main() {
     let api_token = std::env::var("CLUSTER_API_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty());
-    if bind_host != "127.0.0.1" && bind_host != "localhost" && api_token.is_none() {
-        eprintln!("Refusing to bind {} without CLUSTER_API_TOKEN; use --bind 127.0.0.1 for local-only use.", bind_host);
+    let is_loopback_bind =
+        bind_host == "127.0.0.1" || bind_host == "localhost" || bind_host == "::1";
+    if !is_loopback_bind && api_token.is_none() {
+        eprintln!(
+            "Refusing to bind {} without CLUSTER_API_TOKEN; use --bind 127.0.0.1 for local-only use.",
+            bind_host
+        );
         std::process::exit(2);
     }
     let cluster_secret =
         std::env::var("CLUSTER_SECRET").unwrap_or_else(|_| "clusterd-default-hmac-key".to_string());
+    if !is_loopback_bind
+        && (cluster_secret.trim().is_empty() || cluster_secret == "clusterd-default-hmac-key")
+    {
+        eprintln!(
+            "Refusing to bind {} with default or empty CLUSTER_SECRET; set a strong CLUSTER_SECRET for LAN deployments.",
+            bind_host
+        );
+        std::process::exit(2);
+    }
     spawn_udp_discovery_responder(port);
 
     let history_store = ClusterHistoryStore::load_or_default(&ClusterHistoryStore::default_path());
@@ -2988,6 +3198,7 @@ async fn main() {
         reload_job_seq: Arc::new(AtomicU64::new(1)),
         assignment_epoch: Arc::new(AtomicU64::new(1)),
         baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
+        pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
         port,
     };
 
@@ -3040,6 +3251,7 @@ async fn main() {
         .route("/api/diagnostics/sentinel", get(sentinel_handler))
         .route("/api/network/wifi-direct/status", get(wifi_status_handler))
         .route("/api/network/wifi-direct/qr", get(wifi_qr_handler))
+        .route("/api/pairing/claim", post(pairing_claim_handler))
         .route(
             "/api/network/wifi-direct/connect",
             post(wifi_connect_handler),

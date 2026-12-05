@@ -426,6 +426,9 @@ class RpcService : Service(), ComponentCallbacks2 {
         val HANDSHAKE_CHALLENGE: ByteArray = "GGUF_PROBE_V10".toByteArray(StandardCharsets.US_ASCII)
         val REPLY_CHALLENGE_V10: ByteArray = "GGUF_REPLY_V10".toByteArray(StandardCharsets.US_ASCII)
         val HANDSHAKE_MAGIC_V10: ByteArray = "NONC".toByteArray(StandardCharsets.US_ASCII)
+        val HANDSHAKE_CHALLENGE_V11: ByteArray = "GGUF_PROBE_V11".toByteArray(StandardCharsets.US_ASCII)
+        val REPLY_CHALLENGE_V11: ByteArray = "GGUF_REPLY_V11".toByteArray(StandardCharsets.US_ASCII)
+        val HANDSHAKE_MAGIC_V11: ByteArray = "N11C".toByteArray(StandardCharsets.US_ASCII)
 
         private val _telemetry = MutableStateFlow(DeviceTelemetryState())
         val telemetry: StateFlow<DeviceTelemetryState> = _telemetry.asStateFlow()
@@ -509,6 +512,42 @@ class RpcService : Service(), ComponentCallbacks2 {
             out.putInt(10)
             out.put(nonce)
             out.put(replyMacV10(secret, nonce, cap, cores, flags, status))
+            out.putInt(cap)
+            val packed = (status and 0xFF) or ((flags and 0xFFFF) shl 8) or ((cores and 0xFF) shl 24)
+            out.putInt(packed)
+            return out.array()
+        }
+
+        private fun hmacSha256(secret: String, message: ByteArray): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+            return mac.doFinal(message)
+        }
+
+        /** Decodes a v11 HMAC-SHA256 nonce-bound request; returns the 8-byte nonce when MAC verifies. */
+        fun decodeV11Request(secret: String, frame: ByteArray): ByteArray? {
+            if (frame.size < 32) return null
+            if (!frame.copyOfRange(0, 4).contentEquals(HANDSHAKE_MAGIC_V11)) return null
+            val nonce = frame.copyOfRange(4, 12)
+            val expected = hmacSha256(secret, HANDSHAKE_CHALLENGE_V11 + nonce).copyOfRange(0, 20)
+            return if (MessageDigest.isEqual(expected, frame.copyOfRange(12, 32))) nonce else null
+        }
+
+        private fun replyMacV11(secret: String, nonce: ByteArray, cap: Int, cores: Int, flags: Int, status: Int): ByteArray {
+            val data = REPLY_CHALLENGE_V11 + nonce +
+                ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(cap).array() +
+                byteArrayOf(cores.toByte()) +
+                ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(flags.toShort()).array() +
+                byteArrayOf(status.toByte())
+            return hmacSha256(secret, data).copyOfRange(0, 8)
+        }
+
+        fun buildV11Reply(secret: String, nonce: ByteArray, cap: Int, cores: Int, flags: Int, status: Int): ByteArray {
+            val out = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            out.put("GGUF".toByteArray(StandardCharsets.US_ASCII))
+            out.putInt(11)
+            out.put(nonce)
+            out.put(replyMacV11(secret, nonce, cap, cores, flags, status))
             out.putInt(cap)
             val packed = (status and 0xFF) or ((flags and 0xFFFF) shl 8) or ((cores and 0xFF) shl 24)
             out.putInt(packed)
@@ -1801,23 +1840,40 @@ class RpcService : Service(), ComponentCallbacks2 {
                     totalRead += n
                 }
 
-                val nonce = if (totalRead >= 32) decodeV10Request(clusterSecret, incoming) else null
+                val isV11 = totalRead >= 32 && incoming.copyOfRange(0, 4).contentEquals(HANDSHAKE_MAGIC_V11)
+                val nonce = if (totalRead >= 32) {
+                    if (isV11) decodeV11Request(clusterSecret, incoming) else decodeV10Request(clusterSecret, incoming)
+                } else {
+                    null
+                }
                 if (nonce == null) {
-                    appendLog("Rejected unauthorized v10 handshake from ${socket.inetAddress.hostAddress} (nonce MAC mismatch)")
+                    appendLog("Rejected unauthorized ${if (isV11) "v11" else "v10"} handshake from ${socket.inetAddress.hostAddress} (nonce MAC mismatch)")
                     return@use
                 }
 
                 val snap = _telemetry.value
-                val v10Flags = FLAG_PLATFORM_ANDROID or
+                val vFlags = FLAG_PLATFORM_ANDROID or
                     (if (snap.activeBackend.label.contains("Vulkan", ignoreCase = true)) FLAG_VULKAN_FP16 else 0)
-                val response = buildV10Reply(
-                    secret = clusterSecret,
-                    nonce = nonce,
-                    cap = snap.safeCapMb.toInt(),
-                    cores = snap.bigCoreCount,
-                    flags = v10Flags,
-                    status = if (snap.shouldShedLayers) 2 else if (snap.thermalThrottleThreads > 0) 1 else 0
-                )
+                val vStatus = if (snap.shouldShedLayers) 2 else if (snap.thermalThrottleThreads > 0) 1 else 0
+                val response = if (isV11) {
+                    buildV11Reply(
+                        secret = clusterSecret,
+                        nonce = nonce,
+                        cap = snap.safeCapMb.toInt(),
+                        cores = snap.bigCoreCount,
+                        flags = vFlags,
+                        status = vStatus
+                    )
+                } else {
+                    buildV10Reply(
+                        secret = clusterSecret,
+                        nonce = nonce,
+                        cap = snap.safeCapMb.toInt(),
+                        cores = snap.bigCoreCount,
+                        flags = vFlags,
+                        status = vStatus
+                    )
+                }
                 output.write(response)
                 output.flush()
 
@@ -1825,7 +1881,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                     it.copy(handshakesCompleted = it.handshakesCompleted + 1)
                 }
                 if (totalRead > 0) {
-                    appendLog("Verified nonce-bound GGUF RPC v10 handshake with Master (${socket.inetAddress.hostAddress})")
+                    appendLog("Verified nonce-bound GGUF RPC ${if (isV11) "v11 (HMAC-SHA256)" else "v10 (legacy)"} handshake with Master (${socket.inetAddress.hostAddress})")
                 }
 
                 val bwHeader = ByteArray(8)

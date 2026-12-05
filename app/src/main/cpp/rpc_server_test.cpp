@@ -506,8 +506,56 @@ int main() {
         server_thread.join();
         assert(!serve_ok);
     }
+
+    // 14. GGUF_PROBE_V11 RFC 2104 HMAC-SHA256 golden vectors + live socket negotiation
+    {
+        const uint8_t nonce[8] = {7, 7, 7, 7, 7, 7, 7, 7};
+        uint8_t req_v11[32];
+        encode_v11_request("clusterd-default-hmac-key", nonce, req_v11);
+        assert(bytes_to_hex(req_v11, 32) == "4e31314307070707070707073c54cd88ec651ca65042c4e0adc684ed9440c266");
+
+        uint8_t rep_v11[32];
+        encode_v11_reply("clusterd-default-hmac-key", nonce, 4096, 8, 64, 0, rep_v11);
+        assert(bytes_to_hex(rep_v11, 32) == "474755460b000000070707070707070724920d88229f7cff0010000000400008");
+
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        assert(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        assert(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t len = sizeof(addr);
+        assert(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        assert(listen(srv, 4) == 0);
+
+        bool v11_ok = false;
+        std::thread server_thread([srv, &v11_ok]() {
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            int client = accept(srv, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (client >= 0) {
+                v11_ok = serve_v10_client(client, "clusterd-default-hmac-key", 4096, 8, 64, 0);
+                close(client);
+            }
+            close(srv);
+        });
+
+        int cli = socket(AF_INET, SOCK_STREAM, 0);
+        assert(cli >= 0);
+        assert(connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(write_all(cli, req_v11, sizeof(req_v11)));
+        uint8_t live_rep[32];
+        assert(read_exact(cli, live_rep, sizeof(live_rep)));
+        assert(bytes_to_hex(live_rep, 32) == "474755460b000000070707070707070724920d88229f7cff0010000000400008");
+        close(cli);
+        server_thread.join();
+        assert(v11_ok);
+    }
 #endif
 
-    std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10 handshake & BWPR socket tests passed!" << std::endl;
+    std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10/v11 handshake & BWPR socket tests passed!" << std::endl;
     return 0;
 }

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { encodeQrMatrix } from './src/domain/qrEncoder';
 import {
   ApiErrorResponse,
   BackendTuningConfig,
@@ -107,7 +108,7 @@ import {
   classifyNodeAccelerationProfile,
   createDefaultBackendTuningConfig,
 } from './src/domain/backendTuner';
-import { encodeV10Request, verifyV10Reply } from './src/domain/clusterAuth';
+import { encodeV10Request, verifyV10Reply, encodeV11Request, verifyV11Reply } from './src/domain/clusterAuth';
 import {
   buildStarClusterNodes,
   computeAndroidSafeCap,
@@ -198,20 +199,24 @@ interface TcpV10ProbeResult {
   status: number;
   rttMs: number;
   bwMbps: number;
+  protocolVersion?: 10 | 11;
   error?: string;
 }
 
-function probeSingleV10AndBwpr(
+function probeSingleProtocolAndBwpr(
   host: string,
   port: number,
   secret: string,
   runBwpr: boolean,
+  protocolVersion: 10 | 11,
   timeoutMs = 2200
 ): Promise<TcpV10ProbeResult> {
   return new Promise((resolve) => {
     const startNs = process.hrtime.bigint();
     const nonce = new Uint8Array(crypto.randomBytes(8));
-    const reqFrame = Buffer.from(encodeV10Request(secret, nonce));
+    const reqFrame = Buffer.from(
+      protocolVersion === 11 ? encodeV11Request(secret, nonce) : encodeV10Request(secret, nonce)
+    );
     const sock = new net.Socket();
     let settled = false;
     let recvBuf = Buffer.alloc(0);
@@ -248,7 +253,11 @@ function probeSingleV10AndBwpr(
         const replyFrame = new Uint8Array(recvBuf.subarray(0, 32));
         recvBuf = recvBuf.subarray(32);
         v10RttMs = Number(process.hrtime.bigint() - startNs) / 1e6;
-        if (!verifyV10Reply(secret, replyFrame, nonce)) {
+        const verified =
+          protocolVersion === 11
+            ? verifyV11Reply(secret, replyFrame, nonce)
+            : verifyV10Reply(secret, replyFrame, nonce);
+        if (!verified) {
           return finish({
             ok: false,
             safeCapMb: 0,
@@ -257,7 +266,8 @@ function probeSingleV10AndBwpr(
             status: 2,
             rttMs: v10RttMs,
             bwMbps: 0,
-            error: 'HANDSHAKE_FAILED: GGUF_PROBE_V10 MAC mismatch or unauthorized worker',
+            protocolVersion,
+            error: `HANDSHAKE_FAILED: GGUF_PROBE_V${protocolVersion} MAC mismatch or unauthorized worker`,
           });
         }
         const view = new DataView(replyFrame.buffer, replyFrame.byteOffset, replyFrame.byteLength);
@@ -276,6 +286,7 @@ function probeSingleV10AndBwpr(
             status: decodedStatus,
             rttMs: Number(v10RttMs.toFixed(2)),
             bwMbps: 0,
+            protocolVersion,
           });
         }
 
@@ -390,12 +401,30 @@ function probeSingleV10AndBwpr(
   });
 }
 
+async function probeSingleV10AndBwpr(
+  host: string,
+  port: number,
+  secret: string,
+  runBwpr: boolean,
+  timeoutMs = 2200
+): Promise<TcpV10ProbeResult> {
+  const v11 = await probeSingleProtocolAndBwpr(host, port, secret, runBwpr, 11, timeoutMs);
+  if (v11.ok) {
+    return { ...v11, protocolVersion: 11 };
+  }
+  const v10 = await probeSingleProtocolAndBwpr(host, port, secret, runBwpr, 10, timeoutMs);
+  if (v10.ok) {
+    return { ...v10, protocolVersion: 10 };
+  }
+  return v11;
+}
+
 async function probeWorkerTcpV10AndBwpr(
   host: string,
   port: number,
   secret = CLUSTER_SECRET
 ): Promise<TcpV10ProbeResult> {
-  // Run 2 quick v10 samples + 1 v10+BWPR sample for p95 RTT & throughput verification
+  // Run 2 quick handshake samples (v11 preferred, v10 fallback) + BWPR throughput verification
   const rtts: number[] = [];
   let lastGood: TcpV10ProbeResult | null = null;
   for (let i = 0; i < 2; i++) {
@@ -2146,45 +2175,64 @@ function computeCrc8Hex(input: string): string {
   return crc.toString(16).padStart(2, '0');
 }
 
+interface EphemeralPairingTicket {
+  code: string;
+  endpoint: string;
+  rpcPort: number;
+  createdAtEpochS: number;
+  expiresAtEpochS: number;
+  consumed: boolean;
+}
+
+const PAIRING_CODE_TTL_SECS = 300;
+const ephemeralPairingTickets = new Map<string, EphemeralPairingTicket>();
+
+function pruneExpiredPairingTickets(nowEpochS: number): void {
+  for (const [code, ticket] of ephemeralPairingTickets.entries()) {
+    if (ticket.consumed || ticket.expiresAtEpochS <= nowEpochS) {
+      ephemeralPairingTickets.delete(code);
+    }
+  }
+}
+
 function buildWifiDirectQrPayload(): WifiDirectQrPayload {
-  const ssid = 'DIRECT-SL-SilicaCluster';
-  const passphrase = 'silica-p2p-direct-key';
+  const ssid = 'SILICA-P2P';
   const endpoint = `${getPrimaryIp()}:${PORT}`;
-  const authHashHex = crypto
-    .createHmac('sha256', CLUSTER_SECRET)
-    .update(`${ssid}|${endpoint}`)
-    .digest('hex')
-    .slice(0, 16);
-  const basePayload = `SILICA_P2P_V1|${ssid}|${passphrase}|${endpoint}|${authHashHex}`;
-  const crc8Hex = computeCrc8Hex(basePayload);
-  const rawPayload = `${basePayload}|${crc8Hex}`;
-  const seed = crypto.createHash('sha256').update(rawPayload).digest();
-  const matrix21x21: boolean[][] = Array.from({ length: 21 }, (_, r) =>
-    Array.from({ length: 21 }, (__, c) => {
-      const inTopLeft = r < 7 && c < 7;
-      const inTopRight = r < 7 && c >= 14;
-      const inBottomLeft = r >= 14 && c < 7;
-      if (inTopLeft || inTopRight || inBottomLeft) {
-        const lr = r >= 14 ? r - 14 : r;
-        const lc = c >= 14 ? c - 14 : c;
-        const border = lr === 0 || lr === 6 || lc === 0 || lc === 6;
-        const center = lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4;
-        return border || center;
-      }
-      const bitIdx = (r * 21 + c) % (seed.length * 8);
-      const byteVal = seed[Math.floor(bitIdx / 8)] ?? 0;
-      return ((byteVal >> (bitIdx % 8)) & 1) === 1;
-    })
-  );
-  return {
-    version: 'SILICA_P2P_V1',
-    ssid,
-    passphrase,
+  const nowEpochS = Math.floor(Date.now() / 1000);
+  pruneExpiredPairingTickets(nowEpochS);
+
+  const pairingCode = crypto.randomBytes(16).toString('hex');
+  const expiresAtEpochS = nowEpochS + PAIRING_CODE_TTL_SECS;
+  ephemeralPairingTickets.set(pairingCode, {
+    code: pairingCode,
     endpoint,
-    authHashHex,
+    rpcPort: 50055,
+    createdAtEpochS: nowEpochS,
+    expiresAtEpochS,
+    consumed: false,
+  });
+
+  // Never embed CLUSTER_API_TOKEN or CLUSTER_SECRET into the QR payload.
+  const rawPayload = `clusterd://pair?master=${endpoint}&rpc=50055&code=${pairingCode}`;
+  const crc8Hex = computeCrc8Hex(rawPayload).toUpperCase();
+  const qrEncoded = encodeQrMatrix(rawPayload);
+
+  return {
+    version: 'SILICA_PAIR_V2',
+    ssid,
+    passphrase: '',
+    endpoint,
+    authHashHex: 'ephemeral-code',
     crc8Hex,
     rawPayload,
-    matrix21x21,
+    matrix: qrEncoded.matrix,
+    matrixSize: qrEncoded.size,
+    svg: qrEncoded.svg,
+    matrix21x21: qrEncoded.matrix,
+    pairingCode,
+    expiresAtEpochS,
+    ttlSeconds: PAIRING_CODE_TTL_SECS,
+    singleUse: true,
   };
 }
 
@@ -3944,6 +3992,37 @@ async function startServer() {
     }
   );
 
+  app.post('/api/pairing/claim', (req, res) => {
+    if (!isRecord(req.body)) {
+      return res.status(400).json({ ok: false, error: 'Pairing claim body must be a JSON object' });
+    }
+    const code = String(req.body.code || '').trim();
+    if (!code || code.length > 128) {
+      return res.status(400).json({ ok: false, error: 'Pairing code is required' });
+    }
+    const ticket = ephemeralPairingTickets.get(code);
+    if (!ticket) {
+      return res.status(401).json({ ok: false, error: 'Invalid or unknown pairing code' });
+    }
+    const nowEpochS = Math.floor(Date.now() / 1000);
+    if (ticket.consumed) {
+      return res.status(410).json({ ok: false, error: 'Pairing code already redeemed' });
+    }
+    if (nowEpochS >= ticket.expiresAtEpochS) {
+      ephemeralPairingTickets.delete(code);
+      return res.status(410).json({ ok: false, error: 'Pairing code expired' });
+    }
+    ticket.consumed = true;
+    return res.json({
+      ok: true,
+      endpoint: ticket.endpoint,
+      rpcPort: ticket.rpcPort,
+      issuedAtEpochS: ticket.createdAtEpochS,
+      singleUseConsumed: true,
+      apiToken: process.env.CLUSTER_API_TOKEN?.trim() || null,
+    });
+  });
+
   app.post(
     '/api/network/wifi-direct/connect',
     checkBearerAuth,
@@ -3959,19 +4038,37 @@ async function startServer() {
         return res.status(400).json({ ok: false, error: 'Wi-Fi Direct connect payload must be a JSON object' });
       }
       const rawPayload = String(req.body.rawPayload || '').trim();
+      const providedCrc = String(req.body.crc8Hex || '').trim().toLowerCase();
+      if (rawPayload.startsWith('clusterd://pair?') || rawPayload.startsWith('silica://pair?')) {
+        const expectedCrc = computeCrc8Hex(rawPayload).toLowerCase();
+        if (!providedCrc || providedCrc !== expectedCrc) {
+          return res.status(400).json({
+            ok: false,
+            verified: false,
+            error: `CRC-8 mismatch (expected ${expectedCrc}, got ${providedCrc || 'missing'})`,
+          });
+        }
+        return res.json({
+          ok: true,
+          verified: true,
+          endpoint: `${getPrimaryIp()}:${PORT}`,
+          ssid: 'SILICA-P2P',
+          message: 'Pairing URI integrity verified (CRC-8 OK)',
+        });
+      }
       const parts = rawPayload.split('|');
       if (parts.length !== 6 || parts[0] !== 'SILICA_P2P_V1') {
-        return res.status(400).json({ ok: false, error: 'Malformed SILICA_P2P_V1 QR payload' });
+        return res.status(400).json({ ok: false, error: 'Malformed pairing QR payload' });
       }
       const basePayload = parts.slice(0, 5).join('|');
       const payloadCrc = parts[5].toLowerCase();
-      const providedCrc = String(req.body.crc8Hex || payloadCrc).trim().toLowerCase();
+      const crcToCheck = providedCrc || payloadCrc;
       const expectedCrc = computeCrc8Hex(basePayload).toLowerCase();
-      if (payloadCrc !== expectedCrc || providedCrc !== expectedCrc) {
+      if (payloadCrc !== expectedCrc || crcToCheck !== expectedCrc) {
         return res.status(400).json({
           ok: false,
           verified: false,
-          error: `CRC-8 mismatch (expected ${expectedCrc}, got ${providedCrc})`,
+          error: `CRC-8 mismatch (expected ${expectedCrc}, got ${crcToCheck})`,
         });
       }
       return res.json({

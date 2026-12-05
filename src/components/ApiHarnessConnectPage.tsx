@@ -9,6 +9,8 @@ import {
   Loader2,
   Network,
   Play,
+  QrCode,
+  RefreshCw,
   Sliders,
   Sparkles,
   Terminal,
@@ -22,6 +24,7 @@ import {
   GgufModelPreset,
   LiveHardwareProbe,
   StarClusterPlan,
+  WifiDirectQrPayload,
 } from '../types/starCluster';
 import { estimateKvCacheMb } from '../domain/backendTuner';
 
@@ -92,6 +95,32 @@ export const ApiHarnessConnectPage: React.FC<ApiHarnessConnectPageProps> = ({
     benchmarks: 0,
     history: 0,
   });
+  const [pairingQr, setPairingQr] = useState<WifiDirectQrPayload | null>(null);
+  const [loadingQr, setLoadingQr] = useState(false);
+  const [nowEpochS, setNowEpochS] = useState(() => Math.floor(Date.now() / 1000));
+
+  const fetchPairingQr = async () => {
+    setLoadingQr(true);
+    try {
+      const res = await apiFetch('/api/network/wifi-direct/qr');
+      if (res.ok) {
+        const data = (await res.json()) as { qr?: WifiDirectQrPayload };
+        if (data.qr) setPairingQr(data.qr);
+      }
+    } finally {
+      setLoadingQr(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchPairingQr();
+  }, []);
+
+  useEffect(() => {
+    if (!pairingQr?.expiresAtEpochS) return;
+    const id = window.setInterval(() => setNowEpochS(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(id);
+  }, [pairingQr?.expiresAtEpochS]);
 
   useEffect(() => {
     Promise.all([
@@ -599,6 +628,98 @@ opencode --provider openai --model "${activeModel.id}"`,
           </div>
         </section>
       )}
+
+      {/* Scannable Single-Use Worker Pairing QR */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <QrCode className="w-4 h-4 text-emerald-500" />
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+                Worker Pairing QR (ISO 18004 · Single-Use)
+              </h2>
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+              Scan from the Android worker app to claim a one-time pairing session via{' '}
+              <code className="font-mono-num">/api/pairing/claim</code>. Reusable bearer tokens and cluster secrets are never embedded in the QR.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchPairingQr()}
+            disabled={loadingQr}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] hover:bg-[var(--surface-3)] text-xs font-medium text-[var(--text-primary)] disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingQr ? 'animate-spin' : ''}`} />
+            Regenerate Pairing Code
+          </button>
+        </div>
+
+        {pairingQr && Array.isArray(pairingQr.matrix) && pairingQr.matrix.length >= 21 ? (
+          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+            <div
+              className="rounded-lg border border-[var(--border-subtle)] bg-white p-2 shrink-0"
+              data-testid="worker-pairing-qr"
+            >
+              {(() => {
+                const mat = pairingQr.matrix;
+                const size = mat.length;
+                const qz = 4;
+                const full = size + qz * 2;
+                const dParts: string[] = [];
+                for (let r = 0; r < size; r++) {
+                  for (let c = 0; c < size; c++) {
+                    if (mat[r][c]) {
+                      dParts.push(`M${c + qz},${r + qz}h1v1h-1z`);
+                    }
+                  }
+                }
+                return (
+                  <svg
+                    width={168}
+                    height={168}
+                    viewBox={`0 0 ${full} ${full}`}
+                    shapeRendering="crispEdges"
+                    role="img"
+                    aria-label="Single-use worker pairing QR code"
+                  >
+                    <rect width={full} height={full} fill="#ffffff" />
+                    <path d={dParts.join('')} fill="#0f172a" />
+                  </svg>
+                );
+              })()}
+            </div>
+            <div className="space-y-1.5 text-xs min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 font-mono-num">
+                <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 text-[11px] font-semibold">
+                  {pairingQr.matrix.length}×{pairingQr.matrix.length} QR-M
+                </span>
+                {pairingQr.expiresAtEpochS && (
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    {Math.max(0, pairingQr.expiresAtEpochS - nowEpochS) > 0
+                      ? `Expires in ${Math.floor(Math.max(0, pairingQr.expiresAtEpochS - nowEpochS) / 60)}m ${Math.max(0, pairingQr.expiresAtEpochS - nowEpochS) % 60}s`
+                      : 'Expired — regenerate code'}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Coordinator endpoint:{' '}
+                <code className="font-mono-num text-[var(--text-primary)]">{pairingQr.endpoint}</code>
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] break-all">
+                URI:{' '}
+                <code className="font-mono-num text-[var(--text-secondary)]">
+                  {pairingQr.rawPayload}
+                </code>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="text-xs text-[var(--text-muted)]">
+            Generating scannable pairing QR...
+          </div>
+        )}
+      </section>
 
       {/* Engine Diagnostics Footer */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4 space-y-2.5">

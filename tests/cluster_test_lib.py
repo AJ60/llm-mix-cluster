@@ -6,6 +6,8 @@ namespace verification suites.
 """
 
 from dataclasses import dataclass
+import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -26,7 +28,11 @@ GUEST_WORKER_SCRIPT = TESTS_DIR / "qemu" / "guest_rpc_worker.py"
 HANDSHAKE_CHALLENGE = b"GGUF_PROBE_V10"
 REPLY_CHALLENGE_V10 = b"GGUF_REPLY_V10"
 HANDSHAKE_MAGIC_V10 = b"NONC"
+HANDSHAKE_CHALLENGE_V11 = b"GGUF_PROBE_V11"
+REPLY_CHALLENGE_V11 = b"GGUF_REPLY_V11"
+HANDSHAKE_MAGIC_V11 = b"N11C"
 RPC_PROTOCOL_VERSION = 10
+RPC_PROTOCOL_VERSION_V11 = 11
 MASK_64 = (1 << 64) - 1
 
 
@@ -107,12 +113,63 @@ def decode_v10_reply(secret: str, frame: bytes, nonce: bytes) -> dict | None:
 
 
 def hmac_equal(a: bytes, b: bytes) -> bool:
-    if len(a) != len(b):
-        return False
-    diff = 0
-    for x, y in zip(a, b):
-        diff |= x ^ y
-    return diff == 0
+    return hmac.compare_digest(a, b)
+
+
+def encode_v11_request(secret: str, nonce: bytes) -> bytes:
+    mac = hmac.new(secret.encode("utf-8"), HANDSHAKE_CHALLENGE_V11 + nonce, hashlib.sha256).digest()
+    return HANDSHAKE_MAGIC_V11 + nonce + mac[:20]
+
+
+def decode_v11_request(secret: str, frame: bytes) -> bytes | None:
+    if len(frame) < 32 or frame[0:4] != HANDSHAKE_MAGIC_V11:
+        return None
+    nonce = frame[4:12]
+    expected = encode_v11_request(secret, nonce)
+    return nonce if hmac.compare_digest(frame[12:32], expected[12:32]) else None
+
+
+def reply_mac_v11(secret: str, nonce: bytes, cap: int, cores: int, flags: int, status: int) -> bytes:
+    data = (
+        REPLY_CHALLENGE_V11
+        + nonce
+        + struct.pack("<I", cap)
+        + bytes([cores])
+        + struct.pack("<H", flags)
+        + bytes([status])
+    )
+    return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).digest()[:8]
+
+
+def encode_v11_reply(secret: str, nonce: bytes, cap: int, cores: int, flags: int, status: int) -> bytes:
+    packed = (status & 0xFF) | ((flags & 0xFFFF) << 8) | ((cores & 0xFF) << 24)
+    return (
+        b"GGUF"
+        + struct.pack("<I", RPC_PROTOCOL_VERSION_V11)
+        + nonce
+        + reply_mac_v11(secret, nonce, cap, cores, flags, status)
+        + struct.pack("<II", cap, packed)
+    )
+
+
+def decode_v11_reply(secret: str, frame: bytes, nonce: bytes) -> dict | None:
+    if len(frame) < 32 or frame[0:4] != b"GGUF" or struct.unpack("<I", frame[4:8])[0] != RPC_PROTOCOL_VERSION_V11:
+        return None
+    if frame[8:16] != nonce:
+        return None
+    cap, packed = struct.unpack("<II", frame[24:32])
+    status = packed & 0xFF
+    flags = (packed >> 8) & 0xFFFF
+    cores = (packed >> 24) & 0xFF
+    if not hmac.compare_digest(frame[16:24], reply_mac_v11(secret, nonce, cap, cores, flags, status)):
+        return None
+    return {
+        "rpc_version": RPC_PROTOCOL_VERSION_V11,
+        "safe_cap_mb": cap,
+        "big_cores": cores,
+        "flags": flags,
+        "status": {0: "READY", 1: "THROTTLED", 2: "SHED_LAYERS"}.get(status, "SHED_LAYERS"),
+    }
 
 
 def decode_gguf_handshake_frame(raw: bytes) -> dict | None:
@@ -134,13 +191,11 @@ def decode_gguf_handshake_frame(raw: bytes) -> dict | None:
     }
 
 
-def probe_tcp_rpc_handshake(host: str, port: int, secret: str, timeout: float = 3.0) -> tuple[bool, dict | None, float]:
-    """Performs a live TCP + 32-byte keyed nonce-bound GGUF/RPC v10 handshake against a VM worker."""
+def _probe_tcp_once(host: str, port: int, req: bytes, timeout: float) -> tuple[bytes, float]:
     start = time.perf_counter()
-    nonce = os.urandom(8)
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
-        sock.sendall(encode_v10_request(secret, nonce))
+        sock.sendall(req)
         reply = b""
         while len(reply) < 32:
             chunk = sock.recv(32 - len(reply))
@@ -148,8 +203,24 @@ def probe_tcp_rpc_handshake(host: str, port: int, secret: str, timeout: float = 
                 break
             reply += chunk
     rtt_ms = (time.perf_counter() - start) * 1000.0
-    decoded = decode_v10_reply(secret, reply, nonce)
-    return (decoded is not None), decoded, rtt_ms
+    return reply, rtt_ms
+
+
+def probe_tcp_rpc_handshake(host: str, port: int, secret: str, timeout: float = 3.0) -> tuple[bool, dict | None, float]:
+    """Performs a live TCP 32-byte handshake, negotiating v11 HMAC-SHA256 first with v10 fallback."""
+    nonce_v11 = os.urandom(8)
+    try:
+        reply_v11, rtt_v11 = _probe_tcp_once(host, port, encode_v11_request(secret, nonce_v11), timeout)
+        decoded_v11 = decode_v11_reply(secret, reply_v11, nonce_v11)
+        if decoded_v11 is not None:
+            return True, decoded_v11, rtt_v11
+    except OSError:
+        pass
+
+    nonce_v10 = os.urandom(8)
+    reply_v10, rtt_v10 = _probe_tcp_once(host, port, encode_v10_request(secret, nonce_v10), timeout)
+    decoded_v10 = decode_v10_reply(secret, reply_v10, nonce_v10)
+    return (decoded_v10 is not None), decoded_v10, rtt_v10
 
 
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
