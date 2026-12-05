@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -29,6 +30,9 @@ data class SilicaEngineConfig(
     val masterBaseUrl: String = "http://127.0.0.1:3000",
     val clusterSecret: String = "clusterd-default-hmac-key",
     val tensorCacheEnabled: Boolean = true,
+    val tensorCacheCapMb: Int = 2048,
+    val tensorCacheAutoEvictEnabled: Boolean = true,
+    val pinnedCacheModelKeys: Set<String> = emptySet(),
     val temperature: Float = 0.7f,
     val systemPrompt: String = "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
     val darkTheme: Boolean = true,
@@ -51,6 +55,9 @@ class SilicaPreferencesRepository(private val context: Context) {
         val MASTER_BASE_URL = stringPreferencesKey("master_base_url")
         val CLUSTER_SECRET = stringPreferencesKey("cluster_secret")
         val TENSOR_CACHE_ENABLED = booleanPreferencesKey("tensor_cache_enabled")
+        val TENSOR_CACHE_CAP_MB = intPreferencesKey("tensor_cache_cap_mb")
+        val TENSOR_CACHE_AUTO_EVICT = booleanPreferencesKey("tensor_cache_auto_evict")
+        val PINNED_CACHE_MODELS = stringSetPreferencesKey("pinned_cache_models")
         val TEMPERATURE = floatPreferencesKey("temperature")
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
@@ -72,6 +79,9 @@ class SilicaPreferencesRepository(private val context: Context) {
             masterBaseUrl = prefs[Keys.MASTER_BASE_URL] ?: "http://127.0.0.1:3000",
             clusterSecret = prefs[Keys.CLUSTER_SECRET] ?: "clusterd-default-hmac-key",
             tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
+            tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
+            tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
+            pinnedCacheModelKeys = prefs[Keys.PINNED_CACHE_MODELS] ?: emptySet(),
             temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0f, 1.5f),
             systemPrompt = prefs[Keys.SYSTEM_PROMPT]
                 ?: "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
@@ -96,6 +106,9 @@ class SilicaPreferencesRepository(private val context: Context) {
                 masterBaseUrl = prefs[Keys.MASTER_BASE_URL] ?: "http://127.0.0.1:3000",
                 clusterSecret = prefs[Keys.CLUSTER_SECRET] ?: "clusterd-default-hmac-key",
                 tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
+                tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
+                tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
+                pinnedCacheModelKeys = prefs[Keys.PINNED_CACHE_MODELS] ?: emptySet(),
                 temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0f, 1.5f),
                 systemPrompt = prefs[Keys.SYSTEM_PROMPT]
                     ?: "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
@@ -116,6 +129,9 @@ class SilicaPreferencesRepository(private val context: Context) {
             prefs[Keys.MASTER_BASE_URL] = next.masterBaseUrl.trim().trimEnd('/')
             prefs[Keys.CLUSTER_SECRET] = next.clusterSecret
             prefs[Keys.TENSOR_CACHE_ENABLED] = next.tensorCacheEnabled
+            prefs[Keys.TENSOR_CACHE_CAP_MB] = next.tensorCacheCapMb.coerceIn(256, 8192)
+            prefs[Keys.TENSOR_CACHE_AUTO_EVICT] = next.tensorCacheAutoEvictEnabled
+            prefs[Keys.PINNED_CACHE_MODELS] = next.pinnedCacheModelKeys
             prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 1.5f)
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
             prefs[Keys.DARK_THEME] = next.darkTheme

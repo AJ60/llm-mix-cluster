@@ -432,6 +432,16 @@ private fun SilicaTabBody(
                 onRefreshCluster = { viewModel.syncWithMaster() },
                 onRemoveManualPeer = viewModel::removeManualPeer,
                 onToggleTensorCache = viewModel::toggleTensorCache,
+                onSetTensorCacheCapMb = viewModel::setTensorCacheCapMb,
+                onToggleTensorCacheAutoEvict = viewModel::setTensorCacheAutoEvict,
+                onTogglePinCachedModel = viewModel::togglePinCachedModel,
+                onRunTensorCachePolicyNow = viewModel::runTensorCachePolicyNow,
+                onRefreshTensorCache = viewModel::refreshTensorCache,
+                onVerifyTensorCache = viewModel::verifyTensorCacheIntegrity,
+                onPurgeCorruptCache = viewModel::purgeCorruptCacheFiles,
+                onEvictCachedModel = viewModel::evictCachedModel,
+                onTrimOldestCachedModel = viewModel::trimOldestCachedModel,
+                onClearUnpinnedCache = viewModel::clearUnpinnedCachedModels,
                 onClearTensorCache = viewModel::clearTensorCache
             )
             SilicaTab.CHAT -> SilicaChatScreen(

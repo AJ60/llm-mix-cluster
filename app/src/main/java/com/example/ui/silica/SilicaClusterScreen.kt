@@ -34,7 +34,6 @@ import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Smartphone
-import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,8 +43,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -78,11 +75,20 @@ fun SilicaClusterScreen(
     onRefreshCluster: () -> Unit,
     onRemoveManualPeer: (String) -> Unit,
     onToggleTensorCache: (Boolean) -> Unit,
+    onSetTensorCacheCapMb: (Int) -> Unit,
+    onToggleTensorCacheAutoEvict: (Boolean) -> Unit,
+    onTogglePinCachedModel: (String) -> Unit,
+    onRunTensorCachePolicyNow: () -> Unit,
+    onRefreshTensorCache: () -> Unit,
+    onVerifyTensorCache: () -> Unit,
+    onPurgeCorruptCache: () -> Unit,
+    onEvictCachedModel: (String) -> Unit,
+    onTrimOldestCachedModel: () -> Unit,
+    onClearUnpinnedCache: () -> Unit,
     onClearTensorCache: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val tel = uiState.telemetry
-    val cache = uiState.cacheStats
 
     LazyColumn(
         modifier = Modifier
@@ -332,105 +338,28 @@ fun SilicaClusterScreen(
             }
         }
 
-        // 4. First-Run Tensor Cache Card
+        // 4. Tensor Cache Dashboard (Storage Gauge, Per-Model Weights, Telemetry & LRU Policy)
         item {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(1.dp, cs.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Storage,
-                                contentDescription = stringResource(R.string.cluster_cache_title),
-                                tint = cs.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column {
-                                Text(
-                                    text = stringResource(R.string.cluster_cache_title),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = cs.onSurface
-                                )
-                                Text(
-                                    text = cache.statusLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (cache.isEnabled) cs.primary else cs.onSurfaceVariant
-                                )
-                            }
-                        }
-                        Switch(
-                            checked = uiState.config.tensorCacheEnabled,
-                            onCheckedChange = onToggleTensorCache,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = cs.onPrimary,
-                                checkedTrackColor = cs.primary
-                            ),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("tensor_cache_switch")
-                        )
-                    }
-
-                    Text(
-                        text = stringResource(R.string.cluster_cache_subtitle),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.onSurfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ClusterMetricPill(
-                            label = "ON DISK",
-                            value = "${"%.1f".format(cache.cachedMb)} MB",
-                            accent = cs.secondary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        ClusterMetricPill(
-                            label = "SHARDS",
-                            value = "${cache.layerCount}",
-                            accent = cs.primary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        ClusterMetricPill(
-                            label = "SAVED",
-                            value = "${"%.1f".format(cache.bandwidthSavedMb)} MB",
-                            accent = cs.primary,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        OutlinedButton(
-                            onClick = onClearTensorCache,
-                            border = BorderStroke(1.dp, cs.outline),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("clear_tensor_cache_button")
-                        ) {
-                            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(stringResource(R.string.cluster_cache_clear))
-                        }
-                    }
-                }
-            }
+            SilicaTensorCacheDashboard(
+                cacheStats = uiState.cacheStats,
+                cacheEnabled = uiState.config.tensorCacheEnabled,
+                storageCapMb = uiState.config.tensorCacheCapMb,
+                autoEvictEnabled = uiState.config.tensorCacheAutoEvictEnabled,
+                isVerifying = uiState.isVerifyingCache,
+                isRefreshing = uiState.isRefreshingCache,
+                onToggleCache = onToggleTensorCache,
+                onSetCapMb = onSetTensorCacheCapMb,
+                onToggleAutoEvict = onToggleTensorCacheAutoEvict,
+                onTogglePinModel = onTogglePinCachedModel,
+                onRunPolicyNow = onRunTensorCachePolicyNow,
+                onRefresh = onRefreshTensorCache,
+                onVerifyIntegrity = onVerifyTensorCache,
+                onPurgeCorrupt = onPurgeCorruptCache,
+                onEvictModel = onEvictCachedModel,
+                onTrimOldest = onTrimOldestCachedModel,
+                onClearUnpinned = onClearUnpinnedCache,
+                onClearAll = onClearTensorCache
+            )
         }
     }
 }

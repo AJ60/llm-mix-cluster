@@ -20,6 +20,8 @@ import com.example.data.SilicaMasterApiClient
 import com.example.data.SilicaRepository
 import com.example.service.AutoFixAction
 import com.example.service.DeviceTelemetryState
+import com.example.service.EvictionPolicyConfig
+import com.example.service.EvictionTrigger
 import com.example.service.RpcService
 import com.example.service.TensorCacheManager
 import com.example.service.VulkanDriverStabilityStore
@@ -32,12 +34,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.example.service.TensorCacheStats
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SilicaViewModel(
@@ -55,6 +60,9 @@ class SilicaViewModel(
     private val isStreamingChat = MutableStateFlow(false)
     private val liveStreamingTokPerSec = MutableStateFlow(0f)
     private val cacheRefreshNonce = MutableStateFlow(0)
+    private val tensorCacheStats = MutableStateFlow(TensorCacheStats())
+    private val isVerifyingCache = MutableStateFlow(false)
+    private val isRefreshingCache = MutableStateFlow(false)
     private val statusBanner = MutableStateFlow<String?>(null)
 
     private val showQrDialog = MutableStateFlow(false)
@@ -133,15 +141,23 @@ class SilicaViewModel(
         )
     }
 
+    private val cacheBundleFlow = combine(
+        tensorCacheStats,
+        isVerifyingCache,
+        isRefreshingCache,
+        statusBanner
+    ) { stats, verifying, refreshing, banner ->
+        CacheUiBundle(stats, verifying, refreshing, banner)
+    }
+
     val uiState: StateFlow<SilicaUiState> = combine(
         coreBundleFlow,
         chatBundleFlow,
         modalBundleFlow,
-        combine(activeTab, logFilter, isProbingMaster, liveModels, combine(cacheRefreshNonce, statusBanner) { n, b -> n to b }) { tab, filter, probing, models, extra ->
-            UiMisc(tab, filter, probing, models, extra.first, extra.second)
+        combine(activeTab, logFilter, isProbingMaster, liveModels, cacheBundleFlow) { tab, filter, probing, models, cacheBundle ->
+            UiMisc(tab, filter, probing, models, cacheBundle)
         }
     ) { core, chat, modals, misc ->
-        val cacheStats = TensorCacheManager.getStats(app, enabled = core.config.tensorCacheEnabled)
         val mergedPeers = buildMergedPeerList(
             telemetry = core.telemetry,
             config = core.config,
@@ -153,7 +169,9 @@ class SilicaViewModel(
             activeTab = misc.tab,
             telemetry = core.telemetry,
             config = core.config,
-            cacheStats = cacheStats,
+            cacheStats = misc.cache.stats,
+            isVerifyingCache = misc.cache.isVerifying,
+            isRefreshingCache = misc.cache.isRefreshing,
             masterHealth = core.masterHealth,
             isProbingMaster = misc.probing,
             liveModels = misc.models,
@@ -171,7 +189,7 @@ class SilicaViewModel(
             showAddPeerDialog = modals.showAddPeer,
             showDiagnosticsDialog = modals.showDiag,
             showSessionsDialog = modals.showSessions,
-            statusBannerMessage = misc.banner
+            statusBannerMessage = misc.cache.banner
         )
     }.stateIn(
         scope = viewModelScope,
@@ -179,16 +197,116 @@ class SilicaViewModel(
         initialValue = SilicaUiState(telemetry = RpcService.telemetry.value)
     )
 
+    private data class CacheUiBundle(
+        val stats: TensorCacheStats,
+        val isVerifying: Boolean,
+        val isRefreshing: Boolean,
+        val banner: String?
+    )
+
     private data class UiMisc(
         val tab: SilicaTab,
         val filter: TerminalLogFilter,
         val probing: Boolean,
         val models: List<String>,
-        val cacheNonce: Int,
-        val banner: String?
+        val cache: CacheUiBundle
     )
 
+    private data class CachePolicyWatch(
+        val enabled: Boolean,
+        val capMb: Int,
+        val autoEvict: Boolean,
+        val pinned: Set<String>,
+        val activeModelKey: String
+    )
+
+    private fun resolveActiveModelKey(cfg: SilicaEngineConfig): String {
+        return if (cfg.selectedModelId == "local-gguf" && cfg.localGgufName.isNotBlank()) {
+            cfg.localGgufName
+        } else {
+            cfg.selectedModelId
+        }
+    }
+
+    private fun buildPolicyConfig(cfg: SilicaEngineConfig): EvictionPolicyConfig =
+        EvictionPolicyConfig(
+            enabled = cfg.tensorCacheEnabled && cfg.tensorCacheAutoEvictEnabled,
+            storageCapMb = cfg.tensorCacheCapMb,
+            activeModelKey = resolveActiveModelKey(cfg),
+            pinnedModelKeys = cfg.pinnedCacheModelKeys
+        )
+
+    private fun readCacheStatsBlocking(cfg: SilicaEngineConfig): TensorCacheStats {
+        val activeKey = resolveActiveModelKey(cfg)
+        return TensorCacheManager.getStats(
+            context = app,
+            enabled = cfg.tensorCacheEnabled,
+            storageCapMb = cfg.tensorCacheCapMb,
+            activeModelKey = activeKey,
+            pinnedModelKeys = cfg.pinnedCacheModelKeys,
+            autoEvictEnabled = cfg.tensorCacheAutoEvictEnabled
+        )
+    }
+
     init {
+        // Observe tensor cache preferences & refresh triggers off the main thread
+        viewModelScope.launch {
+            combine(
+                repository.engineConfig
+                    .map { cfg ->
+                        CachePolicyWatch(
+                            enabled = cfg.tensorCacheEnabled,
+                            capMb = cfg.tensorCacheCapMb,
+                            autoEvict = cfg.tensorCacheAutoEvictEnabled,
+                            pinned = cfg.pinnedCacheModelKeys,
+                            activeModelKey = resolveActiveModelKey(cfg)
+                        )
+                    }
+                    .distinctUntilChanged(),
+                cacheRefreshNonce
+            ) { watch, _ -> watch }
+                .collect { watch ->
+                    TensorCacheManager.updateRuntimePolicyConfig(
+                        EvictionPolicyConfig(
+                            enabled = watch.enabled && watch.autoEvict,
+                            storageCapMb = watch.capMb,
+                            activeModelKey = watch.activeModelKey,
+                            pinnedModelKeys = watch.pinned
+                        )
+                    )
+                    val stats = withContext(Dispatchers.IO) {
+                        TensorCacheManager.getStats(
+                            context = app,
+                            enabled = watch.enabled,
+                            storageCapMb = watch.capMb,
+                            activeModelKey = watch.activeModelKey,
+                            pinnedModelKeys = watch.pinned,
+                            autoEvictEnabled = watch.autoEvict
+                        )
+                    }
+                    tensorCacheStats.value = stats
+                }
+        }
+
+        // Periodic background LRU cache policy enforcement (every 30s)
+        viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(30_000L)
+                val cfg = uiState.value.config
+                if (cfg.tensorCacheEnabled && cfg.tensorCacheAutoEvictEnabled) {
+                    val result = TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.PERIODIC_CHECK,
+                        config = buildPolicyConfig(cfg)
+                    )
+                    if (result.evictedShardCount > 0) {
+                        result.event?.summary?.let { RpcService.logEngineEvent("[CACHE-LRU] $it") }
+                        cacheRefreshNonce.update { it + 1 }
+                    }
+                }
+            }
+        }
+
         // Initial non-root hardware snapshot + auto-calibration on IO
         viewModelScope.launch(Dispatchers.IO) {
             RpcService.refreshStaticHardwareSnapshot(app)
@@ -682,6 +800,233 @@ class SilicaViewModel(
                 if (enabled) "First-run tensor flash cache enabled" else "Tensor flash cache paused"
             )
             cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun setTensorCacheCapMb(capMb: Int) {
+        val clamped = capMb.coerceIn(256, 8192)
+        viewModelScope.launch {
+            val currentCfg = uiState.value.config
+            val updatedCfg = currentCfg.copy(tensorCacheCapMb = clamped)
+            repository.updateEngineConfig { it.copy(tensorCacheCapMb = clamped) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+            RpcService.logEngineEvent("Tensor cache storage cap updated to $clamped MB")
+
+            if (updatedCfg.tensorCacheEnabled && updatedCfg.tensorCacheAutoEvictEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.CAP_CHANGED,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary
+                        ?: "Auto-evicted ${result.evictedShardCount} LRU shard(s)"
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                } else if (result.triggered && result.remainingOverCap && result.skippedProtectedCount > 0) {
+                    statusBanner.value = "Cap lowered, but remaining models are protected (active/pinned)"
+                }
+            }
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun setTensorCacheAutoEvict(enabled: Boolean) {
+        viewModelScope.launch {
+            val updatedCfg = uiState.value.config.copy(tensorCacheAutoEvictEnabled = enabled)
+            repository.updateEngineConfig { it.copy(tensorCacheAutoEvictEnabled = enabled) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+            RpcService.logEngineEvent(
+                if (enabled) "Automated LRU cache eviction enabled (85% headroom target)"
+                else "Automated LRU cache eviction paused"
+            )
+            if (enabled && updatedCfg.tensorCacheEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.MANUAL_POLICY,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary
+                        ?: "Auto-evicted ${result.evictedShardCount} LRU shard(s)"
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                }
+            }
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun togglePinCachedModel(modelKey: String) {
+        viewModelScope.launch {
+            val currentCfg = uiState.value.config
+            val sanitized = TensorCacheManager.sanitizeModelKey(modelKey)
+            val alreadyPinned = sanitized in currentCfg.pinnedCacheModelKeys || modelKey in currentCfg.pinnedCacheModelKeys
+            val nextPins = if (alreadyPinned) {
+                currentCfg.pinnedCacheModelKeys - sanitized - modelKey
+            } else {
+                currentCfg.pinnedCacheModelKeys + sanitized
+            }
+            val updatedCfg = currentCfg.copy(pinnedCacheModelKeys = nextPins)
+            repository.updateEngineConfig { it.copy(pinnedCacheModelKeys = nextPins) }
+            TensorCacheManager.updateRuntimePolicyConfig(buildPolicyConfig(updatedCfg))
+
+            val displayName = uiState.value.cacheStats.models
+                .firstOrNull { it.modelKey == modelKey || it.modelKey == sanitized }
+                ?.displayName ?: modelKey
+            val actionMsg = if (alreadyPinned) "Unpinned $displayName" else "Pinned $displayName (protected from LRU)"
+            RpcService.logEngineEvent("[CACHE] $actionMsg")
+
+            if (alreadyPinned && updatedCfg.tensorCacheEnabled && updatedCfg.tensorCacheAutoEvictEnabled) {
+                val result = withContext(Dispatchers.IO) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.CAP_CHANGED,
+                        config = buildPolicyConfig(updatedCfg)
+                    )
+                }
+                if (result.evictedShardCount > 0) {
+                    val msg = result.event?.summary ?: actionMsg
+                    RpcService.logEngineEvent("[CACHE-LRU] $msg")
+                    statusBanner.value = msg
+                    cacheRefreshNonce.update { it + 1 }
+                    return@launch
+                }
+            }
+            statusBanner.value = actionMsg
+            cacheRefreshNonce.update { it + 1 }
+        }
+    }
+
+    fun runTensorCachePolicyNow() {
+        viewModelScope.launch {
+            isRefreshingCache.value = true
+            val cfg = uiState.value.config
+            val result = withContext(Dispatchers.IO) {
+                TensorCacheManager.enforceEvictionPolicy(
+                    context = app,
+                    trigger = EvictionTrigger.MANUAL_POLICY,
+                    config = buildPolicyConfig(cfg).copy(enabled = true)
+                )
+            }
+            val stats = withContext(Dispatchers.IO) { readCacheStatsBlocking(cfg) }
+            tensorCacheStats.value = stats
+            isRefreshingCache.value = false
+
+            val msg = when {
+                result.evictedShardCount > 0 ->
+                    result.event?.summary ?: "Evicted ${result.evictedShardCount} LRU shard(s)"
+                result.triggered && result.skippedProtectedCount > 0 ->
+                    "All cached shards are protected (active or pinned)"
+                else -> "Cache is within ${cfg.tensorCacheCapMb} MB budget"
+            }
+            RpcService.logEngineEvent("[CACHE-LRU] $msg")
+            statusBanner.value = msg
+        }
+    }
+
+    fun refreshTensorCache() {
+        viewModelScope.launch {
+            isRefreshingCache.value = true
+            val cfg = uiState.value.config
+            val stats = withContext(Dispatchers.IO) {
+                if (cfg.tensorCacheEnabled && cfg.tensorCacheAutoEvictEnabled) {
+                    TensorCacheManager.enforceEvictionPolicy(
+                        context = app,
+                        trigger = EvictionTrigger.PERIODIC_CHECK,
+                        config = buildPolicyConfig(cfg)
+                    )
+                }
+                readCacheStatsBlocking(cfg)
+            }
+            tensorCacheStats.value = stats
+            isRefreshingCache.value = false
+        }
+    }
+
+    fun verifyTensorCacheIntegrity() {
+        if (isVerifyingCache.value) return
+        viewModelScope.launch {
+            isVerifyingCache.value = true
+            val report = withContext(Dispatchers.IO) {
+                TensorCacheManager.verifyIntegrity(app)
+            }
+            val cfg = uiState.value.config
+            tensorCacheStats.value = withContext(Dispatchers.IO) { readCacheStatsBlocking(cfg) }
+            RpcService.logEngineEvent("[CACHE] ${report.summary}")
+            statusBanner.value = report.summary
+            isVerifyingCache.value = false
+        }
+    }
+
+    fun purgeCorruptCacheFiles() {
+        viewModelScope.launch {
+            isVerifyingCache.value = true
+            val removed = withContext(Dispatchers.IO) {
+                TensorCacheManager.purgeCorruptFiles(app)
+            }
+            val cfg = uiState.value.config
+            tensorCacheStats.value = withContext(Dispatchers.IO) { readCacheStatsBlocking(cfg) }
+            val msg = if (removed > 0) "Purged $removed corrupt/orphaned cache file(s)" else "No corrupt cache files found"
+            RpcService.logEngineEvent("[CACHE] $msg")
+            statusBanner.value = msg
+            isVerifyingCache.value = false
+        }
+    }
+
+    fun clearUnpinnedCachedModels() {
+        viewModelScope.launch {
+            isRefreshingCache.value = true
+            val cfg = uiState.value.config
+            val result = withContext(Dispatchers.IO) {
+                TensorCacheManager.evictUnpinnedModels(
+                    context = app,
+                    config = buildPolicyConfig(cfg)
+                )
+            }
+            val stats = withContext(Dispatchers.IO) { readCacheStatsBlocking(cfg) }
+            tensorCacheStats.value = stats
+            isRefreshingCache.value = false
+
+            val msg = if (result.triggered) {
+                result.event?.summary
+                    ?: "Cleared ${result.evictedShardCount} unpinned shard(s) • ${"%.1f".format(result.freedMb)} MB freed"
+            } else {
+                "No unpinned model shards to clear"
+            }
+            RpcService.logEngineEvent("[CACHE-LRU] $msg")
+            statusBanner.value = msg
+        }
+    }
+
+    fun evictCachedModel(modelKey: String) {
+        val targetName = uiState.value.cacheStats.models
+            .firstOrNull { it.modelKey == modelKey }
+            ?.displayName ?: modelKey
+        viewModelScope.launch(Dispatchers.IO) {
+            val freedBytes = TensorCacheManager.evictModel(app, modelKey)
+            val freedMb = freedBytes / (1024f * 1024f)
+            RpcService.logEngineEvent("Evicted cached model $targetName (${"%.1f".format(freedMb)} MB freed)")
+            cacheRefreshNonce.update { it + 1 }
+            statusBanner.value = "Evicted $targetName • ${"%.1f".format(freedMb)} MB freed"
+        }
+    }
+
+    fun trimOldestCachedModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val trimmed = TensorCacheManager.trimOldestModel(app)
+            cacheRefreshNonce.update { it + 1 }
+            if (trimmed != null) {
+                val freedMb = trimmed.second / (1024f * 1024f)
+                RpcService.logEngineEvent("Trimmed oldest cached model ${trimmed.first} (${"%.1f".format(freedMb)} MB freed)")
+                statusBanner.value = "Trimmed ${trimmed.first} • ${"%.1f".format(freedMb)} MB freed"
+            } else {
+                statusBanner.value = "No cached models available to trim"
+            }
         }
     }
 

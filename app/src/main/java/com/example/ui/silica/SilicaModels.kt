@@ -102,6 +102,8 @@ data class SilicaUiState(
     val telemetry: DeviceTelemetryState = DeviceTelemetryState(),
     val config: SilicaEngineConfig = SilicaEngineConfig(),
     val cacheStats: TensorCacheStats = TensorCacheStats(),
+    val isVerifyingCache: Boolean = false,
+    val isRefreshingCache: Boolean = false,
     val masterHealth: MasterHealthResult = MasterHealthResult(reachable = false, detail = "Not probed"),
     val isProbingMaster: Boolean = false,
     val liveModels: List<String> = emptyList(),

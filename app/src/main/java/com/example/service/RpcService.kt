@@ -3591,6 +3591,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                     File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$ggmlPort").exists()
                 ggmlRpcOpcodeReady = isNativeRpcRunning && ggmlReady
                 ggmlRpcPort = if (ggmlRpcOpcodeReady) ggmlPort else 0
+                val evictionResult = TensorCacheManager.enforceEvictionPolicy(
+                    context = applicationContext,
+                    trigger = EvictionTrigger.PERIODIC_CHECK
+                )
+                if (evictionResult.evictedShardCount > 0) {
+                    evictionResult.event?.summary?.let { logEngineEvent("[CACHE-LRU] $it") }
+                }
                 val cacheStats = TensorCacheManager.getStats(applicationContext, enabled = true)
 
                 val jsonPayload = org.json.JSONObject().apply {

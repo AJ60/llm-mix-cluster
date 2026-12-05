@@ -42,9 +42,30 @@
     <string name="cluster_add_peer">Add Peer</string>
     <string name="cluster_refresh">Sync</string>
     <string name="cluster_nodes_section">Active &amp; Paired Nodes</string>
-    <string name="cluster_cache_title">First-Run Tensor Cache</string>
-    <string name="cluster_cache_subtitle">Persists streamed layer weights on flash to avoid slow-Wi-Fi re-downloads.</string>
-    <string name="cluster_cache_clear">Clear Cache</string>
+    <string name="cluster_cache_title">Tensor Cache Dashboard</string>
+    <string name="cluster_cache_subtitle">Persists streamed GGUF layer weights on flash to avoid slow-Wi-Fi re-downloads.</string>
+    <string name="cluster_cache_clear">Clear All</string>
+    <string name="cluster_cache_clear_unpinned">Clear Unpinned</string>
+    <string name="cluster_cache_clear_unpinned_confirm_title">Clear Unpinned Model Shards?</string>
+    <string name="cluster_cache_refresh">Refresh cache stats</string>
+    <string name="cluster_cache_verify">Verify Shards</string>
+    <string name="cluster_cache_verifying">Verifying…</string>
+    <string name="cluster_cache_purge_corrupt">Purge Corrupt</string>
+    <string name="cluster_cache_trim_oldest">Trim Oldest</string>
+    <string name="cluster_cache_cap_label">Storage Cap Budget</string>
+    <string name="cluster_cache_auto_evict_label">Auto-Evict LRU Shards</string>
+    <string name="cluster_cache_auto_evict_desc">Reclaims to 85% cap headroom &amp; guards &lt;512 MB flash</string>
+    <string name="cluster_cache_run_policy">Run Policy</string>
+    <string name="cluster_cache_eviction_log_title">Eviction Activity</string>
+    <string name="cluster_cache_eviction_log_empty">No automatic evictions yet — policy monitors writes, cap changes, and free flash.</string>
+    <string name="cluster_cache_pin_model">Pin model against auto-eviction</string>
+    <string name="cluster_cache_unpin_model">Unpin model</string>
+    <string name="cluster_cache_models_title">Loaded Model Weights</string>
+    <string name="cluster_cache_evict_model">Evict model weights</string>
+    <string name="cluster_cache_empty_title">No Cached Weights Yet</string>
+    <string name="cluster_cache_empty_body">Streamed GGUF layer shards automatically persist here on first run while respecting your storage cap.</string>
+    <string name="cluster_cache_clear_confirm_title">Clear All Cached Weights?</string>
+    <string name="cluster_cache_clear_confirm_body">This removes all cached GGUF layer shards and manifests from local flash storage. Layers will re-stream on next model load.</string>
     <string name="cluster_empty_peers">No remote peers detected yet. Tap Auto-Detect on your local Wi-Fi, scan a Master QR code, or add a peer manually.</string>
 
     <!-- Chat Tab -->
