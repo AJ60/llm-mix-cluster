@@ -839,8 +839,7 @@ impl EngineSupervisor {
                 st.has_mmproj = has_mmproj;
                 st.cli_args = cli_args.clone();
                 st.stderr_tail.clear();
-                st.rpc_fallback_active = policy.rpc_fallback_reason.is_some();
-                st.rpc_fallback_reason = policy.rpc_fallback_reason.clone();
+                Self::apply_reload_fallback_policy(&mut st, &policy);
                 st.last_event =
                     "llama-server v1.0.0 spawned; waiting for /health readiness".to_string();
                 let _ = self.events_tx.send(st.last_event.clone());
@@ -992,8 +991,7 @@ impl EngineSupervisor {
                 st.running = true;
                 st.upstream_url = Some("http://127.0.0.1:8080".to_string());
                 st.stderr_tail = tail;
-                st.rpc_fallback_active = policy.rpc_fallback_reason.is_some();
-                st.rpc_fallback_reason = policy.rpc_fallback_reason;
+                Self::apply_reload_fallback_policy(&mut st, &policy);
                 st.last_event = if st.rpc_fallback_active {
                     "llama-server v1.0.0 ready on http://127.0.0.1:8080 (master-only RPC fallback)"
                         .to_string()
@@ -1016,6 +1014,11 @@ impl EngineSupervisor {
                 Err(st.last_event.clone())
             }
         }
+    }
+
+    fn apply_reload_fallback_policy(st: &mut EngineStatus, policy: &ReloadPolicy) {
+        st.rpc_fallback_active = policy.rpc_fallback_reason.is_some();
+        st.rpc_fallback_reason = policy.rpc_fallback_reason.clone();
     }
 }
 
@@ -1085,6 +1088,8 @@ mod tests {
         assert!(!status.running);
         assert!(status.upstream_url.is_none());
         assert!(status.model_name.is_none());
+        assert!(!status.rpc_fallback_active);
+        assert!(status.rpc_fallback_reason.is_none());
     }
 
     fn owned(args: &[&str]) -> Vec<String> {
@@ -1304,5 +1309,65 @@ mod tests {
         assert!(!out.iter().any(|a| a == "--rpc" || a == "--tensor-split"));
         assert!(out.windows(2).any(|w| w[0] == "-dev" && w[1] == "none"));
         assert!(out.windows(2).any(|w| w[0] == "-ngl" && w[1] == "0"));
+    }
+
+    #[tokio::test]
+    async fn fallback_state_clears_on_stop_external_upstream_and_fresh_reload_policy() {
+        let supervisor = EngineSupervisor::new();
+        let fallback_policy = ReloadPolicy {
+            drain_grace: Duration::from_secs(1),
+            allow_safe_retry: true,
+            allow_master_only: false,
+            rpc_fallback_reason: Some("RPC0 peer closed".to_string()),
+        };
+        {
+            let mut st = supervisor.status.lock().await;
+            EngineSupervisor::apply_reload_fallback_policy(&mut st, &fallback_policy);
+        }
+        let active = supervisor.status().await;
+        assert!(active.rpc_fallback_active);
+        assert_eq!(
+            active.rpc_fallback_reason.as_deref(),
+            Some("RPC0 peer closed")
+        );
+
+        let fresh_policy = ReloadPolicy {
+            drain_grace: Duration::from_secs(1),
+            allow_safe_retry: true,
+            allow_master_only: true,
+            rpc_fallback_reason: None,
+        };
+        {
+            let mut st = supervisor.status.lock().await;
+            EngineSupervisor::apply_reload_fallback_policy(&mut st, &fresh_policy);
+        }
+        let cleared = supervisor.status().await;
+        assert!(!cleared.rpc_fallback_active);
+        assert!(cleared.rpc_fallback_reason.is_none());
+
+        {
+            let mut st = supervisor.status.lock().await;
+            EngineSupervisor::apply_reload_fallback_policy(&mut st, &fallback_policy);
+        }
+        supervisor
+            .set_external_upstream(
+                Some("http://127.0.0.1:8080".to_string()),
+                Some("ext-model".to_string()),
+            )
+            .await;
+        let ext = supervisor.status().await;
+        assert!(ext.running);
+        assert!(!ext.rpc_fallback_active);
+        assert!(ext.rpc_fallback_reason.is_none());
+
+        {
+            let mut st = supervisor.status.lock().await;
+            EngineSupervisor::apply_reload_fallback_policy(&mut st, &fallback_policy);
+        }
+        supervisor.stop().await.expect("stop should succeed");
+        let stopped = supervisor.status().await;
+        assert!(!stopped.running);
+        assert!(!stopped.rpc_fallback_active);
+        assert!(stopped.rpc_fallback_reason.is_none());
     }
 }

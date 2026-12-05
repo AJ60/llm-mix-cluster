@@ -1658,6 +1658,40 @@ async fn chat_sessions_delete_handler(
     Json(serde_json::json!({ "ok": true, "removed": removed })).into_response()
 }
 
+fn compute_snapshot_plan(
+    card: &GgufModelCard,
+    nodes: &[LiveNodeInput],
+    cfg: &ModelLoadConfig,
+    learned: Option<&history::LearnedProfile>,
+    engine_running: bool,
+    rpc_fallback_active: bool,
+    rpc_fallback_reason: Option<&str>,
+) -> planner::ClusterPlanOutput {
+    if engine_running && rpc_fallback_active {
+        let mut master_only_nodes = nodes.to_vec();
+        for node in &mut master_only_nodes {
+            if !node.is_master {
+                node.native_rpc_ready = false;
+            }
+        }
+        let mut fallback_plan = compute_cluster_plan(card, &master_only_nodes, cfg, learned);
+        let reason = rpc_fallback_reason
+            .unwrap_or("RPC fallback active — running master-only")
+            .to_string();
+        for alloc in &mut fallback_plan.nodes {
+            if !alloc.is_master {
+                if let Some(orig) = nodes.iter().find(|n| n.node_id == alloc.node_id) {
+                    alloc.native_rpc_ready = orig.native_rpc_ready;
+                }
+                alloc.prune_reason = Some(reason.clone());
+            }
+        }
+        fallback_plan
+    } else {
+        compute_cluster_plan(card, nodes, cfg, learned)
+    }
+}
+
 async fn build_snapshot(state: &AppState) -> serde_json::Value {
     {
         let cache = state.snapshot_cache.read().await;
@@ -1696,32 +1730,15 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             .as_ref()
             .map(|p| serde_json::to_value(p).unwrap_or(serde_json::Value::Null))
             .unwrap_or(serde_json::Value::Null);
-        let computed = if eng.running && eng.rpc_fallback_active {
-            let mut master_only_nodes = nodes.clone();
-            for node in &mut master_only_nodes {
-                if !node.is_master {
-                    node.native_rpc_ready = false;
-                }
-            }
-            let mut fallback_plan =
-                compute_cluster_plan(card, &master_only_nodes, &cfg, learned.as_ref());
-            let reason = eng
-                .rpc_fallback_reason
-                .as_deref()
-                .unwrap_or("RPC fallback active — running master-only")
-                .to_string();
-            for alloc in &mut fallback_plan.nodes {
-                if !alloc.is_master {
-                    if let Some(orig) = nodes.iter().find(|n| n.node_id == alloc.node_id) {
-                        alloc.native_rpc_ready = orig.native_rpc_ready;
-                    }
-                    alloc.prune_reason = Some(reason.clone());
-                }
-            }
-            fallback_plan
-        } else {
-            compute_cluster_plan(card, &nodes, &cfg, learned.as_ref())
-        };
+        let computed = compute_snapshot_plan(
+            card,
+            &nodes,
+            &cfg,
+            learned.as_ref(),
+            eng.running,
+            eng.rpc_fallback_active,
+            eng.rpc_fallback_reason.as_deref(),
+        );
         plan = plan_to_ui(&computed, &nodes, card);
         tuning_advice = tuning_advisor::analyze(&plan, card, &cfg, &nodes);
     }
@@ -3209,5 +3226,150 @@ mod tests {
         assert!(constant_time_eq("secret-token", "secret-token"));
         assert!(!constant_time_eq("secret-token", "secret-tokens"));
         assert!(!constant_time_eq("secret-token", "wrong-token"));
+    }
+
+    #[test]
+    fn compute_snapshot_plan_prunes_workers_only_when_running_in_rpc_fallback() {
+        let per_layer_profiles = (0..24)
+            .map(|i| gguf::LayerFootprint {
+                layer_index: i,
+                attention_weight_mb: 120.0,
+                ffn_or_expert_weight_mb: 280.0,
+                total_weight_mb: 400.0,
+                kv_cache_mb: 12.0,
+                is_moe_layer: false,
+            })
+            .collect();
+        let card = GgufModelCard {
+            path: "/models/test-24l.gguf".to_string(),
+            file_size_mb: 10200.0,
+            gguf_version: 3,
+            name: "Test24L".to_string(),
+            basename: "Test24L".to_string(),
+            architecture: "qwen3".to_string(),
+            arch_mode: gguf::ModelArchMode::Dense,
+            quant_label: "Q4_K_M".to_string(),
+            block_count: 24,
+            embedding_length: 4096,
+            feed_forward_length: 11008,
+            head_count: 32,
+            head_count_kv: 8,
+            expert_count: 0,
+            expert_used_count: 0,
+            context_length: 32768,
+            profiled_context: 8192,
+            has_chat_template: true,
+            has_native_mtp: false,
+            vocab_size: 151936,
+            vocab_hash: "abcd1234abcd1234".to_string(),
+            mmproj_path: None,
+            mmproj_size_mb: 0.0,
+            master_pinned_overhead_mb: 400.0,
+            per_layer_profiles,
+            estimated_params_b: 14.0,
+            active_params_b: 14.0,
+        };
+        let master = LiveNodeInput {
+            node_id: "master".to_string(),
+            label: "Master".to_string(),
+            is_master: true,
+            os: NodeOs::Windows,
+            ip: "127.0.0.1".to_string(),
+            rpc_port: 50052,
+            transport: LinkTransport::Local,
+            total_ram_mb: 16384.0,
+            available_ram_mb: 12288.0,
+            vram_total_mb: 4096.0,
+            vram_free_mb: 3400.0,
+            mem_bw_gbps: 240.0,
+            big_cores: 8,
+            rtt_p95_ms: 0.2,
+            bandwidth_mbps: 10000.0,
+            pkt_loss_pct: 0.0,
+            temp_c: 50.0,
+            thermal_headroom: 0.2,
+            cpu_usage_pct: 10.0,
+            gpu_usage_pct: 5.0,
+            storage_total_mb: 512000.0,
+            storage_free_mb: 128000.0,
+            compute_tflops: 12.0,
+            handshake_verified: true,
+            native_rpc_ready: true,
+            ggml_rpc_port: None,
+            heartbeat_age_s: 0,
+            ..Default::default()
+        };
+        let worker = LiveNodeInput {
+            node_id: "android-rpc".to_string(),
+            label: "Android Worker".to_string(),
+            is_master: false,
+            os: NodeOs::Android,
+            ip: "127.0.0.1".to_string(),
+            rpc_port: 50055,
+            transport: LinkTransport::UsbC,
+            total_ram_mb: 8192.0,
+            available_ram_mb: 5200.0,
+            vram_total_mb: 0.0,
+            vram_free_mb: 0.0,
+            mem_bw_gbps: 34.0,
+            big_cores: 4,
+            rtt_p95_ms: 2.0,
+            bandwidth_mbps: 480.0,
+            pkt_loss_pct: 0.0,
+            temp_c: 32.0,
+            thermal_headroom: 0.2,
+            cpu_usage_pct: 12.0,
+            gpu_usage_pct: 0.0,
+            storage_total_mb: 128000.0,
+            storage_free_mb: 32000.0,
+            compute_tflops: 2.2,
+            handshake_verified: true,
+            native_rpc_ready: true,
+            ggml_rpc_port: Some(51055),
+            heartbeat_age_s: 2,
+            ..Default::default()
+        };
+        let nodes = vec![master, worker];
+        let cfg = ModelLoadConfig::default();
+
+        // Active running RPC fallback prunes remote workers while preserving native_rpc_ready.
+        let fallback = compute_snapshot_plan(
+            &card,
+            &nodes,
+            &cfg,
+            None,
+            true,
+            true,
+            Some("RPC0 peer closed"),
+        );
+        let fb_worker = fallback
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "android-rpc")
+            .expect("worker node present");
+        assert!(fb_worker.pruned);
+        assert_eq!(fb_worker.layer_count, 0);
+        assert!(fb_worker.native_rpc_ready);
+        assert_eq!(fb_worker.prune_reason.as_deref(), Some("RPC0 peer closed"));
+        assert!(!fallback.cli_args.iter().any(|a| a == "--rpc"));
+
+        // When engine is stopped, stale fallback flag must not mask ready RPC workers.
+        let stopped = compute_snapshot_plan(
+            &card,
+            &nodes,
+            &cfg,
+            None,
+            false,
+            true,
+            Some("RPC0 peer closed"),
+        );
+        let st_worker = stopped
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "android-rpc")
+            .expect("worker node present");
+        assert!(!st_worker.pruned);
+        assert!(st_worker.layer_count > 0);
+        assert!(stopped.cli_args.iter().any(|a| a == "--rpc"));
     }
 }

@@ -3059,4 +3059,51 @@ mod tests {
             .windows(2)
             .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
     }
+
+    #[test]
+    fn moe_without_cpu_offload_omits_ot_and_uses_full_layer_cost() {
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        let mut card = sample_card(24, 599.2, ModelArchMode::MoE, None);
+        card.file_size_mb = 14381.0;
+
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+
+        let on_cfg = ModelLoadConfig {
+            gpu_assist: true,
+            moe_cpu_offload: true,
+            ..Default::default()
+        };
+        let off_cfg = ModelLoadConfig {
+            gpu_assist: true,
+            moe_cpu_offload: false,
+            ..Default::default()
+        };
+
+        let on_plan = compute_cluster_plan(&card, std::slice::from_ref(&master), &on_cfg, None);
+        let off_plan = compute_cluster_plan(&card, &[master], &off_cfg, None);
+
+        assert!(on_plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
+        assert!(!off_plan.cli_args.iter().any(|arg| arg == "-ot"));
+
+        let ngl_of = |args: &[String]| -> u32 {
+            args.windows(2)
+                .find(|pair| pair[0] == "-ngl")
+                .and_then(|pair| pair[1].parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        let on_ngl = ngl_of(&on_plan.cli_args);
+        let off_ngl = ngl_of(&off_plan.cli_args);
+        assert!(off_ngl > 0, "expected partial dGPU offload, got 0");
+        assert!(
+            off_ngl < on_ngl,
+            "expected full-layer cost ({off_ngl}) < attention-only cost ({on_ngl})"
+        );
+    }
 }

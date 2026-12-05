@@ -221,9 +221,16 @@ impl WorkerRegistry {
                     if let Some(rec) = map.get_mut(req.id.trim()) {
                         if rec.node.ip == req.ip && rec.node.rpc_port == port {
                             rec.last_seen = Instant::now();
-                            if req.available_ram_mb > 0.0 {
+                            rec.node.heartbeat_age_s = 0;
+                            if req.available_ram_mb.is_finite() && req.available_ram_mb > 0.0 {
+                                let total = rec.node.total_ram_mb.max(1.0);
+                                let min_avail = req
+                                    .safe_cap_mb
+                                    .filter(|v| v.is_finite())
+                                    .unwrap_or(1.0)
+                                    .clamp(1.0, total);
                                 rec.node.available_ram_mb =
-                                    req.available_ram_mb.min(rec.node.total_ram_mb.max(1.0));
+                                    req.available_ram_mb.clamp(min_avail, total);
                             }
                             if let Some(vram_free) = req.vram_free_mb {
                                 rec.node.vram_free_mb = vram_free;
@@ -858,5 +865,141 @@ mod tests {
         assert!(recovered.rtt_p95_ms > 0.0);
         assert_eq!(recovered.pkt_loss_pct, 0.0);
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn busy_probe_heartbeat_fallback_refreshes_clamps_and_rejects_mismatch() {
+        use crate::protocol::{decode_v10_request, encode_v10_reply};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let secret = "test-secret-busy-probe";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let unused_listener = TcpListener::bind("127.0.0.1:0").expect("bind unused listener");
+        let unused_port = unused_listener.local_addr().expect("unused addr").port();
+        drop(unused_listener);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server_secret = secret.to_string();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if server_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 32];
+                if stream.read_exact(&mut buf).is_err() {
+                    continue;
+                }
+                if let Some(req) = decode_v10_request(&server_secret, &buf) {
+                    let reply = encode_v10_reply(
+                        &server_secret,
+                        &req.nonce,
+                        4096,
+                        6,
+                        0,
+                        WorkerHandshakeStatus::Ready,
+                    );
+                    let _ = stream.write_all(&reply);
+                }
+            }
+        });
+
+        let registry = WorkerRegistry::new(secret.to_string());
+        let base_req = WorkerRegisterRequest {
+            id: "worker-busy".to_string(),
+            label: "Busy Worker".to_string(),
+            os_type: "android".to_string(),
+            ip: "127.0.0.1".to_string(),
+            rpc_port: Some(port),
+            link_type: "USB-C ADB".to_string(),
+            total_ram_mb: 12288.0,
+            available_ram_mb: 8192.0,
+            vram_free_mb: Some(1024.0),
+            temp_c: Some(32.0),
+            cpu_usage_pct: Some(15.0),
+            gpu_usage_pct: Some(5.0),
+            rtt_ms: Some(4.0),
+            pkt_loss_pct: Some(0.0),
+            native_rpc_ready: Some(true),
+            ggml_rpc_opcode_ready: Some(true),
+            ggml_rpc_port: Some(port.saturating_add(1000)),
+            ..Default::default()
+        };
+
+        let initial = registry
+            .register_and_verify(base_req.clone())
+            .await
+            .expect("initial verified registration");
+        assert!(initial.bandwidth_mbps > 0.0);
+
+        // Shut down the mock listener so subsequent reverse TCP probes fail immediately.
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        server.join().expect("mock listener thread exited");
+
+        // Heartbeat with updated telemetry triggers busy-probe fallback and refreshes fields.
+        let mut updated_req = base_req.clone();
+        updated_req.available_ram_mb = 6000.0;
+        updated_req.vram_free_mb = Some(2048.0);
+        updated_req.temp_c = Some(41.5);
+        updated_req.cpu_usage_pct = Some(62.0);
+        updated_req.gpu_usage_pct = Some(35.0);
+        updated_req.pkt_loss_pct = Some(1.8);
+        updated_req.rtt_ms = Some(19.5);
+        let refreshed = registry
+            .register_and_verify(updated_req)
+            .await
+            .expect("busy-probe heartbeat fallback should succeed");
+        assert_eq!(refreshed.available_ram_mb, 6000.0);
+        assert_eq!(refreshed.vram_free_mb, 2048.0);
+        assert_eq!(refreshed.temp_c, 41.5);
+        assert_eq!(refreshed.cpu_usage_pct, 62.0);
+        assert_eq!(refreshed.gpu_usage_pct, 35.0);
+        assert_eq!(refreshed.pkt_loss_pct, 1.8);
+        assert_eq!(refreshed.rtt_p95_ms, 19.5);
+        assert_eq!(refreshed.bandwidth_mbps, initial.bandwidth_mbps);
+        assert_eq!(refreshed.heartbeat_age_s, 0);
+
+        // Out-of-range available_ram_mb clamps to [reported_safe.max(1.0), total_ram_mb].
+        let mut overflow_req = base_req.clone();
+        overflow_req.available_ram_mb = 99_999.0;
+        let clamped_hi = registry
+            .register_and_verify(overflow_req)
+            .await
+            .expect("overflow heartbeat should clamp");
+        assert_eq!(clamped_hi.available_ram_mb, 12288.0);
+
+        let mut underflow_req = base_req.clone();
+        underflow_req.safe_cap_mb = Some(2048.0);
+        underflow_req.available_ram_mb = 256.0;
+        let clamped_safe = registry
+            .register_and_verify(underflow_req)
+            .await
+            .expect("underflow heartbeat should honor safe_cap_mb floor");
+        assert_eq!(clamped_safe.available_ram_mb, 2048.0);
+
+        let mut zero_req = base_req.clone();
+        zero_req.available_ram_mb = 0.0;
+        let preserved_non_zero = registry
+            .register_and_verify(zero_req)
+            .await
+            .expect("zero available_ram_mb should not drop to 0");
+        assert_eq!(preserved_non_zero.available_ram_mb, 2048.0);
+
+        // Mismatched port or unverified worker ID must still fail instead of using fallback.
+        let mut wrong_port = base_req.clone();
+        wrong_port.rpc_port = Some(unused_port);
+        assert!(registry.register_and_verify(wrong_port).await.is_err());
+
+        let mut unknown = base_req;
+        unknown.id = "unverified-worker".to_string();
+        assert!(registry.register_and_verify(unknown).await.is_err());
     }
 }
