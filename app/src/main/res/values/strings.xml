@@ -45,6 +45,7 @@
     <string name="cluster_cache_title">Tensor Cache Dashboard</string>
     <string name="cluster_cache_subtitle">Persists streamed GGUF layer weights on flash to avoid slow-Wi-Fi re-downloads.</string>
     <string name="cluster_cache_clear">Clear All</string>
+    <string name="cluster_cache_clear_all_header">Clear All Cache</string>
     <string name="cluster_cache_clear_unpinned">Clear Unpinned</string>
     <string name="cluster_cache_clear_unpinned_confirm_title">Clear Unpinned Model Shards?</string>
     <string name="cluster_cache_refresh">Refresh cache stats</string>
@@ -66,6 +67,11 @@
     <string name="cluster_cache_pin_model">Pin model against auto-eviction</string>
     <string name="cluster_cache_unpin_model">Unpin model</string>
     <string name="cluster_cache_models_title">Loaded Model Weights</string>
+    <string name="cluster_cache_breakdown_title">Cache Usage Breakdown</string>
+    <string name="cluster_cache_breakdown_hint">Ranked by size • Tap a bar to inspect &amp; quick-evict</string>
+    <string name="cluster_cache_breakdown_by_model">By Model</string>
+    <string name="cluster_cache_breakdown_by_age">By Age</string>
+    <string name="cluster_cache_breakdown_empty">Cached model shards will appear ranked here once layers stream.</string>
     <string name="cluster_cache_evict_model">Evict model weights</string>
     <string name="cluster_cache_empty_title">No Cached Weights Yet</string>
     <string name="cluster_cache_empty_body">Streamed GGUF layer shards automatically persist here on first run while respecting your storage cap.</string>

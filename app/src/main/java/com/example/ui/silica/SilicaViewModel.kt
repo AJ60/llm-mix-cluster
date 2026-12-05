@@ -19,6 +19,7 @@ import com.example.data.SilicaEngineConfig
 import com.example.data.SilicaMasterApiClient
 import com.example.data.SilicaRepository
 import com.example.service.AutoFixAction
+import com.example.service.CacheAgeBucket
 import com.example.service.DeviceTelemetryState
 import com.example.service.EvictionPolicyConfig
 import com.example.service.EvictionTrigger
@@ -1135,6 +1136,34 @@ class SilicaViewModel(
             RpcService.logEngineEvent("Evicted cached model $targetName (${"%.1f".format(freedMb)} MB freed)")
             cacheRefreshNonce.update { it + 1 }
             statusBanner.value = "Evicted $targetName • ${"%.1f".format(freedMb)} MB freed"
+        }
+    }
+
+    fun evictCacheAgeBucket(bucket: CacheAgeBucket) {
+        viewModelScope.launch {
+            isRefreshingCache.value = true
+            val cfg = uiState.value.config
+            val result = withContext(Dispatchers.IO) {
+                TensorCacheManager.evictShardsInAgeBucket(
+                    context = app,
+                    bucket = bucket,
+                    config = buildPolicyConfig(cfg)
+                )
+            }
+            val stats = withContext(Dispatchers.IO) { readCacheStatsBlocking(cfg) }
+            tensorCacheStats.value = stats
+            isRefreshingCache.value = false
+
+            val msg = when {
+                result.triggered ->
+                    result.event?.summary
+                        ?: "Evicted ${result.evictedShardCount} shard(s) in ${bucket.label} • ${"%.1f".format(result.freedMb)} MB freed"
+                result.skippedProtectedCount > 0 ->
+                    "All shards in ${bucket.label} belong to protected (Active/Pinned) models"
+                else -> "No unprotected shards in ${bucket.label} bucket"
+            }
+            RpcService.logEngineEvent("[CACHE-AGE] $msg")
+            statusBanner.value = msg
         }
     }
 

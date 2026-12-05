@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.AutoDelete
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
@@ -71,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.service.CacheAgeBucket
 import com.example.service.CacheAlertLevel
 import com.example.service.CacheIntegrityReport
 import com.example.service.CachedModelUsage
@@ -103,6 +105,7 @@ fun SilicaTensorCacheDashboard(
     onVerifyIntegrity: () -> Unit,
     onPurgeCorrupt: () -> Unit,
     onEvictModel: (String) -> Unit,
+    onEvictAgeBucket: (CacheAgeBucket) -> Unit,
     onTrimOldest: () -> Unit,
     onClearUnpinned: () -> Unit,
     onClearAll: () -> Unit,
@@ -139,82 +142,134 @@ fun SilicaTensorCacheDashboard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Header Row: Title, Status, Refresh, Toggle
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            // 1. Header Section: Title, Status, Refresh, Toggle & Clear All Cache Action
+            val hasCachedContent = cacheStats.cachedBytes > 0L || cacheStats.layerCount > 0 || cacheStats.models.isNotEmpty()
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(ringAccent.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Storage,
-                            contentDescription = stringResource(R.string.cluster_cache_title),
-                            tint = ringAccent,
-                            modifier = Modifier.size(19.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ringAccent.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Storage,
+                                contentDescription = stringResource(R.string.cluster_cache_title),
+                                tint = ringAccent,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.cluster_cache_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = cacheStats.statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ringAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.cluster_cache_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = cs.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = cacheStats.statusLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ringAccent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onRefresh,
+                            enabled = !isRefreshing,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("tensor_cache_refresh_button")
+                        ) {
+                            if (isRefreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = cs.secondary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = stringResource(R.string.cluster_cache_refresh),
+                                    tint = cs.secondary
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = cacheEnabled,
+                            onCheckedChange = onToggleCache,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = cs.onPrimary,
+                                checkedTrackColor = cs.primary
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("tensor_cache_switch")
                         )
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onRefresh,
-                        enabled = !isRefreshing,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("tensor_cache_refresh_button")
-                    ) {
-                        if (isRefreshing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = cs.secondary
-                            )
+                // Header Bulk Evacuation Bar: footprint summary + Clear All Cache button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (hasCachedContent) {
+                            "${cacheStats.modelCount} model(s) • ${cacheStats.layerCount} shard(s) • ${formatSizeMb(cacheStats.cachedMb)}"
                         } else {
-                            Icon(
-                                imageVector = Icons.Outlined.Refresh,
-                                contentDescription = stringResource(R.string.cluster_cache_refresh),
-                                tint = cs.secondary
-                            )
-                        }
-                    }
-                    Switch(
-                        checked = cacheEnabled,
-                        onCheckedChange = onToggleCache,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = cs.onPrimary,
-                            checkedTrackColor = cs.primary
+                            "Flash cache empty"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    val clearEnabled = hasCachedContent && !isVerifying && !isRefreshing
+                    val clearTint = if (clearEnabled) cs.error else cs.onSurfaceVariant.copy(alpha = 0.5f)
+                    OutlinedButton(
+                        onClick = { showClearDialog = true },
+                        enabled = clearEnabled,
+                        border = BorderStroke(
+                            1.dp,
+                            if (clearEnabled) cs.error.copy(alpha = 0.6f) else cs.outlineVariant
                         ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("tensor_cache_switch")
-                    )
+                            .testTag("header_clear_all_cache_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteSweep,
+                            contentDescription = null,
+                            tint = clearTint,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.cluster_cache_clear_all_header),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = clearTint,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
@@ -369,6 +424,17 @@ fun SilicaTensorCacheDashboard(
                     }
                 }
             }
+
+            // 4b. Recharts-Inspired Visual Usage Breakdown Chart (By Model / By Age)
+            CacheUsageBreakdownChartCard(
+                models = cacheStats.models,
+                ageBuckets = cacheStats.ageBuckets,
+                maxAgeAutoEvictEnabled = maxAgeAutoEvictEnabled,
+                maxAgeHours = maxAgeHours,
+                onEvictModel = onEvictModel,
+                onTogglePinModel = onTogglePinModel,
+                onEvictAgeBucket = onEvictAgeBucket
+            )
 
             // 5. Segmented Per-Model Weight Allocation Bar & Breakdown
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -580,10 +646,15 @@ fun SilicaTensorCacheDashboard(
     }
 
     if (showClearDialog) {
+        val clearBody = if (cacheStats.layerCount > 0 || cacheStats.modelCount > 0) {
+            "Evacuate all ${cacheStats.modelCount} cached model(s) (${cacheStats.layerCount} shard(s), ${formatSizeMb(cacheStats.cachedMb)}) from local flash storage, including active and pinned models? Layers will re-stream on next model load."
+        } else {
+            stringResource(R.string.cluster_cache_clear_confirm_body)
+        }
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             title = { Text(stringResource(R.string.cluster_cache_clear_confirm_title)) },
-            text = { Text(stringResource(R.string.cluster_cache_clear_confirm_body)) },
+            text = { Text(clearBody) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -592,11 +663,14 @@ fun SilicaTensorCacheDashboard(
                     },
                     modifier = Modifier.testTag("confirm_clear_tensor_cache_button")
                 ) {
-                    Text(stringResource(R.string.cluster_cache_clear), color = cs.error)
+                    Text(stringResource(R.string.cluster_cache_clear_all_header), color = cs.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
+                TextButton(
+                    onClick = { showClearDialog = false },
+                    modifier = Modifier.testTag("cancel_clear_tensor_cache_button")
+                ) {
                     Text(stringResource(R.string.btn_cancel))
                 }
             }
@@ -1179,7 +1253,7 @@ private fun CacheKpiTile(
     }
 }
 
-private fun formatSizeMb(mb: Float): String {
+internal fun formatSizeMb(mb: Float): String {
     return when {
         mb >= 1024f -> "${"%.2f".format(mb / 1024f)} GB"
         mb >= 10f -> "${"%.1f".format(mb)} MB"

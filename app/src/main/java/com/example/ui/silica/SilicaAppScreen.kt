@@ -444,6 +444,7 @@ private fun SilicaTabBody(
                 onVerifyTensorCache = viewModel::verifyTensorCacheIntegrity,
                 onPurgeCorruptCache = viewModel::purgeCorruptCacheFiles,
                 onEvictCachedModel = viewModel::evictCachedModel,
+                onEvictCacheAgeBucket = viewModel::evictCacheAgeBucket,
                 onTrimOldestCachedModel = viewModel::trimOldestCachedModel,
                 onClearUnpinnedCache = viewModel::clearUnpinnedCachedModels,
                 onClearTensorCache = viewModel::clearTensorCache

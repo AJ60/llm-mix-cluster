@@ -124,6 +124,7 @@ class TensorCacheEndToEndTest {
      * central touch zone (well clear of both top bar and bottom snackbars).
      */
     private fun scrollDashboardToNode(tag: String) {
+        composeRule.waitForIdle()
         waitUntilTagExists("cluster_screen_list")
         if (composeRule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isEmpty()) {
             composeRule.onNodeWithTag("cluster_screen_list")
@@ -131,11 +132,12 @@ class TensorCacheEndToEndTest {
             composeRule.waitForIdle()
         }
         waitUntilTagExists(tag)
+        composeRule.waitForIdle()
 
         val listNode = composeRule.onNodeWithTag("cluster_screen_list")
         val listBounds = listNode.fetchSemanticsNode().boundsInRoot
         val safeTop = listBounds.top + 80f
-        val safeBottom = listBounds.bottom - 220f
+        val safeBottom = listBounds.bottom - 340f
         val targetCenterY = (safeTop + safeBottom) / 2f
 
         repeat(16) {
@@ -232,13 +234,26 @@ class TensorCacheEndToEndTest {
         composeRule.onNodeWithText("SHARDS").assertExists()
         composeRule.onNodeWithText("FREE FLASH").assertExists()
 
+        composeRule.onNodeWithTag("tensor_cache_breakdown_chart").assertExists()
+        composeRule.onNodeWithTag("breakdown_bar_model_small-1_5b").assertExists()
+        composeRule.onNodeWithTag("breakdown_bar_model_phi-3_5-mini-q4").assertExists()
+        composeRule.onNodeWithTag("breakdown_bar_model_llama-3_2-3b-q4").assertExists()
+
         composeRule.onNodeWithTag("cached_model_row_small-1_5b").assertExists()
         composeRule.onNodeWithTag("cached_model_row_phi-3_5-mini-q4").assertExists()
         composeRule.onNodeWithTag("cached_model_row_llama-3_2-3b-q4").assertExists()
-        composeRule.onNodeWithText("Qwen2.5-1.5B-Instruct", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithText("ACTIVE", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithText("Phi-3.5-Mini-Instruct", useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithText("Llama-3.2-3B-Instruct", useUnmergedTree = true).assertExists()
+        assertTrue(
+            composeRule.onAllNodesWithText("Qwen2.5-1.5B-Instruct", useUnmergedTree = true).fetchSemanticsNodes().size >= 2
+        )
+        assertTrue(
+            composeRule.onAllNodesWithText("ACTIVE", useUnmergedTree = true).fetchSemanticsNodes().size >= 2
+        )
+        assertTrue(
+            composeRule.onAllNodesWithText("Phi-3.5-Mini-Instruct", useUnmergedTree = true).fetchSemanticsNodes().size >= 2
+        )
+        assertTrue(
+            composeRule.onAllNodesWithText("Llama-3.2-3B-Instruct", useUnmergedTree = true).fetchSemanticsNodes().size >= 2
+        )
     }
 
     @Test
@@ -277,6 +292,7 @@ class TensorCacheEndToEndTest {
         waitUntilConfig { !it.tensorCacheAutoEvictEnabled }
         composeRule.onNodeWithTag("tensor_cache_auto_evict_switch").assertIsOff()
 
+        scrollDashboardToNode("tensor_cache_auto_evict_switch")
         composeRule.onNodeWithTag("tensor_cache_auto_evict_switch").performClick()
         waitUntilConfig { it.tensorCacheAutoEvictEnabled }
         composeRule.onNodeWithTag("tensor_cache_auto_evict_switch").assertIsOn()
@@ -434,6 +450,7 @@ class TensorCacheEndToEndTest {
         scrollDashboardToNode("tensor_cache_low_flash_switch")
         composeRule.onNodeWithTag("tensor_cache_low_flash_switch").assertIsOn().performClick()
         waitUntilConfig { !it.tensorCacheLowFlashAutoEvictEnabled }
+        scrollDashboardToNode("tensor_cache_low_flash_switch")
         composeRule.onNodeWithTag("tensor_cache_low_flash_switch").assertIsOff().performClick()
         waitUntilConfig { it.tensorCacheLowFlashAutoEvictEnabled }
 
@@ -462,5 +479,121 @@ class TensorCacheEndToEndTest {
         composeRule.onNodeWithTag("toggle_eviction_log_button").performClick()
         waitUntilTagExists("eviction_event_row_expired_age")
         composeRule.onNodeWithTag("eviction_event_row_expired_age").assertExists()
+    }
+
+    @Test
+    fun cuj7_breakdownChartTogglesByModelAndByAgeShowsTooltipAndQuickEvicts() {
+        val largeChunk = ByteArray(1024 * 64) { 0x51 }
+        val smallChunk = ByteArray(1024 * 16) { 0x52 }
+        val activeShard = TensorCacheManager.putLayerData(context, "small-1.5b", 0, smallChunk)
+        val phiShard = TensorCacheManager.putLayerData(context, "phi-3.5-mini-q4", 0, largeChunk)
+        val staleLlamaShard = TensorCacheManager.putLayerData(context, "llama-3.2-3b-q4", 0, largeChunk)
+
+        // Backdate both activeShard and staleLlamaShard to > 7 days ago so > 7d bucket has 1 protected + 1 evictable
+        val tenDaysAgoMs = System.currentTimeMillis() - (10L * 24L * 3_600_000L)
+        TensorCacheManager.recordShardAccess(context, activeShard.name, tenDaysAgoMs)
+        TensorCacheManager.recordShardAccess(context, staleLlamaShard.name, tenDaysAgoMs)
+
+        launchAppAndOpenClusterTab()
+
+        // 1. By Model mode: tap Phi-3.5-Mini bar -> tooltip opens -> Quick Evict removes Phi from disk & UI
+        scrollDashboardToNode("breakdown_bar_model_phi-3_5-mini-q4")
+        composeRule.onNodeWithTag("breakdown_bar_model_phi-3_5-mini-q4")
+            .assertIsDisplayed()
+            .performClick()
+
+        scrollDashboardToNode("breakdown_tooltip_card")
+        composeRule.onNodeWithTag("breakdown_tooltip_card").assertIsDisplayed()
+        scrollDashboardToNode("breakdown_tooltip_evict_button")
+        composeRule.onNodeWithTag("breakdown_tooltip_evict_button")
+            .assertIsEnabled()
+            .performClick()
+
+        waitUntilTagGone("breakdown_bar_model_phi-3_5-mini-q4")
+        assertFalse("Quick Evict in By Model tooltip must delete Phi shard", phiShard.exists())
+        assertTrue("Active model shard must remain intact", activeShard.exists())
+
+        // 2. Switch to By Age mode -> tap > 7d bar -> tooltip opens -> Quick Evict removes stale Llama while protecting Active
+        scrollDashboardToNode("breakdown_mode_age")
+        composeRule.onNodeWithTag("breakdown_mode_age").performClick()
+        scrollDashboardToNode("breakdown_bar_age_over_7d")
+        composeRule.onNodeWithTag("breakdown_bar_age_over_7d")
+            .assertIsDisplayed()
+            .performClick()
+
+        scrollDashboardToNode("breakdown_tooltip_card")
+        composeRule.onNodeWithTag("breakdown_tooltip_card").assertIsDisplayed()
+        composeRule.onNode(
+            hasText("1 protected shard(s)", substring = true)
+        ).assertExists()
+
+        scrollDashboardToNode("breakdown_tooltip_evict_button")
+        composeRule.onNodeWithTag("breakdown_tooltip_evict_button")
+            .assertIsEnabled()
+            .performClick()
+
+        waitUntilTagGone("cached_model_row_llama-3_2-3b-q4")
+        assertFalse("Quick Evict in > 7d tooltip must delete stale unprotected Llama shard", staleLlamaShard.exists())
+        assertTrue("Stale active shard must stay protected during age-bucket Quick Evict", activeShard.exists())
+
+        // 3. Eviction Activity Log records the age-bucket cleanup
+        scrollDashboardToNode("toggle_eviction_log_button")
+        composeRule.onNodeWithTag("toggle_eviction_log_button").performClick()
+        waitUntilTagExists("eviction_event_row_expired_age")
+        composeRule.onNodeWithTag("eviction_event_row_expired_age").assertExists()
+    }
+
+    @Test
+    fun cuj8_headerClearAllCacheButtonShowsSafetyConfirmationAndEvacuatesAllShards() {
+        val chunk = ByteArray(1024 * 48) { 0x4E }
+        val activeShard = TensorCacheManager.putLayerData(context, "small-1.5b", 0, chunk)
+        val pinnedShard = TensorCacheManager.putLayerData(context, "phi-3.5-mini-q4", 0, chunk)
+        val unpinnedShard = TensorCacheManager.putLayerData(context, "llama-3.2-3b-q4", 0, chunk)
+        val sentinel = File(TensorCacheManager.getCacheDir(context), "ggml_rpc_ready_51052").apply {
+            writeText("ready")
+        }
+
+        runBlocking {
+            prefs.updateConfig { it.copy(pinnedCacheModelKeys = setOf("phi-3_5-mini-q4")) }
+        }
+
+        launchAppAndOpenClusterTab()
+        scrollDashboardToNode("header_clear_all_cache_button")
+
+        // 1. Tap header Clear All Cache -> safety confirmation dialog appears with model/shard summary
+        composeRule.onNodeWithTag("header_clear_all_cache_button")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+
+        waitUntilTagExists("confirm_clear_tensor_cache_button")
+        composeRule.onNodeWithText("Clear All Cached Weights?").assertIsDisplayed()
+        composeRule.onNode(
+            hasText("Evacuate all 3 cached model(s) (3 shard(s)", substring = true)
+        ).assertIsDisplayed()
+
+        // 2. Cancel must preserve all shards safely
+        composeRule.onNodeWithTag("cancel_clear_tensor_cache_button").performClick()
+        waitUntilTagGone("confirm_clear_tensor_cache_button")
+        assertTrue("Cancel must keep active shard", activeShard.exists())
+        assertTrue("Cancel must keep pinned shard", pinnedShard.exists())
+        assertTrue("Cancel must keep unpinned shard", unpinnedShard.exists())
+
+        // 3. Tap header Clear All Cache again and confirm -> bulk evacuation removes all shards (including active & pinned)
+        scrollDashboardToNode("header_clear_all_cache_button")
+        composeRule.onNodeWithTag("header_clear_all_cache_button").performClick()
+        waitUntilTagExists("confirm_clear_tensor_cache_button")
+        composeRule.onNodeWithTag("confirm_clear_tensor_cache_button").performClick()
+
+        waitUntilTagExists("tensor_cache_empty_state")
+        assertFalse("Active shard must be evacuated by Clear All Cache", activeShard.exists())
+        assertFalse("Pinned shard must be evacuated by Clear All Cache", pinnedShard.exists())
+        assertFalse("Unpinned shard must be evacuated by Clear All Cache", unpinnedShard.exists())
+        assertTrue("Runtime RPC sentinel must survive Clear All Cache", sentinel.exists())
+        assertEquals(0, TensorCacheManager.getStats(context).layerCount)
+
+        // 4. Header Clear All Cache button disables once cache is empty
+        scrollDashboardToNode("header_clear_all_cache_button")
+        composeRule.onNodeWithTag("header_clear_all_cache_button").assertIsNotEnabled()
     }
 }

@@ -437,6 +437,87 @@ class TensorCacheManagerTest {
     }
 
     @Test
+    fun `getStats computes accurate per-shard age buckets and model type labels`() {
+        val nowMs = 2_000_000_000_000L
+        val hourMs = 3_600_000L
+
+        val fresh = TensorCacheManager.putLayerData(context, "small-1.5b", 0, ByteArray(1024 * 10) { 0x11 })
+        val twoDaysOld = TensorCacheManager.putLayerData(context, "phi-3.5-mini-q4", 0, ByteArray(1024 * 20) { 0x22 })
+        val fiveDaysOld = TensorCacheManager.putLayerData(context, "llama-3.2-3b-q4", 0, ByteArray(1024 * 30) { 0x33 })
+        val tenDaysOld = TensorCacheManager.putLayerData(context, "qwen2.5-7b-q4", 0, ByteArray(1024 * 40) { 0x44 })
+
+        TensorCacheManager.recordShardAccess(context, fresh.name, nowMs - 2L * hourMs)
+        TensorCacheManager.recordShardAccess(context, twoDaysOld.name, nowMs - 48L * hourMs)
+        TensorCacheManager.recordShardAccess(context, fiveDaysOld.name, nowMs - 120L * hourMs)
+        TensorCacheManager.recordShardAccess(context, tenDaysOld.name, nowMs - 240L * hourMs)
+
+        val stats = TensorCacheManager.getStats(
+            context = context,
+            activeModelKey = "small-1.5b",
+            pinnedModelKeys = setOf("phi-3.5-mini-q4"),
+            nowMsForTest = nowMs
+        )
+
+        assertEquals(4, stats.ageBuckets.size)
+        val byBucket = stats.ageBuckets.associateBy { it.bucket }
+
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.UNDER_24H).shardCount)
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.UNDER_24H).protectedShardCount)
+        assertEquals(0, byBucket.getValue(CacheAgeBucket.UNDER_24H).evictableShardCount)
+
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.DAYS_1_TO_3).shardCount)
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.DAYS_1_TO_3).protectedShardCount)
+
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.DAYS_3_TO_7).shardCount)
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.DAYS_3_TO_7).evictableShardCount)
+
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.OVER_7D).shardCount)
+        assertEquals(1, byBucket.getValue(CacheAgeBucket.OVER_7D).evictableShardCount)
+        assertEquals(40f, byBucket.getValue(CacheAgeBucket.OVER_7D).sharePct, 0.5f)
+
+        val llamaModel = stats.models.first { it.modelKey == "llama-3_2-3b-q4" }
+        assertEquals("Llama • Q4", llamaModel.modelTypeLabel)
+    }
+
+    @Test
+    fun `evictShardsInAgeBucket deletes only unprotected shards in target bucket and logs event`() {
+        val nowMs = 2_000_000_000_000L
+        val hourMs = 3_600_000L
+
+        val staleActive = TensorCacheManager.putLayerData(context, "small-1.5b", 0, ByteArray(4096) { 0x10 })
+        val stalePinned = TensorCacheManager.putLayerData(context, "phi-3.5-mini-q4", 0, ByteArray(4096) { 0x20 })
+        val staleUnprotected = TensorCacheManager.putLayerData(context, "llama-3.2-3b-q4", 0, ByteArray(8192) { 0x30 })
+        val freshUnprotected = TensorCacheManager.putLayerData(context, "qwen2.5-7b-q4", 0, ByteArray(4096) { 0x40 })
+        val sentinel = File(TensorCacheManager.getCacheDir(context), "ggml_rpc_ready_51052").apply { writeText("ready") }
+
+        TensorCacheManager.recordShardAccess(context, staleActive.name, nowMs - 240L * hourMs)
+        TensorCacheManager.recordShardAccess(context, stalePinned.name, nowMs - 240L * hourMs)
+        TensorCacheManager.recordShardAccess(context, staleUnprotected.name, nowMs - 240L * hourMs)
+        TensorCacheManager.recordShardAccess(context, freshUnprotected.name, nowMs - 2L * hourMs)
+
+        val result = TensorCacheManager.evictShardsInAgeBucket(
+            context = context,
+            bucket = CacheAgeBucket.OVER_7D,
+            config = EvictionPolicyConfig(
+                enabled = true,
+                activeModelKey = "small-1.5b",
+                pinnedModelKeys = setOf("phi-3.5-mini-q4")
+            ),
+            nowMsForTest = nowMs
+        )
+
+        assertTrue(result.triggered)
+        assertEquals(1, result.evictedShardCount)
+        assertEquals(2, result.skippedProtectedCount)
+        assertEquals(EvictionTrigger.EXPIRED_AGE, result.event?.trigger)
+        assertFalse("Stale unprotected shard must be evicted", staleUnprotected.exists())
+        assertTrue("Stale active shard must survive", staleActive.exists())
+        assertTrue("Stale pinned shard must survive", stalePinned.exists())
+        assertTrue("Fresh unprotected shard outside bucket must survive", freshUnprotected.exists())
+        assertTrue("Runtime sentinel must survive", sentinel.exists())
+    }
+
+    @Test
     fun `formatLayerSpan condenses contiguous and discontiguous layer lists`() {
         assertEquals("L0–L3", TensorCacheManager.formatLayerSpan(listOf(0, 1, 2, 3)))
         assertEquals("L0–L2, L5, L8–L9", TensorCacheManager.formatLayerSpan(listOf(0, 2, 1, 5, 9, 8)))

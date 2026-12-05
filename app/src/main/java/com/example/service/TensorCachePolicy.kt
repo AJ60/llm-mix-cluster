@@ -19,6 +19,46 @@ enum class EvictionTrigger(val label: String) {
     CLEAR_UNPINNED("Clear Unpinned")
 }
 
+enum class CacheAgeBucket(
+    val label: String,
+    val description: String,
+    val minAgeHours: Int,
+    val maxAgeHours: Int?
+) {
+    UNDER_24H("< 24h", "Accessed within 24 hours", 0, 24),
+    DAYS_1_TO_3("1–3d", "Accessed 1 to 3 days ago", 24, 72),
+    DAYS_3_TO_7("3–7d", "Accessed 3 to 7 days ago", 72, 168),
+    OVER_7D("> 7d", "Unused for over 7 days", 168, null);
+
+    fun containsAgeMs(ageMs: Long): Boolean {
+        val clampedMs = ageMs.coerceAtLeast(0L)
+        val minMs = minAgeHours.toLong() * 3_600_000L
+        val maxMs = maxAgeHours?.let { it.toLong() * 3_600_000L }
+        return clampedMs >= minMs && (maxMs == null || clampedMs < maxMs)
+    }
+
+    companion object {
+        fun forAgeMs(ageMs: Long): CacheAgeBucket =
+            entries.firstOrNull { it.containsAgeMs(ageMs) } ?: OVER_7D
+    }
+}
+
+data class CacheAgeBucketUsage(
+    val bucket: CacheAgeBucket,
+    val bytes: Long,
+    val sizeMb: Float,
+    val sharePct: Float,
+    val shardCount: Int,
+    val modelKeys: List<String>,
+    val modelNames: List<String>,
+    val evictableShardCount: Int,
+    val evictableBytes: Long,
+    val protectedShardCount: Int
+) {
+    val evictableMb: Float
+        get() = evictableBytes / (1024f * 1024f)
+}
+
 data class CachedModelUsage(
     val modelKey: String,
     val displayName: String,
@@ -32,7 +72,8 @@ data class CachedModelUsage(
     val hasCorruptShards: Boolean = false,
     val lastAccessedMs: Long = lastModifiedMs,
     val isActiveModel: Boolean = false,
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val modelTypeLabel: String = "GGUF Model"
 )
 
 data class CacheIntegrityReport(
@@ -116,6 +157,7 @@ data class TensorCacheStats(
     val hitRatePct: Int = 0,
     val modelCount: Int = 0,
     val models: List<CachedModelUsage> = emptyList(),
+    val ageBuckets: List<CacheAgeBucketUsage> = emptyList(),
     val alertLevel: CacheAlertLevel = CacheAlertLevel.NORMAL,
     val lastVerifiedAtMs: Long? = null,
     val integrityReport: CacheIntegrityReport? = null,

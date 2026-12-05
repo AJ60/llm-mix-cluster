@@ -60,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.service.CacheAgeBucket
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -87,6 +88,7 @@ fun SilicaClusterScreen(
     onVerifyTensorCache: () -> Unit,
     onPurgeCorruptCache: () -> Unit,
     onEvictCachedModel: (String) -> Unit,
+    onEvictCacheAgeBucket: (CacheAgeBucket) -> Unit,
     onTrimOldestCachedModel: () -> Unit,
     onClearUnpinnedCache: () -> Unit,
     onClearTensorCache: () -> Unit
@@ -98,7 +100,7 @@ fun SilicaClusterScreen(
         modifier = Modifier
             .fillMaxSize()
             .testTag("cluster_screen_list"),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 72.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 1. Star Cluster Topology Visualizer Card
@@ -368,6 +370,7 @@ fun SilicaClusterScreen(
                 onVerifyIntegrity = onVerifyTensorCache,
                 onPurgeCorrupt = onPurgeCorruptCache,
                 onEvictModel = onEvictCachedModel,
+                onEvictAgeBucket = onEvictCacheAgeBucket,
                 onTrimOldest = onTrimOldestCachedModel,
                 onClearUnpinned = onClearUnpinnedCache,
                 onClearAll = onClearTensorCache

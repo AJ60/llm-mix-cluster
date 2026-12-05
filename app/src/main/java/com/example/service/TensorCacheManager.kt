@@ -555,6 +555,122 @@ object TensorCacheManager {
         )
     }
 
+    /**
+     * Evicts unprotected shards whose last-access age falls inside [bucket], keeping active
+     * and pinned model shards shielded and recording an Eviction Activity log entry.
+     */
+    fun evictShardsInAgeBucket(
+        context: Context,
+        bucket: CacheAgeBucket,
+        config: EvictionPolicyConfig = runtimePolicyConfig,
+        nowMsForTest: Long = System.currentTimeMillis()
+    ): EvictionResult = synchronized(policyLock) {
+        val dir = getCacheDir(context)
+        if (!dir.exists()) return EvictionResult(triggered = false)
+        ensureLedgerLoadedLocked(dir)
+        ensureHistoryLoadedLocked(dir)
+
+        val cacheFiles = listManagedCacheFiles(dir)
+        if (cacheFiles.isEmpty()) return EvictionResult(triggered = false)
+
+        val manifestNames = extractManifestModelNames(cacheFiles.filter { it.name.endsWith(".meta") })
+        val activeSanitized = config.activeModelKey?.takeIf { it.isNotBlank() }?.let { sanitizeModelKey(it) }
+        val pinnedSanitized = config.pinnedModelKeys.map { sanitizeModelKey(it) }.toSet()
+
+        val protectedModels = linkedSetOf<String>()
+        val affectedModelKeys = linkedSetOf<String>()
+        val affectedDisplayNames = linkedSetOf<String>()
+        val evictedShardFiles = mutableListOf<String>()
+        var freedBytes = 0L
+
+        for (file in cacheFiles) {
+            val id = parseCacheFileIdentity(file.name)
+            if (id.isManifest || file.name.endsWith(".tmp")) continue
+            val lastAccess = lruAccessMap[file.name] ?: file.lastModified()
+            val ageMs = (nowMsForTest - lastAccess).coerceAtLeast(0L)
+            if (!bucket.containsAgeMs(ageMs)) continue
+
+            val isProtected = (activeSanitized != null && id.modelKey == activeSanitized) ||
+                (id.modelKey in pinnedSanitized)
+            if (isProtected) {
+                protectedModels.add(id.modelKey)
+                continue
+            }
+
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                freedBytes += size
+                lruAccessMap.remove(file.name)
+                evictedShardFiles.add(file.name)
+                affectedModelKeys.add(id.modelKey)
+                affectedDisplayNames.add(resolveDisplayName(id.modelKey, manifestNames))
+            }
+        }
+
+        // Remove orphaned manifests for models that now have zero remaining shards
+        if (affectedModelKeys.isNotEmpty()) {
+            val remainingFiles = listManagedCacheFiles(dir)
+            val remainingShardModels = remainingFiles
+                .filter { !it.name.endsWith(".meta") }
+                .map { parseCacheFileIdentity(it.name).modelKey }
+                .toSet()
+            for (meta in remainingFiles.filter { it.name.endsWith(".meta") }) {
+                val id = parseCacheFileIdentity(meta.name)
+                if (id.modelKey in affectedModelKeys && id.modelKey !in remainingShardModels) {
+                    val len = meta.length()
+                    if (runCatching { meta.delete() }.getOrDefault(false)) {
+                        freedBytes += len
+                        lruAccessMap.remove(meta.name)
+                    }
+                }
+            }
+            TensorCacheLedger.saveLruMap(dir, lruAccessMap)
+            if (lastIntegrityReport != null) {
+                verifyIntegrity(context)
+            }
+        }
+
+        val remainingBytes = listManagedCacheFiles(dir).sumOf { it.length() }
+        val stillOverCap = remainingBytes > config.effectiveCapBytes()
+        val freedMb = freedBytes / (1024f * 1024f)
+
+        val event = if (evictedShardFiles.isNotEmpty()) {
+            val summary = buildString {
+                append("Evicted ${evictedShardFiles.size} shard(s) in ${bucket.label} bucket • ${"%.1f".format(freedMb)} MB freed")
+                if (protectedModels.isNotEmpty()) {
+                    append(" (${protectedModels.size} protected kept)")
+                }
+            }
+            CacheEvictionEvent(
+                timestampMs = nowMsForTest,
+                trigger = EvictionTrigger.EXPIRED_AGE,
+                evictedShardCount = evictedShardFiles.size,
+                freedBytes = freedBytes,
+                affectedModels = affectedDisplayNames.toList(),
+                skippedProtectedModels = protectedModels.size,
+                resultingBytes = remainingBytes,
+                summary = summary
+            ).also { e ->
+                evictionHistory.add(0, e)
+                while (evictionHistory.size > MAX_IN_MEMORY_EVENTS) {
+                    evictionHistory.removeAt(evictionHistory.lastIndex)
+                }
+                TensorCacheLedger.saveEvictionHistory(dir, evictionHistory)
+            }
+        } else null
+
+        EvictionResult(
+            triggered = evictedShardFiles.isNotEmpty(),
+            evictedShardCount = evictedShardFiles.size,
+            freedBytes = freedBytes,
+            evictedFiles = evictedShardFiles,
+            affectedModels = affectedDisplayNames.toList(),
+            skippedProtectedCount = protectedModels.size,
+            remainingOverCap = stillOverCap,
+            event = event
+        )
+    }
+
     fun clearCache(context: Context) {
         synchronized(policyLock) {
             runCatching {
@@ -713,7 +829,8 @@ object TensorCacheManager {
         activeModelKey: String? = runtimePolicyConfig.activeModelKey,
         pinnedModelKeys: Set<String> = runtimePolicyConfig.pinnedModelKeys,
         autoEvictEnabled: Boolean = runtimePolicyConfig.enabled,
-        lowFlashThresholdMb: Int = (runtimePolicyConfig.lowFlashThresholdBytes / (1024L * 1024L)).toInt().coerceIn(100, 4096)
+        lowFlashThresholdMb: Int = (runtimePolicyConfig.lowFlashThresholdBytes / (1024L * 1024L)).toInt().coerceIn(100, 4096),
+        nowMsForTest: Long = System.currentTimeMillis()
     ): TensorCacheStats = synchronized(policyLock) {
         val dir = getCacheDir(context)
         ensureLedgerLoadedLocked(dir)
@@ -739,6 +856,14 @@ object TensorCacheManager {
             totalCacheBytes = totalBytes,
             activeSanitized = activeSanitized,
             pinnedSanitized = pinnedSanitized
+        )
+        val ageBuckets = groupShardsByAge(
+            shardFiles = shardFiles,
+            manifestNames = manifestNames,
+            totalShardBytes = shardFiles.sumOf { it.length() },
+            activeSanitized = activeSanitized,
+            pinnedSanitized = pinnedSanitized,
+            nowMs = nowMsForTest
         )
 
         val capBytes = clampedCapMb.toLong() * 1024L * 1024L
@@ -785,6 +910,7 @@ object TensorCacheManager {
             hitRatePct = hitRatePct,
             modelCount = grouped.size,
             models = grouped,
+            ageBuckets = ageBuckets,
             alertLevel = alertLevel,
             lastVerifiedAtMs = lastIntegrityReport?.checkedAtMs,
             integrityReport = lastIntegrityReport,
@@ -936,9 +1062,10 @@ object TensorCacheManager {
                 ((acc.bytes.toFloat() / totalCacheBytes.toFloat()) * 100f).coerceIn(0f, 100f)
             } else 0f
             val sortedLayers = acc.layers.distinct().sorted()
+            val displayName = resolveDisplayName(key, manifestNames)
             CachedModelUsage(
                 modelKey = key,
-                displayName = resolveDisplayName(key, manifestNames),
+                displayName = displayName,
                 bytes = acc.bytes,
                 sizeMb = sizeMb,
                 shardCount = acc.shardCount,
@@ -949,9 +1076,98 @@ object TensorCacheManager {
                 hasCorruptShards = acc.hasCorrupt,
                 lastAccessedMs = acc.lastAccessedMs,
                 isActiveModel = activeSanitized != null && key == activeSanitized,
-                isPinned = key in pinnedSanitized
+                isPinned = key in pinnedSanitized,
+                modelTypeLabel = resolveModelTypeLabel(key, displayName)
             )
         }.sortedByDescending { it.bytes }
+    }
+
+    private fun resolveModelTypeLabel(modelKey: String, displayName: String): String {
+        val probe = "${modelKey.lowercase()} ${displayName.lowercase()}"
+        val family = when {
+            "qwen" in probe || "small-1" in probe -> "Qwen"
+            "llama" in probe -> "Llama"
+            "phi" in probe -> "Phi"
+            "gemma" in probe -> "Gemma"
+            "mistral" in probe || "mixtral" in probe -> "Mistral"
+            "deepseek" in probe -> "DeepSeek"
+            else -> "Custom"
+        }
+        val quant = when {
+            "q4" in probe -> "Q4"
+            "q5" in probe -> "Q5"
+            "q6" in probe -> "Q6"
+            "q8" in probe -> "Q8"
+            "f16" in probe || "fp16" in probe -> "FP16"
+            else -> "GGUF"
+        }
+        return "$family • $quant"
+    }
+
+    private fun groupShardsByAge(
+        shardFiles: List<File>,
+        manifestNames: Map<String, String>,
+        totalShardBytes: Long,
+        activeSanitized: String?,
+        pinnedSanitized: Set<String>,
+        nowMs: Long
+    ): List<CacheAgeBucketUsage> {
+        data class BucketAcc(
+            var bytes: Long = 0L,
+            var shardCount: Int = 0,
+            val modelKeys: LinkedHashSet<String> = linkedSetOf(),
+            val modelNames: LinkedHashSet<String> = linkedSetOf(),
+            var evictableShardCount: Int = 0,
+            var evictableBytes: Long = 0L,
+            var protectedShardCount: Int = 0
+        )
+
+        val buckets = linkedMapOf<CacheAgeBucket, BucketAcc>().apply {
+            CacheAgeBucket.entries.forEach { put(it, BucketAcc()) }
+        }
+
+        for (file in shardFiles) {
+            val len = file.length()
+            if (len <= 0L) continue
+            val id = parseCacheFileIdentity(file.name)
+            val lastAccess = lruAccessMap[file.name] ?: file.lastModified()
+            val ageMs = (nowMs - lastAccess).coerceAtLeast(0L)
+            val bucket = CacheAgeBucket.forAgeMs(ageMs)
+            val acc = buckets.getValue(bucket)
+
+            acc.bytes += len
+            acc.shardCount++
+            acc.modelKeys.add(id.modelKey)
+            acc.modelNames.add(resolveDisplayName(id.modelKey, manifestNames))
+
+            val isProtected = (activeSanitized != null && id.modelKey == activeSanitized) ||
+                (id.modelKey in pinnedSanitized)
+            if (isProtected) {
+                acc.protectedShardCount++
+            } else {
+                acc.evictableShardCount++
+                acc.evictableBytes += len
+            }
+        }
+
+        return CacheAgeBucket.entries.map { bucket ->
+            val acc = buckets.getValue(bucket)
+            val sharePct = if (totalShardBytes > 0L) {
+                ((acc.bytes.toFloat() / totalShardBytes.toFloat()) * 100f).coerceIn(0f, 100f)
+            } else 0f
+            CacheAgeBucketUsage(
+                bucket = bucket,
+                bytes = acc.bytes,
+                sizeMb = acc.bytes / (1024f * 1024f),
+                sharePct = sharePct,
+                shardCount = acc.shardCount,
+                modelKeys = acc.modelKeys.toList(),
+                modelNames = acc.modelNames.toList(),
+                evictableShardCount = acc.evictableShardCount,
+                evictableBytes = acc.evictableBytes,
+                protectedShardCount = acc.protectedShardCount
+            )
+        }
     }
 
     private fun queryDeviceStorage(dir: File): Pair<Long, Long> {
