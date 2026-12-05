@@ -33,6 +33,7 @@ function freePort(): Promise<number> {
 export interface StartClusterdOptions {
   cwd?: string;
   keepCwd?: boolean;
+  forceBridge?: boolean;
 }
 
 export interface RustSourceStamp {
@@ -120,7 +121,7 @@ export async function startClusterd(
   extraEnv: Record<string, string> = {},
   opts: StartClusterdOptions = {},
 ): Promise<ClusterdHarness> {
-  const binary = resolveClusterdBinary(root);
+  const binary = opts.forceBridge ? undefined : resolveClusterdBinary(root);
   const tsxCli = path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const serverEntry = path.join(root, 'server.ts');
   if (!binary && (!fs.existsSync(tsxCli) || !fs.existsSync(serverEntry))) {

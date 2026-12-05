@@ -1377,7 +1377,10 @@ class RpcServiceWorkerTest {
         assertEquals("192.168.1.25:3000", parsedClusterd?.masterAddr)
         assertEquals("pair-abc-123", parsedClusterd?.pairingCode)
         assertEquals("", parsedClusterd?.secret)
-        assertEquals(clusterdUri.let { "192.168.1.25:3000" to "" }, RpcService.parseQrPairingPayload(clusterdUri))
+        assertEquals(
+            Triple("192.168.1.25:3000", "", false),
+            RpcService.parseQrPairingPayload(clusterdUri)
+        )
 
         val parsedSilica = RpcService.parseQrPairingDetails(silicaUri)
         assertNotNull(parsedSilica)

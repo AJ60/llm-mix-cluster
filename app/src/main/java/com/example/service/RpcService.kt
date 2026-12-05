@@ -1322,6 +1322,21 @@ class RpcService : Service(), ComponentCallbacks2 {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return null
             val lower = trimmed.lowercase()
+            if (lower.startsWith("silica_p2p_v1|")) {
+                val fields = trimmed.split("|")
+                if (fields.size < 4) return null
+                val master = fields[3].trim().ifEmpty { "127.0.0.1:3000" }
+                val isUsb = master.startsWith("127.0.0.1") || master.startsWith("localhost")
+                return QrPairingDetails(
+                    scheme = "legacy",
+                    masterAddr = master,
+                    rpcPort = null,
+                    secret = fields.getOrNull(2)?.trim().orEmpty(),
+                    pairingCode = fields.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() },
+                    apiToken = null,
+                    isUsb = isUsb
+                )
+            }
             val scheme = when {
                 lower.startsWith("clusterd://") -> "clusterd"
                 lower.startsWith("silica://") -> "silica"
@@ -1330,7 +1345,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             val query = trimmed.substringAfter("?", "")
             var master = "127.0.0.1:3000"
             var rpcPort: Int? = null
-            var secret: String? = null
+            var secret = ""
             var pairingCode: String? = null
             var apiToken: String? = null
             for (part in query.split("&")) {
@@ -1343,9 +1358,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                     when (key) {
                         "master", "host" -> if (decoded.isNotEmpty()) master = decoded
                         "rpc" -> rpcPort = decoded.toIntOrNull()?.takeIf { it in 1..65535 }
-                        "secret", "token" -> if (decoded.isNotEmpty()) secret = decoded
+                        "secret" -> if (decoded.isNotEmpty()) secret = decoded
                         "code" -> if (decoded.isNotEmpty()) pairingCode = decoded
-                        "apitoken", "api_token" -> if (decoded.isNotEmpty()) apiToken = decoded
+                        "token", "apitoken", "api_token" -> if (decoded.isNotEmpty()) apiToken = decoded
                     }
                 }
             }
@@ -1432,7 +1447,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             if (details != null) {
                 return Triple(
                     details.masterAddr,
-                    details.secret ?: "clusterd-default-hmac-key",
+                    details.secret ?: "",
                     details.isUsb
                 )
             }
@@ -1817,7 +1832,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val details = parseQrPairingDetails(rawQr)
                 val parsed = parseQrPairingPayload(rawQr)
                 if (parsed != null) {
-                    val (initialMasterAddr, initialSecret, initialIsUsb) = parsed
+                    val (initialMasterAddr, parsedSecret, initialIsUsb) = parsed
+                    val initialSecret = parsedSecret.takeIf { it.isNotBlank() }
+                        ?: _telemetry.value.clusterSecret
                     val pairingCode = details?.pairingCode
                     if (pairingCode != null) {
                         startForegroundSafely()
@@ -1838,7 +1855,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                             }
                             val resolvedMaster = claim.endpoint ?: initialMasterAddr
                             val resolvedUsb = resolvedMaster.startsWith("127.0.0.1") || resolvedMaster.startsWith("localhost")
-                            val resolvedSecret = claim.clusterSecret ?: details.secret ?: _telemetry.value.clusterSecret
+                            val resolvedSecret = claim.clusterSecret
+                                ?: details.secret?.takeIf { it.isNotBlank() }
+                                ?: _telemetry.value.clusterSecret
                             pairedApiToken = claim.apiToken ?: parseQrApiToken(rawQr) ?: pairedApiToken
                             lastPairedMasterHostPort = resolvedMaster
                             savePairingPrefs(resolvedMaster, pairedApiToken, resolvedUsb)

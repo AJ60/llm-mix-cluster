@@ -537,9 +537,7 @@ pub fn validate_plan_invariants(
 
         match (node.layer_start, node.layer_end) {
             (Some(start), Some(end))
-                if end >= start
-                    && (end - start + 1) == node.layer_count
-                    && end < total_layers =>
+                if end >= start && (end - start + 1) == node.layer_count && end < total_layers =>
             {
                 for layer in start..=end {
                     covered[layer as usize] = covered[layer as usize].saturating_add(1);
@@ -556,7 +554,10 @@ pub fn validate_plan_invariants(
 
     for (layer, &count) in covered.iter().enumerate() {
         if count != 1 {
-            errors.push(format!("Layer {} coverage count is {} (expected 1)", layer, count));
+            errors.push(format!(
+                "Layer {} coverage count is {} (expected 1)",
+                layer, count
+            ));
             break;
         }
     }
@@ -2214,7 +2215,11 @@ pub fn compute_cluster_plan(
             .map(|a| {
                 format!(
                     "{}:{}:{:?}..{:?}:{:.0}",
-                    a.node_id, a.pruned, a.layer_start, a.layer_end, a.safe_cap_mb + a.vram_safe_mb
+                    a.node_id,
+                    a.pruned,
+                    a.layer_start,
+                    a.layer_end,
+                    a.safe_cap_mb + a.vram_safe_mb
                 )
             })
             .collect::<Vec<_>>()
@@ -2305,7 +2310,10 @@ pub fn validate_model_node_compatibility(
             code: "INVALID_LAYER_COUNT".to_string(),
             severity: CompatibilitySeverity::Blocker,
             title: "Invalid model layer count".to_string(),
-            detail: format!("Model \"{}\" declares 0 layers; at least 1 transformer layer is required.", card.name),
+            detail: format!(
+                "Model \"{}\" declares 0 layers; at least 1 transformer layer is required.",
+                card.name
+            ),
             node_id: None,
         });
     }
@@ -2384,7 +2392,10 @@ pub fn validate_model_node_compatibility(
                 code: "WORKERS_NOT_NATIVE_READY".to_string(),
                 severity: CompatibilitySeverity::Warning,
                 title: "Handshake-only worker skipped for compute".to_string(),
-                detail: format!("{} verified TCP/HMAC handshake but lacks native ggml RPC opcode support.", node.label),
+                detail: format!(
+                    "{} verified TCP/HMAC handshake but lacks native ggml RPC opcode support.",
+                    node.label
+                ),
                 node_id: Some(node.node_id.clone()),
             });
         }
@@ -2407,7 +2418,10 @@ pub fn validate_model_node_compatibility(
                 code: "THERMAL_THROTTLE_ACTIVE".to_string(),
                 severity: CompatibilitySeverity::Warning,
                 title: "Thermal throttling active".to_string(),
-                detail: format!("{} is in {:?} thermal state.", alloc.label, alloc.thermal_state),
+                detail: format!(
+                    "{} is in {:?} thermal state.",
+                    alloc.label, alloc.thermal_state
+                ),
                 node_id: Some(alloc.node_id.clone()),
             });
         }
@@ -3542,7 +3556,11 @@ mod tests {
         assert!(!plan.fits_safely);
         assert!(plan.overflow_mb > 0.0);
         assert!(plan.does_not_fit_reason.is_some());
-        assert!(plan.invariant_errors.is_empty(), "{:?}", plan.invariant_errors);
+        assert!(
+            plan.invariant_errors.is_empty(),
+            "{:?}",
+            plan.invariant_errors
+        );
         assert!(!plan.model_fingerprint.is_empty());
         assert!(!plan.engine_fingerprint.is_empty());
         assert!(!plan.topology_fingerprint.is_empty());
@@ -3550,7 +3568,12 @@ mod tests {
 
     #[test]
     fn validate_compatibility_flags_ternary_flash_attn_and_missing_mmproj() {
-        let mut card = sample_card(24, 200.0, ModelArchMode::Ternary, Some("/missing/mmproj.gguf"));
+        let mut card = sample_card(
+            24,
+            200.0,
+            ModelArchMode::Ternary,
+            Some("/missing/mmproj.gguf"),
+        );
         card.quant_label = "TQ1_0".to_string();
         let nodes = vec![master_node(16384.0, 8192.0)];
         let cfg = ModelLoadConfig {
@@ -3560,7 +3583,10 @@ mod tests {
         let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
         let report = validate_model_node_compatibility(&card, &nodes, &cfg, &plan, true);
         assert!(!report.compatible);
-        assert!(report.blockers.iter().any(|b| b.code == "TERNARY_FLASH_ATTN"));
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.code == "TERNARY_FLASH_ATTN"));
         assert!(report.blockers.iter().any(|b| b.code == "MMPROJ_NOT_FOUND"));
     }
 }

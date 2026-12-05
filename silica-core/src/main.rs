@@ -113,7 +113,16 @@ struct AppState {
     baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
     pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
     cluster_secret: String,
+    boot_id: String,
     port: u16,
+}
+
+fn generate_boot_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{:x}", std::process::id(), nanos)
 }
 
 #[derive(Deserialize)]
@@ -215,6 +224,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "service": "Silica Cluster",
         "runtime": "rust-clusterd",
+        "bootId": state.boot_id,
         "engineRunning": eng.running,
         "draining": eng.draining,
         "activeTurns": eng.active_turns,
@@ -526,10 +536,7 @@ async fn query_worker_control_status(
     serde_json::from_value::<planner::WorkerLoadState>(ls_val).ok()
 }
 
-async fn worker_status_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn worker_status_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(worker) = state.registry.get_worker(&id).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -552,18 +559,15 @@ async fn worker_status_handler(
     } else {
         "pending"
     };
-    let verification_status = load_state
-        .verification_status
-        .clone()
-        .unwrap_or_else(|| {
-            if ready {
-                "verified".to_string()
-            } else if load_state.phase == planner::WorkerLoadPhase::Failed {
-                "failed".to_string()
-            } else {
-                "unverified".to_string()
-            }
-        });
+    let verification_status = load_state.verification_status.clone().unwrap_or_else(|| {
+        if ready {
+            "verified".to_string()
+        } else if load_state.phase == planner::WorkerLoadPhase::Failed {
+            "failed".to_string()
+        } else {
+            "unverified".to_string()
+        }
+    });
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -623,8 +627,13 @@ async fn inspect_gguf_handler(
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .is_some_and(|p| !PathBuf::from(p).exists());
-            let compat =
-                validate_model_node_compatibility(&card, &nodes, &cfg, &preview_plan, mmproj_missing);
+            let compat = validate_model_node_compatibility(
+                &card,
+                &nodes,
+                &cfg,
+                &preview_plan,
+                mmproj_missing,
+            );
             *state.active_card.write().await = Some(card.clone());
             (
                 StatusCode::OK,
@@ -754,7 +763,10 @@ async fn rollback_worker_allocations(
         .await
         {
             if failed_node_id != Some(node.node_id.as_str()) {
-                state.registry.set_worker_load_state(&node.node_id, ls).await;
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, ls)
+                    .await;
             }
         }
     }
@@ -1106,7 +1118,10 @@ async fn execute_transactional_reload(
         .await;
         match prep_res {
             Ok(ls) => {
-                state.registry.set_worker_load_state(&node.node_id, ls).await;
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, ls)
+                    .await;
             }
             Err((code, msg, maybe_ls)) => {
                 let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
@@ -1129,8 +1144,14 @@ async fn execute_transactional_reload(
                     error_detail: Some(msg.clone()),
                     updated_at_ms: 0,
                 });
-                state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
-                worker_failure = Some((node.node_id.clone(), format!("Worker {} prepare failed: {}", node.node_id, msg)));
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, fail_ls)
+                    .await;
+                worker_failure = Some((
+                    node.node_id.clone(),
+                    format!("Worker {} prepare failed: {}", node.node_id, msg),
+                ));
                 break;
             }
         }
@@ -1146,7 +1167,10 @@ async fn execute_transactional_reload(
         .await;
         match load_res {
             Ok(ls) => {
-                state.registry.set_worker_load_state(&node.node_id, ls).await;
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, ls)
+                    .await;
                 invalidate_snapshot_cache(&state).await;
             }
             Err((code, msg, maybe_ls)) => {
@@ -1170,9 +1194,15 @@ async fn execute_transactional_reload(
                     error_detail: Some(msg.clone()),
                     updated_at_ms: 0,
                 });
-                state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, fail_ls)
+                    .await;
                 invalidate_snapshot_cache(&state).await;
-                worker_failure = Some((node.node_id.clone(), format!("Worker {} load failed: {}", node.node_id, msg)));
+                worker_failure = Some((
+                    node.node_id.clone(),
+                    format!("Worker {} load failed: {}", node.node_id, msg),
+                ));
                 break;
             }
         }
@@ -1200,7 +1230,10 @@ async fn execute_transactional_reload(
         .await;
         match verify_res {
             Ok(ls) => {
-                state.registry.set_worker_load_state(&node.node_id, ls).await;
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, ls)
+                    .await;
                 invalidate_snapshot_cache(&state).await;
             }
             Err((code, msg, maybe_ls)) => {
@@ -1224,7 +1257,10 @@ async fn execute_transactional_reload(
                     error_detail: Some(msg.clone()),
                     updated_at_ms: 0,
                 });
-                state.registry.set_worker_load_state(&node.node_id, fail_ls).await;
+                state
+                    .registry
+                    .set_worker_load_state(&node.node_id, fail_ls)
+                    .await;
                 invalidate_snapshot_cache(&state).await;
                 worker_failure = Some((
                     node.node_id.clone(),
@@ -1241,7 +1277,10 @@ async fn execute_transactional_reload(
                 && ls.model_fingerprint == plan.model_fingerprint
         });
         if let Some(ls) = verified_ls {
-            state.registry.set_worker_load_state(&node.node_id, ls).await;
+            state
+                .registry
+                .set_worker_load_state(&node.node_id, ls)
+                .await;
             invalidate_snapshot_cache(&state).await;
         }
         if !valid {
@@ -1273,7 +1312,8 @@ async fn execute_transactional_reload(
                 n.native_rpc_ready = false;
             }
         }
-        let mut fallback_plan = compute_cluster_plan(&card, &fallback_nodes, &cfg, learned.as_ref());
+        let mut fallback_plan =
+            compute_cluster_plan(&card, &fallback_nodes, &cfg, learned.as_ref());
         fallback_plan.degraded_fallback = true;
         fallback_plan.degraded_reason = Some(reason.clone());
         for alloc in &mut fallback_plan.nodes {
@@ -1284,7 +1324,8 @@ async fn execute_transactional_reload(
                 alloc.prune_reason = Some(reason.clone());
             }
         }
-        let can_master_fallback = fallback_plan.fits_safely || (!fallback_plan.use_no_mmap && !enforce_fit);
+        let can_master_fallback =
+            fallback_plan.fits_safely || (!fallback_plan.use_no_mmap && !enforce_fit);
         if can_master_fallback {
             if let Ok(status) = state
                 .engine
@@ -3430,7 +3471,9 @@ async fn pairing_claim_handler(
         None => {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "ok": false, "error": "Invalid or unknown pairing code" })),
+                Json(
+                    serde_json::json!({ "ok": false, "error": "Invalid or unknown pairing code" }),
+                ),
             )
                 .into_response();
         }
@@ -3769,6 +3812,7 @@ async fn main() {
         baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
         pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
         cluster_secret,
+        boot_id: generate_boot_id(),
         port,
     };
 
@@ -3879,7 +3923,10 @@ async fn main() {
             "/api/cluster/nodes/unregister",
             post(unregister_worker_handler),
         )
-        .route("/api/cluster/workers/:id/status", get(worker_status_handler))
+        .route(
+            "/api/cluster/workers/:id/status",
+            get(worker_status_handler),
+        )
         .route("/api/models/inspect", post(inspect_gguf_handler))
         .route("/api/engine/reload", post(reload_model_handler))
         .route("/api/engine/jobs/:id", get(reload_job_handler))
@@ -4031,6 +4078,7 @@ mod tests {
             baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cluster_secret: test_secret.clone(),
+            boot_id: generate_boot_id(),
             port: 3000,
         };
 
@@ -4056,12 +4104,9 @@ mod tests {
         assert_eq!(first_json["clusterSecret"], test_secret);
         assert_eq!(first_json["singleUseConsumed"], true);
 
-        let replay = pairing_claim_handler(
-            State(state),
-            Json(serde_json::json!({ "code": code })),
-        )
-        .await
-        .into_response();
+        let replay = pairing_claim_handler(State(state), Json(serde_json::json!({ "code": code })))
+            .await
+            .into_response();
         assert_eq!(replay.status(), StatusCode::GONE);
     }
 

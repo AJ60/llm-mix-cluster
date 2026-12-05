@@ -539,7 +539,10 @@ describe('clusterd canonical HTTP API', () => {
   });
 
   it('executes worker prepare/load/status transaction, rolls back on worker failure into Degraded Fallback, enforces HTTP 422 compat gate, and records EMA link telemetry', async () => {
-    const isolated = await startClusterd();
+    // This transaction test asserts the Node bridge's synchronous, plan-only reload
+    // semantics (no local llama-server spawn); the Rust engine intentionally runs
+    // reloads as async jobs. Pin this isolated harness to the bridge.
+    const isolated = await startClusterd({}, { forceBridge: true });
     interface ControlLog {
       prepareCalls: number;
       loadCalls: number;

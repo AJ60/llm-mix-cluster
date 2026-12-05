@@ -153,12 +153,8 @@ impl ChatSessionStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("chat_sessions.json");
-        let temp = path.with_file_name(format!(
-            ".{}.{}.{}.tmp",
-            file_name,
-            std::process::id(),
-            seq
-        ));
+        let temp =
+            path.with_file_name(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
         fs::write(&temp, json)
             .map_err(|e| format!("Write chat sessions temp file failed: {}", e))?;
         match fs::rename(&temp, path) {

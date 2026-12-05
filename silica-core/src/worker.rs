@@ -98,7 +98,8 @@ fn now_ms() -> u64 {
 
 fn normalize_rpc_probe_addr(bind_host: &str, rpc_port: u16) -> String {
     let trimmed = bind_host.trim();
-    let host = if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]" {
+    let host = if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]"
+    {
         "127.0.0.1"
     } else {
         trimmed
@@ -339,7 +340,11 @@ fn apply_verify(
                 state.error_code = Some("EPOCH_MISMATCH".to_string());
                 state.error_detail = Some(detail.clone());
                 state.updated_at_ms = now_ms();
-                return Err((StatusCode::UNPROCESSABLE_ENTITY, "EPOCH_MISMATCH".to_string(), detail));
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "EPOCH_MISMATCH".to_string(),
+                    detail,
+                ));
             }
         }
         if let Some(ref expected_fp) = vreq.model_fingerprint {
@@ -356,7 +361,11 @@ fn apply_verify(
                 state.error_code = Some("EPOCH_MISMATCH".to_string());
                 state.error_detail = Some(detail.clone());
                 state.updated_at_ms = now_ms();
-                return Err((StatusCode::UNPROCESSABLE_ENTITY, "EPOCH_MISMATCH".to_string(), detail));
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "EPOCH_MISMATCH".to_string(),
+                    detail,
+                ));
             }
         }
     }
@@ -549,7 +558,11 @@ async fn worker_verify_handler(
     let req_opt = payload.map(|Json(v)| v);
     let (assigned_layers, epoch, model_fp) = {
         let ls = state.load_state.read().await;
-        (ls.assigned_layers, ls.assignment_epoch, ls.model_fingerprint.clone())
+        (
+            ls.assigned_layers,
+            ls.assignment_epoch,
+            ls.model_fingerprint.clone(),
+        )
     };
     let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
     let probe_addr = state.rpc_probe_addr.clone();
@@ -569,7 +582,13 @@ async fn worker_verify_handler(
     };
 
     let mut ls = state.load_state.write().await;
-    match apply_verify(&mut ls, req_opt.as_ref(), native_ready, rpc_reachable, compute_res) {
+    match apply_verify(
+        &mut ls,
+        req_opt.as_ref(),
+        native_ready,
+        rpc_reachable,
+        compute_res,
+    ) {
         Ok(metrics) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -827,19 +846,28 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
             worker_control_auth,
         ));
     let bind_control_host = opts.bind_host.clone();
-    let active_control_port = match tokio::net::TcpListener::bind((bind_control_host.as_str(), control_port)).await {
-        Ok(listener) => {
-            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(control_port);
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, control_router).await;
-            });
-            Some(bound_port)
-        }
-        Err(e) => {
-            tracing::warn!("Worker control HTTP listener skipped on {}:{}: {}", bind_control_host, control_port, e);
-            None
-        }
-    };
+    let active_control_port =
+        match tokio::net::TcpListener::bind((bind_control_host.as_str(), control_port)).await {
+            Ok(listener) => {
+                let bound_port = listener
+                    .local_addr()
+                    .map(|a| a.port())
+                    .unwrap_or(control_port);
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, control_router).await;
+                });
+                Some(bound_port)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Worker control HTTP listener skipped on {}:{}: {}",
+                    bind_control_host,
+                    control_port,
+                    e
+                );
+                None
+            }
+        };
     let mut interval = tokio::time::interval(Duration::from_secs(8));
 
     #[cfg(unix)]

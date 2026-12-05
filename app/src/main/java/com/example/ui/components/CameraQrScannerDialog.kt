@@ -123,7 +123,7 @@ object ClusterQrCodec {
     fun encodeUriTo21x21Matrix(uri: String): Array<BooleanArray> {
         val parsed = RpcService.parseQrPairingPayload(uri)
         val masterAddr = parsed?.first ?: "127.0.0.1:3000"
-        val secret = parsed?.second ?: "clusterd-default-secret"
+        val secret = parsed?.second?.takeIf { it.isNotBlank() } ?: "clusterd-default-secret"
 
         val hostPart = masterAddr.substringBefore(':')
         val masterPort = masterAddr.substringAfter(':', "3000").toIntOrNull() ?: 3000

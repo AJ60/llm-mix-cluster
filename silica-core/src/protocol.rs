@@ -429,7 +429,14 @@ pub fn inspect_v11_reply(
     };
     let big_cores = ((packed >> 24) & 0xff) as u8;
     let flags = ((packed >> 8) & 0xffff) as u16;
-    let expected_mac = reply_mac_v11(secret, expected_nonce, safe_cap_mb, big_cores, flags, status);
+    let expected_mac = reply_mac_v11(
+        secret,
+        expected_nonce,
+        safe_cap_mb,
+        big_cores,
+        flags,
+        status,
+    );
     let mut diff = 0u8;
     for (&e, &f) in expected_mac.iter().zip(&frame[16..24]) {
         diff |= e ^ f;
@@ -507,7 +514,14 @@ pub fn inspect_v10_reply(
     };
     let big_cores = ((packed >> 24) & 0xff) as u8;
     let flags = ((packed >> 8) & 0xffff) as u16;
-    let expected_mac = reply_mac(secret, expected_nonce, safe_cap_mb, big_cores, flags, status);
+    let expected_mac = reply_mac(
+        secret,
+        expected_nonce,
+        safe_cap_mb,
+        big_cores,
+        flags,
+        status,
+    );
     let mut diff = 0u8;
     for (&e, &f) in expected_mac.iter().zip(&frame[16..24]) {
         diff |= e ^ f;
@@ -774,18 +788,14 @@ pub fn probe_worker_bandwidth(
     secret: &str,
     timeout: Duration,
 ) -> Result<f64, String> {
-    let mut stream = match open_authenticated_bandwidth_stream(
-        addr,
-        secret,
-        timeout,
-        HANDSHAKE_VERSION_V11,
-    ) {
-        Ok(s) => s,
-        Err(v11_err) => {
-            open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V10)
-                .map_err(|_| v11_err)?
-        }
-    };
+    let mut stream =
+        match open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V11) {
+            Ok(s) => s,
+            Err(v11_err) => {
+                open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V10)
+                    .map_err(|_| v11_err)?
+            }
+        };
 
     let payload: Vec<u8> = (0..BANDWIDTH_PROBE_BYTES)
         .map(|i| (i % 251) as u8)
@@ -984,19 +994,27 @@ mod tests {
                 .expect("timeout");
             let mut request = [0u8; 32];
             stream.read_exact(&mut request).expect("read request");
-            let nonce = decode_v10_request(&server_secret, &request)
-                .expect("valid request")
-                .nonce;
-            stream
-                .write_all(&encode_v10_reply(
+            let reply = if let Some(v11) = decode_v11_request(&server_secret, &request) {
+                encode_v11_reply(
                     &server_secret,
-                    &nonce,
+                    &v11.nonce,
                     4096,
                     8,
                     0,
                     WorkerHandshakeStatus::Ready,
-                ))
-                .expect("write reply");
+                )
+            } else {
+                let v10 = decode_v10_request(&server_secret, &request).expect("valid request");
+                encode_v10_reply(
+                    &server_secret,
+                    &v10.nonce,
+                    4096,
+                    8,
+                    0,
+                    WorkerHandshakeStatus::Ready,
+                )
+            };
+            stream.write_all(&reply).expect("write reply");
             let mut header = [0u8; 8];
             stream.read_exact(&mut header).expect("read header");
             assert_eq!(&header[0..4], BANDWIDTH_REQUEST_MAGIC);

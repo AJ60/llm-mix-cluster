@@ -549,7 +549,8 @@ class SilicaViewModel(
         }
         ContextCompat.startForegroundService(app, intent)
         if (parsed != null) {
-            val (masterAddr, secret, isUsb) = parsed
+            val (masterAddr, parsedSecret, isUsb) = parsed
+            val secret = parsedSecret.ifBlank { uiState.value.config.clusterSecret }
             val url = SilicaMasterApiClient.normalizeBaseUrl("http://$masterAddr")
             viewModelScope.launch {
                 repository.updateEngineConfig {
