@@ -663,7 +663,6 @@ export function App() {
             model: modelToApply,
             tuningConfig: configToApply,
             spawnLocalBinary,
-            binaryPath: configToApply.binaryPath?.trim() || undefined,
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {

@@ -1,0 +1,10 @@
+{
+  "inspect": {
+    "+payload typescript:inspect.contextLength": "silica-core honours an inspect-time context override for the benchmark/CLI callers (scripts/benchmark_local_models.py); the bridge's ModelInspectRequest and the UI only ever pass a path, and the bridge derives context from the active config.",
+    "+payload typescript:inspect.kvCacheQuant": "silica-core honours an inspect-time KV-cache quant override for the benchmark/CLI callers; the bridge's ModelInspectRequest and the UI never send one because the bridge inspects with its own active config."
+  },
+  "reload": {
+    "+payload rust:reload.spawnLocalBinary": "Bridge-only flag: the Express bridge starts the engine only when the request asks it to, while clusterd owns engine life and launches the engine on reload whenever none is running, so the flag has no effect there.",
+    "+payload typescript:reload.config": "The benchmark harness and the clusterd E2E tests send the raw ModelLoadConfig patch as `config` (silica-core's serde alias); the UI and the bridge's EngineReloadRequest use `tuningConfig`, so the bridge never sees a `config` key."
+  }
+}

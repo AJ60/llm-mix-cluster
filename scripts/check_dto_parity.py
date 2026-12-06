@@ -7,6 +7,11 @@ exists on only one backend (or has a different JSON type) fails unless
 tests/fixtures/dto_parity_allowlist.json documents it as a deliberate,
 backend-specific capability difference.
 
+`/api/models/inspect` and `/api/engine/reload` are included so the request
+bodies the UI sends are answered with the same reply shape by both backends
+(the bodies themselves are pinned against the Rust structs and TypeScript
+interfaces by `check_request_dto_parity.py`).
+
 The allowlist maps endpoint -> {finding pattern: reason}. Patterns may use `*`
 glob wildcards (e.g. "+bridge /processes/*"). Every entry needs a real reason:
 a missing or "undocumented" reason fails the guard, so drift cannot be hidden
@@ -159,8 +164,20 @@ def collect(rust_url, bridge_url, gguf_path):
         if status != 200 or not body.get("ok", True):
             raise RuntimeError(f"activation failed on {base}: HTTP {status} {body}")
 
+    # Payloads that need the synthetic GGUF: inspect must succeed identically on
+    # both backends, and a missing model makes reload deterministically fail on
+    # both without spawning an engine.
+    endpoints = ENDPOINTS + [
+        ("POST", "/api/models/inspect", {"path": str(gguf_path)}),
+        (
+            "POST",
+            "/api/engine/reload?wait=true",
+            {"modelPath": "/nonexistent/parity-probe.gguf"},
+        ),
+    ]
+
     results = {}
-    for method, path, payload in ENDPOINTS:
+    for method, path, payload in endpoints:
         rust_status, rust_body = http_json(rust_url, path, payload, method=method)
         bridge_status, bridge_body = http_json(bridge_url, path, payload, method=method)
         if rust_status != bridge_status:

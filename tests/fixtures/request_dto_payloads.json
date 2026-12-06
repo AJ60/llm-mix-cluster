@@ -1,0 +1,47 @@
+{
+  "inspect": {
+    "endpoint": "/api/models/inspect",
+    "producers": [
+      "src/components/ModelsHubPage.tsx: apiFetch('/api/models/inspect', { body: { path } })",
+      "scripts/benchmark_local_models.py: { filePath, contextLength, kvCacheQuant }"
+    ],
+    "rust": {
+      "source": "silica-core/src/main.rs",
+      "struct": "InspectRequest"
+    },
+    "typescript": {
+      "source": "src/types/starCluster.ts",
+      "struct": "ModelInspectRequest"
+    },
+    "payload": {
+      "path": "models/parity-probe.gguf",
+      "filePath": "models/parity-probe.gguf",
+      "contextLength": 4096,
+      "kvCacheQuant": "q8_0"
+    }
+  },
+  "reload": {
+    "endpoint": "/api/engine/reload",
+    "producers": [
+      "src/App.tsx: apiFetch('/api/engine/reload', { body: { model, tuningConfig, spawnLocalBinary } })",
+      "scripts/benchmark_local_models.py: { model, config }",
+      "src/__tests__/clusterdE2e.test.ts: { model, config }"
+    ],
+    "rust": {
+      "source": "silica-core/src/main.rs",
+      "struct": "ReloadModelRequest"
+    },
+    "typescript": {
+      "source": "src/types/starCluster.ts",
+      "struct": "EngineReloadRequest"
+    },
+    "payload": {
+      "model": { "id": "qwen2-parity", "localPath": "models/parity-probe.gguf" },
+      "modelPath": "models/parity-probe.gguf",
+      "tuningConfig": { "contextLength": 4096, "kvCacheQuant": "q8_0" },
+      "config": { "context_length": 4096, "kv_cache_quant": "q8_0" },
+      "spawnLocalBinary": true,
+      "enforceFit": false
+    }
+  }
+}

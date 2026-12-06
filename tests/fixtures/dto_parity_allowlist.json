@@ -42,5 +42,10 @@
     "+rust /snapshot/plan/tierAllocations": "clusterd emits per-GPU/CPU tier split allocations; the bridge planner has no tier allocator.",
     "+rust /snapshot/tuningConfig/binaryPath": "clusterd launches the engine itself, so it exposes the llama-server binary override; the bridge never launches a binary.",
     "+rust /snapshot/tuningConfig/reasoningMode": "clusterd engine launch knob for reasoning-mode flags; the bridge does not manage engine process flags."
+  },
+  "/api/models/inspect": {
+    "+rust /architecture": "silica-core returns the raw GGUF architecture string next to the UI preset; the bridge folds the same value into model.architecture.",
+    "+rust /layers": "silica-core returns the raw block count at the top level; the bridge exposes it only as model.layers.",
+    "+rust /modelCard": "silica-core returns its full GgufModelCard alongside the UI preset for plan/CLI consumers; the bridge only builds the preset."
   }
 }

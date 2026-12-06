@@ -21,7 +21,10 @@ This guard closes that gap without a device:
 
 Any key sent but never read, accepted but never sent, or read from the reply but
 missing fails unless `tests/fixtures/android_register_parity_allowlist.json`
-documents it as a deliberate, backend-specific difference. The nested `loadState`
+documents it as a deliberate, backend-specific difference. The periodic heartbeat re-POSTs the same body, so the artifact also carries a
+`heartbeat` variant whose keys must match the initial registration's: a thinner
+heartbeat would keep the node online while resetting its telemetry to defaults.
+The nested `loadState`
 object is diffed against silica-core's `WorkerLoadState` and the reply's
 `recommendedConfig` against silica-core's `WorkerRecommendedConfig`, the struct
 both the tuning advisor and the register fallback serialize, so a renamed inner
@@ -59,121 +62,14 @@ PAYLOAD_ARTIFACT = "android-register-payload"
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-RUST_JSON_TYPES = {
-    "String": "string",
-    "bool": "boolean",
-    "f64": "number",
-    "f32": "number",
-    "u8": "number",
-    "u16": "number",
-    "u32": "number",
-    "u64": "number",
-    "i32": "number",
-    "i64": "number",
-    "WorkerLoadState": "object",
-    "WorkerLoadPhase": "string",
-}
-ALIAS_RE = re.compile(r'alias\s*=\s*"([^"]+)"')
-FIELD_RE = re.compile(r"^\s*pub\s+(\w+)\s*:\s*(.+?),?\s*$")
-RENAME_RE = re.compile(r'rename_all\s*=\s*"([^"]+)"')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-
-def json_type(value):
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, (int, float)):
-        return "number"
-    if isinstance(value, str):
-        return "string"
-    if isinstance(value, dict):
-        return "object"
-    if isinstance(value, list):
-        return "array"
-    return "null"
-
-
-def base_type(rust_type):
-    stripped = rust_type.strip()
-    while stripped.startswith("Option<") and stripped.endswith(">"):
-        stripped = stripped[len("Option<"):-1].strip()
-    return stripped
-
-
-def rust_json_type(rust_type):
-    base = base_type(rust_type)
-    if base not in RUST_JSON_TYPES:
-        raise RuntimeError(
-            f"unsupported Rust field type {base!r}; add it to RUST_JSON_TYPES, and "
-            "diff its keys like loadState if it is a struct"
-        )
-    return RUST_JSON_TYPES[base]
-
-
-def wire_name_for(field, rename_all):
-    if rename_all in (None, "snake_case"):
-        return field
-    if rename_all == "camelCase":
-        head, *rest = field.split("_")
-        return head + "".join(part[:1].upper() + part[1:] for part in rest)
-    raise RuntimeError(f"unsupported serde rename_all {rename_all!r} for {field}")
-
-
-def serde_rename_all(text, struct_start):
-    """`rename_all` from the attribute block attached directly above the struct."""
-    above = text[:struct_start].rstrip().splitlines()
-    attrs = []
-    while above and above[-1].lstrip().startswith("#["):
-        attrs.append(above.pop())
-    for attr in attrs:
-        rename = RENAME_RE.search(attr)
-        if rename:
-            return rename.group(1)
-    return None
-
-
-def rust_struct_fields(struct_name, source):
-    """Struct fields -> {accepted serde names, wire name, JSON type, optional}.
-
-    serde accepts the Rust field name and every `alias`, so both spellings are
-    part of one field's contract; `rename_all` adds the camelCase wire spelling
-    the Android app sends. A field counts as reachable when any spelling is on
-    the wire.
-    """
-    try:
-        text = source.read_text()
-    except FileNotFoundError:
-        raise RuntimeError(f"missing {source}")
-    match = re.search(rf"pub struct {struct_name}\s*\{{(.*?)\n\}}", text, re.S)
-    if not match:
-        raise RuntimeError(f"could not find {struct_name} in {source}")
-    rename_all = serde_rename_all(text, match.start())
-
-    fields = {}
-    pending_alias = None
-    for line in match.group(1).splitlines():
-        alias = ALIAS_RE.search(line)
-        if alias:
-            pending_alias = alias.group(1)
-            continue
-        field = FIELD_RE.match(line)
-        if not field:
-            continue
-        name, rust_type = field.group(1), field.group(2)
-        wire = wire_name_for(name, rename_all)
-        meta = {
-            "names": {name, wire},
-            "wire": wire,
-            "type": rust_json_type(rust_type),
-            "optional": base_type(rust_type) != rust_type.strip(),
-        }
-        if pending_alias:
-            meta["names"].add(pending_alias)
-            meta["wire"] = pending_alias
-        fields[name] = meta
-        pending_alias = None
-    if not fields:
-        raise RuntimeError(f"no fields parsed from {struct_name} in {source}")
-    return fields
+from dto_parity_lib import (  # noqa: E402
+    json_type,
+    rust_json_type,
+    rust_struct_fields,
+    wire_name_for,
+)
 
 
 def rust_request_fields():
@@ -308,6 +204,26 @@ def request_findings(variants, rust_fields):
     for field in sorted(rust_fields):
         if field not in reached:
             findings.append(f"+rust {wire_name(rust_fields[field])}")
+    return findings
+
+
+def heartbeat_findings(variants, register_variant="flagship"):
+    """The periodic heartbeat must re-send the whole register body, not a thinner one.
+
+    `RpcService.startMasterHeartbeatLoop` re-POSTs the same payload every 5s to
+    keep the worker inside the master's TTL. A hand-rolled heartbeat that drops
+    `loadState` or telemetry still keeps the node "online" while silently
+    reverting it to defaults, so the artifact carries a heartbeat variant and
+    its keys must match the initial registration's.
+    """
+    heartbeat = variants.get("heartbeat")
+    if not isinstance(heartbeat, dict):
+        return [f"missing heartbeat variant (expected in {PAYLOAD_ARTIFACT})"]
+    register = variants.get(register_variant)
+    if not isinstance(register, dict):
+        return [f"missing {register_variant} register variant"]
+    findings = [f"+heartbeat dropped {key}" for key in sorted(set(register) - set(heartbeat))]
+    findings += [f"+heartbeat-only {key}" for key in sorted(set(heartbeat) - set(register))]
     return findings
 
 
@@ -490,7 +406,10 @@ def collect(port, secret, worker_port, variants, reply_reads):
     register += load_state_findings(
         variants, rust_struct_fields("WorkerLoadState", PLANNER_SOURCE)
     )
-    findings = {"register": sorted(set(register))}
+    findings = {
+        "register": sorted(set(register)),
+        "heartbeat": sorted(set(heartbeat_findings(variants))),
+    }
     reply = reply_config_findings(reply_reads)
     for variant, body in sorted(replies.items()):
         reply.extend(reply_findings(body, reply_reads))

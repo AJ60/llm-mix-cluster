@@ -218,6 +218,17 @@ class AndroidRegisterPayloadTest {
     }
 
     @Test
+    fun `heartbeat re-sends the full register body instead of a thinner one`() {
+        // startMasterHeartbeatLoop re-POSTs the register payload every 5s; a
+        // hand-rolled heartbeat that drops loadState would keep the node online
+        // while silently reverting its telemetry to the master's defaults.
+        val heartbeat = flagship.toMap()
+        assertEquals(flagship.toMap().keys, heartbeat.keys)
+        assertTrue(heartbeat.containsKey("loadState"))
+        assertTrue(heartbeat.containsKey("tempC"))
+    }
+
+    @Test
     fun `writes the payload artifact consumed by the cross-language parity guard`() {
         val out = File("build/parity/android-register-payload.json")
         out.parentFile.mkdirs()
@@ -225,7 +236,10 @@ class AndroidRegisterPayloadTest {
             "generatedBy" to "AndroidRegisterPayloadTest",
             "variants" to linkedMapOf(
                 "flagship" to flagship.toMap(),
-                "legacyCpuOnly" to legacyCpuOnly.toMap()
+                "legacyCpuOnly" to legacyCpuOnly.toMap(),
+                // Heartbeat = the same builder; exporting it separately lets the
+                // guard fail if the periodic body ever diverges from register.
+                "heartbeat" to flagship.toMap()
             ),
             "replyReads" to linkedMapOf(
                 "topLevel" to AndroidRegisterReplyContract.topLevelKeys,

@@ -234,6 +234,30 @@ class FindingTests(GuardTest):
         )
 
 
+class HeartbeatTests(GuardTest):
+    def test_heartbeat_matching_register_keys_is_clean(self):
+        variants = {
+            "flagship": {"id": "w", "tempC": 34.5, "loadState": {"phase": "ready"}},
+            "heartbeat": {"id": "w", "tempC": 34.5, "loadState": {"phase": "ready"}},
+        }
+        self.assertEqual(guard.heartbeat_findings(variants), [])
+
+    def test_thinner_heartbeat_and_heartbeat_only_keys_are_reported(self):
+        variants = {
+            "flagship": {"id": "w", "tempC": 34.5, "loadState": {}},
+            "heartbeat": {"id": "w", "tempC": 34.5, "heartbeatSeq": 9},
+        }
+        self.assertEqual(
+            guard.heartbeat_findings(variants),
+            ["+heartbeat dropped loadState", "+heartbeat-only heartbeatSeq"],
+        )
+
+    def test_missing_heartbeat_variant_is_reported(self):
+        findings = guard.heartbeat_findings({"flagship": {"id": "w"}})
+        self.assertEqual(len(findings), 1)
+        self.assertIn("missing heartbeat variant", findings[0])
+
+
 class AllowlistTests(GuardTest):
     def test_glob_and_exact_patterns_match(self):
         allowed = {

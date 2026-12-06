@@ -42,6 +42,11 @@ jobs:
           CLUSTER_SECRET: clusterd-default-hmac-key
         run: python3 scripts/check_dto_parity.py
 
+      # inspect/reload request bodies are built by the UI and deserialised by
+      # both backends; pin them against the Rust structs and TS interfaces.
+      - name: UI -> backend request DTO parity (inspect, reload)
+        run: python3 scripts/check_request_dto_parity.py
+
       - name: Prepare fake llama-server stub
         run: chmod +x scripts/fake_llama_server.py
 
