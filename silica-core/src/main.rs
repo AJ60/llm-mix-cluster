@@ -3644,7 +3644,7 @@ fn transport_priority_rank(link_type: &str) -> i64 {
         "Ethernet 2.5G" => 3,
         "Ethernet 1G Switch" => 4,
         "USB-C 3.2 SuperSpeed" => 5,
-        "USB-C Tunnel" | "USB RNDIS" | "USB-C ADB" => 6,
+        "USB-C Tunnel" | "USB RNDIS" => 6,
         "Wi-Fi Direct P2P" | "Wi-Fi 5GHz" => 7,
         "Wi-Fi LAN" => 8,
         "Wi-Fi 2.4GHz" => 9,
