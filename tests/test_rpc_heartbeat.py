@@ -147,6 +147,12 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
             self.assertIn(node["linkGrade"], link_grades)
         master_audit = next(n for n in audit["nodes"] if n["nodeId"] == "master-host")
         self.assertEqual(master_audit["linkGrade"], "EXCELLENT_USB_ETH")
+        self.assertEqual(
+            master_audit["recommendation"],
+            "Primary PCIe / Local DMA host coordinator",
+        )
+        for node in audit["nodes"]:
+            self.assertTrue(node["recommendation"])
 
         # Cool worker_2 back down so subsequent tests see nominal state
         st, cooled = self.harness.register_worker(self.harness.worker_2, temp_c=35.0)

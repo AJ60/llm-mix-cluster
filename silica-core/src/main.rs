@@ -3747,14 +3747,39 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
     let node_rows: Vec<serde_json::Value> = nodes
         .iter()
         .map(|n| {
+            let is_master = n.is_master;
             let rtt_p50 = round2(n.rtt_p95_ms * 0.72);
             let jitter = round2(n.rtt_p95_ms - rtt_p50);
+            let link_grade = network_link_grade(is_master, n.rtt_p95_ms, n.pkt_loss_pct);
+            let recommendation = if is_master {
+                "Primary PCIe / Local DMA host coordinator".to_string()
+            } else if link_grade == "EXCELLENT_USB_ETH" {
+                format!(
+                    "Low-jitter wired transport ({}) — optimal for high-frequency tensor handoff",
+                    n.link_type
+                )
+            } else if link_grade == "GOOD_WIFI_5G" {
+                format!(
+                    "Clean 5 GHz link ({:.1} ms p95) — keep within 5m line-of-sight of router/AP",
+                    n.rtt_p95_ms
+                )
+            } else if link_grade == "DEGRADED_WIFI_24G" {
+                format!(
+                    "2.4 GHz Capacity Rescue active ({:.1} ms p95, -ub 64 clamp) — move to USB-C or 5 GHz for 3× faster handoff",
+                    n.rtt_p95_ms
+                )
+            } else {
+                format!(
+                    "High packet loss/jitter ({:.1}%) — pruned or requires wired USB-C / Ethernet switch",
+                    n.pkt_loss_pct
+                )
+            };
             serde_json::json!({
                 "nodeId": n.node_id,
                 "label": n.label,
-                "role": if n.is_master { "Master" } else { "Worker" },
+                "role": if is_master { "Master" } else { "Worker" },
                 "ip": n.ip,
-                "rpcPort": n.rpc_port,
+                "rpcPort": n.rpc_port.or_else(|| if is_master { Some(50052) } else { None }),
                 "linkType": n.link_type,
                 "rttP50Ms": rtt_p50,
                 "rttP95Ms": n.rtt_p95_ms,
@@ -3770,7 +3795,8 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
                 "estimatedHandoffMs": round2(n.estimated_handoff_ms),
                 "tcpNodelayActive": true,
                 "keepAliveIntervalSec": 15,
-                "linkGrade": network_link_grade(n.is_master, n.rtt_p95_ms, n.pkt_loss_pct),
+                "linkGrade": link_grade,
+                "recommendation": recommendation,
                 "status": if n.pruned { "pruned" } else { "online" }
             })
         })
