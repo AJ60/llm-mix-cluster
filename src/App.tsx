@@ -771,6 +771,12 @@ export function App() {
         toast('error', message);
         return { ok: false, message };
       }
+      if (isRustProductionRuntime && !model.isLocal && !model.localPath) {
+        const message =
+          'This preset has no local GGUF file; the Rust clusterd backend requires a server-side model file. Pick a local model or use the Express bridge.';
+        toast('error', message);
+        return { ok: false, message };
+      }
       const nextCfg: BackendTuningConfig = {
         ...createDefaultBackendTuningConfig(model),
         mmprojPath: model.mmprojPath ?? '',
@@ -812,7 +818,7 @@ export function App() {
         return { ok: false, message };
       }
     },
-    [applyServerSnapshot, engineStatus?.running, handleApplyAndReload, markConfigDirty, toast]
+    [applyServerSnapshot, engineStatus?.running, handleApplyAndReload, isRustProductionRuntime, markConfigDirty, toast]
   );
 
   const handleUpdateConfig = useCallback(
