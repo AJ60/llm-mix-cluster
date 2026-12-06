@@ -2676,8 +2676,32 @@ async fn models_activate_handler(
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let model = payload.get("model").unwrap_or(&payload);
+    let is_preset = model
+        .as_object()
+        .map(|o| o.contains_key("id") || o.contains_key("hfRepo") || o.contains_key("hf_repo"))
+        .unwrap_or(false);
     let path = match resolve_model_path(model) {
-        Ok(p) => p,
+        Ok(p) => {
+            if is_preset && !std::path::Path::new(&p).exists() {
+                // Preset without a local GGUF file: match the bridge, which activates
+                // metadata-only and skips file inspection.
+                invalidate_snapshot_cache(&state).await;
+                return (
+                    StatusCode::OK,
+                    Json(
+                        serde_json::json!({ "ok": true, "snapshot": build_snapshot(&state).await }),
+                    ),
+                );
+            }
+            p
+        }
+        Err(_) if is_preset => {
+            invalidate_snapshot_cache(&state).await;
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "snapshot": build_snapshot(&state).await })),
+            );
+        }
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
