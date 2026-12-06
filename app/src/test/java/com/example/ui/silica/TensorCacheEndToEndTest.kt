@@ -2,6 +2,7 @@ package com.example.ui.silica
 
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -39,6 +40,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -205,14 +207,29 @@ class TensorCacheEndToEndTest {
         }
     }
 
+    /**
+     * Waits for the persisted engine config to satisfy [predicate].
+     *
+     * The UI persists through a coroutine that needs the main looper, so this pumps the
+     * looper between reads. Blocking inside `composeRule.waitUntil { runBlocking { ... } }`
+     * starves that coroutine, which made cuj2/cuj6 time out on slower CI runners.
+     */
     private fun waitUntilConfig(
         timeoutMs: Long = 15_000L,
         predicate: (com.example.data.SilicaEngineConfig) -> Boolean
     ) {
-        composeRule.waitForIdle()
-        composeRule.waitUntil(timeoutMs) {
-            runBlocking { predicate(prefs.configFlow.first()) }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var last = runBlocking { prefs.configFlow.first() }
+        while (System.currentTimeMillis() < deadline) {
+            composeRule.waitForIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            last = runBlocking { prefs.configFlow.first() }
+            if (predicate(last)) return
+            Thread.sleep(20)
         }
+        throw AssertionError(
+            "engine config never matched the expected state within ${timeoutMs}ms (last=$last)"
+        )
     }
 
     @Test
