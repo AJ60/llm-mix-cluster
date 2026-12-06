@@ -3,8 +3,9 @@
 
 Mimics just enough of a stock llama-server for clusterd's reload spawn path:
 binds 127.0.0.1:8080, answers 200 on /health, and stays alive until killed.
-It ignores all CLI args. Used via SILICA_LLAMA_SERVER_BINARY in CI so the
-reload spawn/supervision code is exercised without a real GGUF engine.
+It answers `--list-devices` like stock llama-server (no devices) and ignores
+all other CLI args. Used via SILICA_LLAMA_SERVER_BINARY in CI so the reload
+spawn/supervision code is exercised without a real GGUF engine.
 """
 import http.server
 import socketserver
@@ -43,6 +44,9 @@ def heartbeat():
 
 
 if __name__ == "__main__":
+    if "--list-devices" in sys.argv:
+        print("Available devices:", flush=True)
+        sys.exit(0)
     print("fake-llama-server ready", flush=True)
     threading.Thread(target=heartbeat, daemon=True).start()
     with ReusableServer(("127.0.0.1", PORT), Handler) as httpd:
