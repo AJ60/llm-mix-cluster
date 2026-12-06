@@ -944,51 +944,234 @@ async fn inspect_gguf_async(
         .map_err(|e| format!("GGUF inspect task failed: {}", e))?
 }
 
+/// Build a synthetic GgufModelCard from a preset-shaped payload so clusterd can
+/// plan/reload without a local GGUF file, mirroring the bridge's planStarCluster.
+fn preset_to_card(model: &serde_json::Value) -> Option<GgufModelCard> {
+    let obj = model.as_object()?;
+    let is_preset =
+        obj.contains_key("id") || obj.contains_key("hfRepo") || obj.contains_key("hf_repo");
+    if !is_preset {
+        return None;
+    }
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("preset")
+        .to_string();
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&name)
+        .to_string();
+    let architecture = obj
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Dense")
+        .to_string();
+    let arch_mode = match architecture.as_str() {
+        "MoE" => gguf::ModelArchMode::MoE,
+        "Ternary" => gguf::ModelArchMode::Ternary,
+        _ => gguf::ModelArchMode::Dense,
+    };
+    let size_mb = obj.get("sizeMb").and_then(|v| v.as_f64()).unwrap_or(1024.0);
+    let layers = obj.get("layers").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+    let total_params = obj
+        .get("totalParamsB")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let active_params = obj
+        .get("activeParamsB")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(total_params);
+    let context_length = obj
+        .get("maxContextLength")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("contextLengthDefault").and_then(|v| v.as_u64()))
+        .unwrap_or(8192) as u32;
+    let profiled_context = obj
+        .get("contextLengthDefault")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4096)
+        .min(context_length as u64) as u32;
+    let expert_count = obj.get("expertCount").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let expert_used = obj
+        .get("expertUsedCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let head_count = obj.get("headCount").and_then(|v| v.as_u64()).unwrap_or(8) as u32;
+    let head_count_kv = obj.get("headCountKv").and_then(|v| v.as_u64()).unwrap_or(2) as u32;
+    let embedding_length = obj
+        .get("embeddingLength")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1024) as u32;
+    let vocab_size = obj
+        .get("vocabSize")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(32000) as u32;
+    let vocab_hash = obj
+        .get("vocabHash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_chat_template = obj
+        .get("hasChatTemplate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let has_native_mtp = obj
+        .get("hasNativeMtp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let quant = obj
+        .get("quant")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Q4_K_M")
+        .to_string();
+    let mmproj_path = obj
+        .get("mmprojPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mmproj_size_mb = obj
+        .get("mmprojSizeMb")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let master_pinned = obj
+        .get("masterPinnedOverheadMb")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let per_layer_profiles = if let Some(arr) =
+        obj.get("perLayerProfiles").and_then(|v| v.as_array())
+    {
+        arr.iter()
+            .enumerate()
+            .map(|(i, p)| gguf::LayerFootprint {
+                layer_index: p
+                    .get("layerIndex")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(i as u64) as u32,
+                attention_weight_mb: p.get("attentionMb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                ffn_or_expert_weight_mb: p
+                    .get("ffnOrExpertMb")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                total_weight_mb: p
+                    .get("totalWeightMb")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                kv_cache_mb: p.get("kvCacheMb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                is_moe_layer: p
+                    .get("isMoeLayer")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            })
+            .collect()
+    } else {
+        let per_layer_mb = if layers > 0 {
+            (size_mb * 1024.0 * 0.9) / layers as f64
+        } else {
+            0.0
+        };
+        (0..layers)
+            .map(|i| gguf::LayerFootprint {
+                layer_index: i,
+                attention_weight_mb: per_layer_mb * 0.3,
+                ffn_or_expert_weight_mb: per_layer_mb * 0.7,
+                total_weight_mb: per_layer_mb,
+                kv_cache_mb: 4.0,
+                is_moe_layer: arch_mode == gguf::ModelArchMode::MoE,
+            })
+            .collect()
+    };
+    Some(GgufModelCard {
+        path: id.clone(),
+        file_size_mb: size_mb,
+        gguf_version: 3,
+        name,
+        basename: id.clone(),
+        architecture,
+        arch_mode,
+        quant_label: quant,
+        block_count: layers,
+        embedding_length,
+        feed_forward_length: embedding_length * 4,
+        head_count,
+        head_count_kv,
+        expert_count,
+        expert_used_count: expert_used,
+        context_length,
+        profiled_context: profiled_context.max(4096),
+        has_chat_template,
+        has_native_mtp,
+        vocab_size,
+        vocab_hash,
+        mmproj_path,
+        mmproj_size_mb,
+        master_pinned_overhead_mb: master_pinned,
+        per_layer_profiles,
+        estimated_params_b: total_params,
+        active_params_b: active_params,
+    })
+}
+
 async fn perform_reload(
     state: AppState,
     req: ReloadModelRequest,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let model_path = match resolve_model_path(&req.model_path) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": e })),
-            );
-        }
-    };
+    // Preset-shaped model without a local GGUF file: build a synthetic card.
+    let preset_card = preset_to_card(&req.model_path);
+    let is_preset = preset_card.is_some();
     let current_cfg = state.load_config.read().await.clone();
-    let cfg: ModelLoadConfig = match req.config {
-        Some(patch) => merge_load_config(&current_cfg, &patch),
-        None => {
-            let (ctx, kvq) = inspect_context(&state).await;
-            match inspect_gguf_async(PathBuf::from(&model_path), ctx, kvq).await {
-                Ok(card) => ModelLoadConfig::for_card(&card),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "ok": false, "error": e })),
-                    );
+    let (cfg, card) = if let Some(pc) = preset_card {
+        let cfg = match req.config {
+            Some(patch) => merge_load_config(&current_cfg, &patch),
+            None => ModelLoadConfig::for_card(&pc),
+        };
+        (cfg, pc)
+    } else {
+        let model_path = match resolve_model_path(&req.model_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                );
+            }
+        };
+        let cfg: ModelLoadConfig = match req.config {
+            Some(patch) => merge_load_config(&current_cfg, &patch),
+            None => {
+                let (ctx, kvq) = inspect_context(&state).await;
+                match inspect_gguf_async(PathBuf::from(&model_path), ctx, kvq).await {
+                    Ok(card) => ModelLoadConfig::for_card(&card),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "ok": false, "error": e })),
+                        );
+                    }
                 }
             }
-        }
+        };
+        let card = match inspect_gguf_async(
+            PathBuf::from(&model_path),
+            cfg.context_length,
+            cfg.kv_cache_quant.clone(),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                );
+            }
+        };
+        report_reload_progress(&state, None, "inspecting", 15, "GGUF header inspected").await;
+        (cfg, card)
     };
-    let card = match inspect_gguf_async(
-        PathBuf::from(&model_path),
-        cfg.context_length,
-        cfg.kv_cache_quant.clone(),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": e })),
-            );
-        }
-    };
-    report_reload_progress(&state, None, "inspecting", 15, "GGUF header inspected").await;
+    if is_preset {
+        report_reload_progress(&state, None, "inspecting", 15, "Preset metadata loaded").await;
+    }
 
     if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
         if let Some(ref draft_path) = cfg.draft_model_path {
