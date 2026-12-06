@@ -45,10 +45,17 @@ jobs:
       - name: Prepare fake llama-server stub
         run: chmod +x scripts/fake_llama_server.py
 
+      # Surface failing test names as check annotations: job logs need repo-admin
+      # rights, annotations do not, and a red run otherwise says nothing.
       - name: Run unit & API test suite
         env:
           SILICA_LLAMA_SERVER_BINARY: ${{ github.workspace }}/scripts/fake_llama_server.py
-        run: npm test
+        run: |
+          set +e
+          npm test 2>&1 | tee "$RUNNER_TEMP/npm-test.log"
+          status=${PIPESTATUS[0]}
+          grep -E '^(✖|not ok)' "$RUNNER_TEMP/npm-test.log" | head -20 | sed 's/^/::error::/' 
+          exit $status
 
   rust-verify:
     name: Pure-Rust clusterd Engine (Build & Test)
@@ -145,8 +152,15 @@ jobs:
       - name: Build Vulkan probe native libraries
         run: ./gradlew :app:externalNativeBuildDebug --stacktrace
 
+      # Surface failing test names as check annotations: job logs need repo-admin
+      # rights, annotations do not, and a red run otherwise says nothing.
       - name: Run Android worker JVM unit tests
-        run: ./gradlew :app:testDebugUnitTest
+        run: |
+          set +e
+          ./gradlew :app:testDebugUnitTest --continue 2>&1 | tee "$RUNNER_TEMP/android-unit.log"
+          status=${PIPESTATUS[0]}
+          grep -E 'FAILED$' "$RUNNER_TEMP/android-unit.log" | head -20 | sed 's/^/::error::/' 
+          exit $status
 
       # `scripts/check_android_register_parity.py` reads this exact file in
       # python-e2e; keep the artifact name and path in sync with that step.
