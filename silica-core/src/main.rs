@@ -3624,28 +3624,172 @@ async fn failover_config_handler(
     Json(serde_json::json!({ "ok": true, "failoverMasterUrl": url }))
 }
 
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// Coarse link quality bucket used by the UI audit panel; mirrors `buildNetworkAuditReport`.
+fn network_link_grade(is_master: bool, rtt_p95_ms: f64, pkt_loss_pct: f64) -> &'static str {
+    if is_master || rtt_p95_ms <= 1.8 {
+        "EXCELLENT_USB_ETH"
+    } else if rtt_p95_ms <= 8.0 && pkt_loss_pct <= 0.5 {
+        "GOOD_WIFI_5G"
+    } else if rtt_p95_ms <= 28.0 && pkt_loss_pct <= 1.5 {
+        "DEGRADED_WIFI_24G"
+    } else {
+        "CRITICAL_HIGH_LOSS"
+    }
+}
+
+struct NetworkAuditNode {
+    node_id: String,
+    label: String,
+    ip: String,
+    link_type: String,
+    rtt_p95_ms: f64,
+    bandwidth_mbps: f64,
+    pkt_loss_pct: f64,
+    is_master: bool,
+    pruned: bool,
+    allocated_layers: u32,
+    estimated_handoff_ms: f64,
+    rpc_port: Option<u16>,
+}
+
 async fn network_audit_handler(State(state): State<AppState>) -> impl IntoResponse {
-    // Mirror the TS ClusterNetworkAuditReport: the master is a node too, so the
-    // report and `summary.totalNodes` cover the whole plan (master + workers).
-    let nodes = collect_nodes(&state).await;
-    let workers: Vec<_> = nodes.iter().filter(|n| !n.is_master).collect();
+    // Mirror the TS ClusterNetworkAuditReport: the master is a node too, and every
+    // derived metric comes from the same plan the UI renders (snapshot TTL-cached).
+    let snapshot = build_snapshot(&state).await;
+    let plan = &snapshot["plan"];
+    let plan_nodes: Vec<NetworkAuditNode> = plan["nodes"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|n| NetworkAuditNode {
+                    node_id: n["nodeId"].as_str().unwrap_or_default().to_string(),
+                    label: n["label"].as_str().unwrap_or_default().to_string(),
+                    ip: n["ip"].as_str().unwrap_or_default().to_string(),
+                    link_type: n["linkType"].as_str().unwrap_or("Local").to_string(),
+                    rtt_p95_ms: n["rttMs"].as_f64().unwrap_or(0.0),
+                    bandwidth_mbps: n["bandwidthMbps"].as_f64().unwrap_or(0.0),
+                    pkt_loss_pct: n["pktLossPct"].as_f64().unwrap_or(0.0),
+                    is_master: n["role"].as_str() == Some("Master"),
+                    pruned: n["pruned"].as_bool().unwrap_or(false),
+                    allocated_layers: n["allocatedLayers"].as_u64().unwrap_or(0) as u32,
+                    estimated_handoff_ms: n["estimatedHandoffMs"].as_f64().unwrap_or(0.0),
+                    rpc_port: n["rpcPort"].as_u64().map(|port| port as u16),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let nodes = if plan_nodes.is_empty() {
+        // No model selected yet, so the snapshot carries no plan; audit the live registry.
+        collect_nodes(&state)
+            .await
+            .iter()
+            .map(|n| NetworkAuditNode {
+                node_id: n.node_id.clone(),
+                label: n.label.clone(),
+                ip: n.ip.clone(),
+                link_type: format!("{:?}", n.transport),
+                rtt_p95_ms: n.rtt_p95_ms,
+                bandwidth_mbps: n.bandwidth_mbps,
+                pkt_loss_pct: n.pkt_loss_pct,
+                is_master: n.is_master,
+                pruned: false,
+                allocated_layers: 0,
+                estimated_handoff_ms: 0.0,
+                rpc_port: Some(n.rpc_port),
+            })
+            .collect()
+    } else {
+        plan_nodes
+    };
+    let workers: Vec<&NetworkAuditNode> = nodes.iter().filter(|n| !n.is_master).collect();
+    let wifi24_count = nodes
+        .iter()
+        .filter(|n| {
+            !n.is_master && !n.pruned && n.allocated_layers > 0 && n.link_type.contains("2.4GHz")
+        })
+        .count();
+    // 2.4 GHz CSMA/CA airtime contention penalty, exactly as `buildNetworkAuditReport`.
+    let airtime_multiplier = if wifi24_count > 1 {
+        round2(1.0 + 0.35 * (wifi24_count - 1) as f64)
+    } else {
+        1.0
+    };
+    let handoff_ms = plan["estimatedHandoffMs"].as_f64().unwrap_or(0.0);
+    let overall_grade = if wifi24_count > 1 {
+        "DEGRADED"
+    } else if handoff_ms <= 6.0 {
+        "OPTIMAL"
+    } else {
+        "GOOD"
+    };
     let avg_rtt = if workers.is_empty() {
         0.0
     } else {
         workers.iter().map(|n| n.rtt_p95_ms).sum::<f64>() / workers.len() as f64
     };
+    let bottleneck = workers
+        .iter()
+        .max_by(|a, b| a.estimated_handoff_ms.total_cmp(&b.estimated_handoff_ms))
+        .map(|n| n.node_id.clone());
+    let recommended_ubatch = plan["cliArgs"]
+        .as_array()
+        .and_then(|args| {
+            args.windows(2)
+                .find(|pair| pair[0].as_str() == Some("-ub"))
+                .and_then(|pair| pair[1].as_str())
+                .and_then(|value| value.parse::<u32>().ok())
+        })
+        .unwrap_or(256);
+    let node_rows: Vec<serde_json::Value> = nodes
+        .iter()
+        .map(|n| {
+            let rtt_p50 = round2(n.rtt_p95_ms * 0.72);
+            let jitter = round2(n.rtt_p95_ms - rtt_p50);
+            serde_json::json!({
+                "nodeId": n.node_id,
+                "label": n.label,
+                "role": if n.is_master { "Master" } else { "Worker" },
+                "ip": n.ip,
+                "rpcPort": n.rpc_port,
+                "linkType": n.link_type,
+                "rttP50Ms": rtt_p50,
+                "rttP95Ms": n.rtt_p95_ms,
+                "rttMs": n.rtt_p95_ms,
+                "jitterMs": jitter,
+                "bandwidthMbps": n.bandwidth_mbps,
+                "pktLossPct": n.pkt_loss_pct,
+                "airtimeCollisionPenaltyPct": if n.link_type.contains("2.4GHz") {
+                    ((airtime_multiplier - 1.0) * 100.0).round() as i64
+                } else {
+                    0
+                },
+                "estimatedHandoffMs": round2(n.estimated_handoff_ms),
+                "tcpNodelayActive": true,
+                "keepAliveIntervalSec": 15,
+                "linkGrade": network_link_grade(n.is_master, n.rtt_p95_ms, n.pkt_loss_pct),
+                "status": if n.pruned { "pruned" } else { "online" }
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "hostIp": "127.0.0.1",
+        "overallGrade": overall_grade,
+        "bottleneckNodeId": bottleneck,
+        "estimatedPipelineLatencyPenaltyPct": ((handoff_ms / 40.0) * 100.0).round().min(65.0) as i64,
+        "totalHandoffLatencyMsPerToken": round2(handoff_ms),
+        "wifi24GhzNodeCount": wifi24_count,
+        "airtimeCollisionMultiplier": airtime_multiplier,
+        "recommendedUbatchSize": recommended_ubatch,
         "summary": {
-            "totalNodes": nodes.len(),
-            "clusterRating": "healthy",
+            "totalNodes": node_rows.len(),
+            "clusterRating": overall_grade,
             "avgRttMs": (avg_rtt * 10.0).round() / 10.0
         },
-        "nodes": nodes.iter().map(|n| serde_json::json!({
-            "nodeId": n.node_id, "label": n.label, "ip": n.ip,
-            "linkType": format!("{:?}", n.transport), "rttMs": n.rtt_p95_ms,
-            "bandwidthMbps": n.bandwidth_mbps, "packetLossPct": n.pkt_loss_pct, "status": "online"
-        })).collect::<Vec<_>>()
+        "nodes": node_rows
     }))
 }
 

@@ -127,6 +127,27 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertGreaterEqual(audit["summary"]["totalNodes"], 3)
 
+        # Audit panel metrics must be derived from the live plan, not placeholders.
+        self.assertIn(audit["overallGrade"], ("OPTIMAL", "GOOD", "DEGRADED", "CRITICAL"))
+        self.assertEqual(audit["summary"]["clusterRating"], audit["overallGrade"])
+        self.assertGreaterEqual(audit["totalHandoffLatencyMsPerToken"], 0.0)
+        self.assertGreaterEqual(audit["airtimeCollisionMultiplier"], 1.0)
+        self.assertGreaterEqual(audit["recommendedUbatchSize"], 1)
+        self.assertLessEqual(audit["estimatedPipelineLatencyPenaltyPct"], 65)
+        self.assertEqual(len(audit["nodes"]), audit["summary"]["totalNodes"])
+        link_grades = {
+            "EXCELLENT_USB_ETH",
+            "GOOD_WIFI_5G",
+            "DEGRADED_WIFI_24G",
+            "CRITICAL_HIGH_LOSS",
+        }
+        for node in audit["nodes"]:
+            self.assertLessEqual(node["rttP50Ms"], node["rttP95Ms"])
+            self.assertAlmostEqual(node["jitterMs"], node["rttP95Ms"] - node["rttP50Ms"], delta=0.01)
+            self.assertIn(node["linkGrade"], link_grades)
+        master_audit = next(n for n in audit["nodes"] if n["nodeId"] == "master-host")
+        self.assertEqual(master_audit["linkGrade"], "EXCELLENT_USB_ETH")
+
         # Cool worker_2 back down so subsequent tests see nominal state
         st, cooled = self.harness.register_worker(self.harness.worker_2, temp_c=35.0)
         self.assertEqual(st, 200)
