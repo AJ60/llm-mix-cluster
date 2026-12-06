@@ -525,7 +525,7 @@ fun SilicaCommandScreen(
                         TelemetryTile(
                             label = "CPU / BACKEND",
                             value = "${tel.bigCoreCount}/${tel.totalCoreCount} Cores",
-                            sub = tel.activeBackend.label.substringBefore(" ("),
+                            sub = tel.servedBackendLabel.substringBefore(" ("),
                             icon = Icons.Outlined.Memory,
                             accent = cs.secondary,
                             modifier = Modifier.weight(1f)

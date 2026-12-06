@@ -109,6 +109,19 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `worker shows the served backend, not the probe verdict`() {
+        val probePassed = DeviceTelemetryState(
+            vulkanProbePassed = true,
+            hasVulkan16BitStorage = true,
+            nativeGpuDeviceActive = false,
+            activeBackend = ComputeBackend.VULKAN_FP16
+        )
+        // No GPU device is served, and the default build has no Vulkan backend at all.
+        assertEquals(ComputeBackend.ARM_V8_0_NEON, probePassed.servedBackend)
+        assertEquals(ComputeBackend.ARM_V8_0_NEON.label, probePassed.servedBackendLabel)
+    }
+
+    @Test
     fun `computeClusterAuthToken is deterministic and verifies valid secrets`() {
         val secret = "silica-test-cluster-secret-2026"
         val tokenA = RpcService.computeClusterAuthToken(secret)

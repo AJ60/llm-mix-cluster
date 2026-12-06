@@ -889,7 +889,18 @@ data class DeviceTelemetryState(
     val workerLoadPhase: String = "idle",
     val workerVerificationStatus: String = "unverified",
     val workerVerifiedLatencyMs: Double? = null
-)
+) {
+    /**
+     * Compute backend actually serving this worker. The probe-derived [activeBackend] is only
+     * shown while a GPU device is live; otherwise this reports the NEON CPU backend the native
+     * process fell back to, so the worker's own UI cannot claim a GPU it is not using.
+     */
+    val servedBackend: ComputeBackend
+        get() = if (RpcService.advertiseVulkanGpu(this)) activeBackend else ComputeBackend.ARM_V8_0_NEON
+
+    val servedBackendLabel: String
+        get() = servedBackend.label
+}
 
 /**
  * Parses the `ggml_rpc_device_type=` line that `rpc_server.cpp` prints once it has chosen
@@ -2034,7 +2045,7 @@ class RpcService : Service(), ComponentCallbacks2 {
      */
     private fun startForegroundSafely() {
         val notification = buildForegroundNotification(
-            statusText = "Safe Cap: ${_telemetry.value.safeCapMb} MB • ${_telemetry.value.activeBackend.label}"
+            statusText = "Safe Cap: ${_telemetry.value.safeCapMb} MB • ${_telemetry.value.servedBackendLabel}"
         )
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -2855,7 +2866,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             } else {
                 appendLog(
                     "Native librpc_server_exec.so not packaged in APK — running embedded GGUF/v1.0.0 handshake responder on " +
-                        "$hostIp:$chosenPort (${probedSnap.activeBackend.label})"
+                        "$hostIp:$chosenPort (${probedSnap.servedBackendLabel})"
                 )
                 _telemetry.update {
                     it.copy(
@@ -3753,7 +3764,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         storageFreeMb = storageStats.availableBytes / (1024L * 1024L),
                         cpuUsagePct = HardwareProbe.readCpuUsagePct(),
                         gpuUsagePct = 0.0,
-                        backendType = if (vkReady) "Vulkan0 (${curTel.activeBackend.label})" else curTel.activeBackend.label,
+                        backendType = if (vkReady) "Vulkan0 (${curTel.activeBackend.label})" else curTel.servedBackendLabel,
                         vramTotalMb = if (vkReady) curTel.totalRamMb.toDouble() else 0.0,
                         vramFreeMb = if (vkReady) curTel.availableRamMb.toDouble() else 0.0,
                         nativeRpcReady = nativeRpcOpcodeReady,

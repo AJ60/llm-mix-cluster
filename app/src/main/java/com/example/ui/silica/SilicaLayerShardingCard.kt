@@ -347,7 +347,7 @@ fun SilicaLayerShardingCard(
                     title = "SPEED",
                     value = if (liveStreamingTokPerSec > 0f) "${"%.1f".format(liveStreamingTokPerSec)} tok/s" else "Ready",
                     sub = when {
-                        telemetry.activeBackend == ComputeBackend.VULKAN_FP16 -> "Vulkan 1.3 GPU"
+                        telemetry.servedBackend == ComputeBackend.VULKAN_FP16 -> "Vulkan 1.3 GPU"
                         telemetry.hasDotProd -> "ARMv8.2 DotProd"
                         else -> "ARM NEON"
                     },
