@@ -133,13 +133,7 @@ def wire_name(meta):
 
 
 def load_contract(path):
-    """Load the JVM-written payload artifact, failing clearly when it is absent.
-
-    CI produces this file in `android-verify` (`actions/upload-artifact` name
-    `android-register-payload`) and consumes it in `python-e2e` (downloaded to
-    `app/build/parity/`), so a missing file at this point means the Gradle test
-    never wrote it or the artifact download path drifted.
-    """
+    """Load the JVM-written payload artifact, or fail naming why it is unusable."""
     path = Path(path)
     if not path.exists():
         raise RuntimeError(
