@@ -31,6 +31,9 @@ jobs:
       - name: Build production web bundle
         run: npm run build
 
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Build clusterd for API harness tests
         run: cargo build --manifest-path silica-core/Cargo.toml
 
