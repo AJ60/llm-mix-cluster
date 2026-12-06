@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -137,6 +137,32 @@ pub fn parse_llama_list_devices(output: &str, host_total_ram_mb: f64) -> Vec<Loc
     devices
 }
 
+/// `llama-server --list-devices` answers in milliseconds. A binary that ignores the
+/// flag and starts serving (a wrapper script, a test stub) would otherwise block the
+/// hardware probe forever, and with it every request that builds a cluster snapshot.
+const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 pub fn probe_llama_local_devices(
     binary_path: Option<&str>,
     host_total_ram_mb: f64,
@@ -163,10 +189,14 @@ pub fn probe_llama_local_devices(
     }
     let output = Command::new(&bin)
         .arg("--list-devices")
-        .stdin(std::process::Stdio::null())
-        .output();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()
+        .and_then(|child| wait_with_timeout(child, LIST_DEVICES_TIMEOUT));
     let parsed = match output {
-        Ok(out) if out.status.success() => {
+        Some(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             let combined = format!("{}\n{}", stdout, stderr);
@@ -215,5 +245,34 @@ pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
             is_raspberry_pi: false,
             rpi_throttled_hex: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_list_devices_probe_is_killed_instead_of_blocking_forever() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("silica-list-devices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("hanging-llama-server.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("script body");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let started = Instant::now();
+        let devices = probe_llama_local_devices(script.to_str(), 8192.0);
+        let elapsed = started.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(devices.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "a binary that never answers --list-devices must be killed, not awaited (took {:?})",
+            elapsed
+        );
     }
 }
