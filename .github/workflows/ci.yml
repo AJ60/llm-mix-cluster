@@ -54,7 +54,7 @@ jobs:
           set +e
           npm test 2>&1 | tee "$RUNNER_TEMP/npm-test.log"
           status=${PIPESTATUS[0]}
-          grep -E '^(✖|not ok)' "$RUNNER_TEMP/npm-test.log" | head -20 | sed 's/^/::error::/' 
+          grep -E '^[[:space:]]*(✖|not ok)' "$RUNNER_TEMP/npm-test.log" | head -10 | sed 's/^/::error::/' 
           exit $status
 
   rust-verify:
