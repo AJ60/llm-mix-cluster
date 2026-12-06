@@ -156,13 +156,23 @@ fn resolve_model_path(value: &serde_json::Value) -> Result<String, String> {
         return Ok(s.to_string());
     }
     if let Some(obj) = value.as_object() {
-        for key in ["localPath", "local_path", "path", "modelPath"] {
+        for key in [
+            "localPath",
+            "local_path",
+            "path",
+            "modelPath",
+            "model_path",
+            "filePath",
+            "file_path",
+        ] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
                 return Ok(s.to_string());
             }
         }
-        if let Some(s) = obj.get("name").and_then(|v| v.as_str()) {
-            return Ok(format!("./models/{}", s));
+        for key in ["id", "modelId", "model_id", "hfRepo", "hf_repo", "name"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                return Ok(format!("./models/{}", s));
+            }
         }
     }
     Err("model must be a path or a model preset".to_string())
@@ -2701,6 +2711,74 @@ async fn models_activate_handler(
     }
 }
 
+async fn cluster_simulate_get_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "simulationConfig": {
+            "enabled": false,
+            "scenarioId": "live_host",
+            "androidCount": 0,
+            "linuxWorkerCount": 0,
+            "transportMix": "auto_mixed",
+            "masterGpuProfile": "auto",
+            "androidGpuPolicy": "auto_vulkan_or_neon",
+            "simulatedTempOffsetC": 0,
+            "liveVmSupervisorActive": false
+        },
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+async fn cluster_simulate_post_handler(
+    State(state): State<AppState>,
+    Json(_body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "simulationConfig": {
+            "enabled": false,
+            "scenarioId": "live_host",
+            "androidCount": 0,
+            "linuxWorkerCount": 0,
+            "transportMix": "auto_mixed",
+            "masterGpuProfile": "auto",
+            "androidGpuPolicy": "auto_vulkan_or_neon",
+            "simulatedTempOffsetC": 0,
+            "liveVmSupervisorActive": false
+        },
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+async fn vm_lab_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "isolationMode": "os_subprocess",
+        "processes": [],
+        "lastVerificationReport": null,
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+async fn vm_lab_verify_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": false,
+        "report": {
+            "timestamp": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default(),
+            "overallPassed": false,
+            "passedStages": 0,
+            "totalStages": 0,
+            "isolationMode": "os_subprocess",
+            "activeVmCount": 0,
+            "stages": []
+        },
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
 async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.engine.stop().await {
         Ok(status) => {
@@ -4130,6 +4208,12 @@ async fn main() {
         .route("/api/models", get(models_list_handler))
         .route("/api/local/models", get(local_models_handler))
         .route("/api/models/activate", post(models_activate_handler))
+        .route(
+            "/api/cluster/simulate",
+            get(cluster_simulate_get_handler).post(cluster_simulate_post_handler),
+        )
+        .route("/api/cluster/vm-lab/status", get(vm_lab_status_handler))
+        .route("/api/cluster/vm-lab/verify", post(vm_lab_verify_handler))
         .route("/api/engine/stop", post(engine_stop_handler))
         .route("/api/backends/script", get(backends_script_handler))
         .route("/v1/models", get(v1_models_handler))
