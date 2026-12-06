@@ -152,7 +152,29 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
             "Primary PCIe / Local DMA host coordinator",
         )
         for node in audit["nodes"]:
-            self.assertTrue(node["recommendation"])
+            if node["nodeId"] == "master-host":
+                expected_rec = "Primary PCIe / Local DMA host coordinator"
+            elif node["linkGrade"] == "EXCELLENT_USB_ETH":
+                expected_rec = (
+                    f"Low-jitter wired transport ({node['linkType']}) "
+                    "— optimal for high-frequency tensor handoff"
+                )
+            elif node["linkGrade"] == "GOOD_WIFI_5G":
+                expected_rec = (
+                    f"Clean 5 GHz link ({node['rttP95Ms']:.1f} ms p95) "
+                    "— keep within 5m line-of-sight of router/AP"
+                )
+            elif node["linkGrade"] == "DEGRADED_WIFI_24G":
+                expected_rec = (
+                    f"2.4 GHz Capacity Rescue active ({node['rttP95Ms']:.1f} ms p95, -ub 64 clamp) "
+                    "— move to USB-C or 5 GHz for 3× faster handoff"
+                )
+            else:
+                expected_rec = (
+                    f"High packet loss/jitter ({node['pktLossPct']:.1f}%) "
+                    "— pruned or requires wired USB-C / Ethernet switch"
+                )
+            self.assertEqual(node["recommendation"], expected_rec)
 
         # Cool worker_2 back down so subsequent tests see nominal state
         st, cooled = self.harness.register_worker(self.harness.worker_2, temp_c=35.0)

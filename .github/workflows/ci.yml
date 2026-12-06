@@ -164,7 +164,7 @@ jobs:
       - name: Build clusterd debug binary
         run: cargo build --manifest-path silica-core/Cargo.toml
 
-      - name: Run Rust clusterd + compiled C++ Android worker E2E
+      - name: Run full Python E2E suite against Rust clusterd
         env:
           CLUSTER_SECRET: clusterd-default-hmac-key
           SILICA_DISABLE_ADB_AUTO_CONNECT: '1'
@@ -184,7 +184,7 @@ jobs:
             sleep 0.25
           done
           curl -fsS http://127.0.0.1:3000/health > /dev/null
-          python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass tests.test_android_app_e2e -v
+          python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Run Express bridge full multi-VM Python E2E suite
         env:
