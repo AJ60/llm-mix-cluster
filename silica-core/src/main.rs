@@ -156,7 +156,15 @@ fn resolve_model_path(value: &serde_json::Value) -> Result<String, String> {
         return Ok(s.to_string());
     }
     if let Some(obj) = value.as_object() {
-        for key in ["localPath", "local_path", "path", "modelPath"] {
+        for key in [
+            "localPath",
+            "local_path",
+            "path",
+            "modelPath",
+            "model_path",
+            "filePath",
+            "file_path",
+        ] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
                 return Ok(s.to_string());
             }
@@ -3864,7 +3872,7 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
                 "label": n.label,
                 "role": if is_master { "Master" } else { "Worker" },
                 "ip": n.ip,
-                "rpcPort": n.rpc_port.or_else(|| if is_master { Some(50052) } else { None }),
+                "rpcPort": n.rpc_port.or(if is_master { Some(50052) } else { None }),
                 "linkType": n.link_type,
                 "transportPriorityRank": transport_priority_rank(&n.link_type),
                 "rttP50Ms": rtt_p50,

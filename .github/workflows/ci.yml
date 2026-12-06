@@ -34,7 +34,12 @@ jobs:
       - name: Build clusterd for API harness tests
         run: cargo build --manifest-path silica-core/Cargo.toml
 
+      - name: Prepare fake llama-server stub
+        run: chmod +x scripts/fake_llama_server.py
+
       - name: Run unit & API test suite
+        env:
+          SILICA_LLAMA_SERVER_BINARY: ${{ github.workspace }}/scripts/fake_llama_server.py
         run: npm test
 
   rust-verify:
@@ -164,10 +169,14 @@ jobs:
       - name: Build clusterd debug binary
         run: cargo build --manifest-path silica-core/Cargo.toml
 
+      - name: Prepare fake llama-server stub
+        run: chmod +x scripts/fake_llama_server.py
+
       - name: Run full Python E2E suite against Rust clusterd
         env:
           CLUSTER_SECRET: clusterd-default-hmac-key
           SILICA_DISABLE_ADB_AUTO_CONNECT: '1'
+          SILICA_LLAMA_SERVER_BINARY: ${{ github.workspace }}/scripts/fake_llama_server.py
         run: |
           set -euo pipefail
           ./silica-core/target/debug/clusterd --port 3000 --bind 127.0.0.1 > /tmp/clusterd-e2e.log 2>&1 &
