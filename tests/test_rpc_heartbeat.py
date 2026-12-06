@@ -135,6 +135,8 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         self.assertGreaterEqual(audit["recommendedUbatchSize"], 1)
         self.assertLessEqual(audit["estimatedPipelineLatencyPenaltyPct"], 65)
         self.assertEqual(len(audit["nodes"]), audit["summary"]["totalNodes"])
+        self.assertIn("recommendations", audit)
+        self.assertGreaterEqual(len(audit["recommendations"]), 2)
         link_grades = {
             "EXCELLENT_USB_ETH",
             "GOOD_WIFI_5G",
@@ -147,6 +149,9 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
             self.assertLessEqual(node["rttP50Ms"], node["rttP95Ms"])
             self.assertAlmostEqual(node["jitterMs"], node["rttP95Ms"] - node["rttP50Ms"], delta=0.01)
             self.assertIn(node["linkGrade"], link_grades)
+            self.assertIn("transportPriorityRank", node)
+            self.assertGreaterEqual(node["transportPriorityRank"], 0)
+            self.assertLessEqual(node["transportPriorityRank"], 10)
             if node["nodeId"] == "master-host":
                 expected_rec = "Primary PCIe / Local DMA host coordinator"
             elif node["linkGrade"] == "EXCELLENT_USB_ETH":

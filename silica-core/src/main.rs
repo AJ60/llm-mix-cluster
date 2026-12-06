@@ -2038,19 +2038,8 @@ fn plan_to_ui(
                 "ip": n.ip,
                 "rpcPort": n.rpc_addr.as_ref().and_then(|a| a.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok()),
                 "backendDriver": "llama.cpp RPC",
-                "linkType": match n.transport {
-                    LinkTransport::Local => "Local",
-                    LinkTransport::Thunderbolt4 => "Thunderbolt 4 / USB4",
-                    LinkTransport::Ethernet10G => "Ethernet 10G",
-                    LinkTransport::Ethernet25G => "Ethernet 2.5G",
-                    LinkTransport::Ethernet1G => "Ethernet 1G Switch",
-                    LinkTransport::UsbC32 => "USB-C 3.2 SuperSpeed",
-                    LinkTransport::UsbC | LinkTransport::UsbRndis => "USB-C Tunnel",
-                    LinkTransport::Wifi5G => "Wi-Fi 5GHz",
-                    LinkTransport::WifiLan => "Wi-Fi LAN",
-                    LinkTransport::Wifi24G => "Wi-Fi 2.4GHz Rescue",
-                    LinkTransport::WebGPU => "WebGPU Browser",
-                },
+                "linkType": link_type_str(&n.transport),
+                "transportPriorityRank": transport_priority_rank(link_type_str(&n.transport)),
                 "totalRamMb": input.map(|i| i.total_ram_mb).unwrap_or(0.0),
                 "availableRamMb": input.map(|i| i.available_ram_mb).unwrap_or(0.0),
                 "vramFreeMb": n.vram_safe_mb,
@@ -3629,6 +3618,41 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// Friendly link-type string used in plan/audit payloads; mirrors the TS `LinkTransport` mapping.
+fn link_type_str(t: &LinkTransport) -> &'static str {
+    match t {
+        LinkTransport::Local => "Local",
+        LinkTransport::Thunderbolt4 => "Thunderbolt 4 / USB4",
+        LinkTransport::Ethernet10G => "Ethernet 10G",
+        LinkTransport::Ethernet25G => "Ethernet 2.5G",
+        LinkTransport::Ethernet1G => "Ethernet 1G Switch",
+        LinkTransport::UsbC32 => "USB-C 3.2 SuperSpeed",
+        LinkTransport::UsbC | LinkTransport::UsbRndis => "USB-C Tunnel",
+        LinkTransport::Wifi5G => "Wi-Fi 5GHz",
+        LinkTransport::WifiLan => "Wi-Fi LAN",
+        LinkTransport::Wifi24G => "Wi-Fi 2.4GHz Rescue",
+        LinkTransport::WebGPU => "WebGPU Browser",
+    }
+}
+
+/// Transport priority rank mirroring `getTransportPriorityRank` in starClusterPlanner.ts.
+fn transport_priority_rank(link_type: &str) -> i64 {
+    match link_type {
+        "Local" => 0,
+        "Thunderbolt 4 / USB4" => 1,
+        "Ethernet 10G" => 2,
+        "Ethernet 2.5G" => 3,
+        "Ethernet 1G Switch" => 4,
+        "USB-C 3.2 SuperSpeed" => 5,
+        "USB-C Tunnel" | "USB RNDIS" | "USB-C ADB" => 6,
+        "Wi-Fi Direct P2P" | "Wi-Fi 5GHz" => 7,
+        "Wi-Fi LAN" => 8,
+        "Wi-Fi 2.4GHz" => 9,
+        "Wi-Fi 2.4GHz Rescue" => 10,
+        _ => 10,
+    }
+}
+
 /// Coarse link quality bucket used by the UI audit panel; mirrors `buildNetworkAuditReport`.
 fn network_link_grade(is_master: bool, rtt_p95_ms: f64, pkt_loss_pct: f64) -> &'static str {
     if is_master || rtt_p95_ms <= 1.8 {
@@ -3692,7 +3716,7 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
                 node_id: n.node_id.clone(),
                 label: n.label.clone(),
                 ip: n.ip.clone(),
-                link_type: format!("{:?}", n.transport),
+                link_type: link_type_str(&n.transport).to_string(),
                 rtt_p95_ms: n.rtt_p95_ms,
                 bandwidth_mbps: n.bandwidth_mbps,
                 pkt_loss_pct: n.pkt_loss_pct,
@@ -3774,6 +3798,7 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
                 "ip": n.ip,
                 "rpcPort": n.rpc_port.or_else(|| if is_master { Some(50052) } else { None }),
                 "linkType": n.link_type,
+                "transportPriorityRank": transport_priority_rank(&n.link_type),
                 "rttP50Ms": rtt_p50,
                 "rttP95Ms": n.rtt_p95_ms,
                 "jitterMs": jitter,
@@ -3792,6 +3817,19 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
             })
         })
         .collect();
+    let mut recommendations: Vec<serde_json::Value> = Vec::new();
+    if wifi24_count > 0 {
+        recommendations.push(serde_json::json!(format!(
+            "2.4 GHz Capacity Rescue is active on {} node(s) ({:.2}× CSMA/CA airtime factor). Micro-batch clamped to -ub 64.",
+            wifi24_count, airtime_multiplier
+        )));
+    }
+    recommendations.push(serde_json::json!(
+        "Latency-monotonic ring ordering routes activations Master -> Thunderbolt/Ethernet -> USB-C 3.2 -> 5 GHz -> 2.4 GHz Rescue -> Master."
+    ));
+    recommendations.push(serde_json::json!(
+        "All worker sockets enforce TCP_NODELAY and 15s keep-alive probes with 256 KB BWPR throughput verification."
+    ));
     Json(serde_json::json!({
         "hostIp": "127.0.0.1",
         "overallGrade": overall_grade,
@@ -3801,6 +3839,7 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
         "wifi24GhzNodeCount": wifi24_count,
         "airtimeCollisionMultiplier": airtime_multiplier,
         "recommendedUbatchSize": recommended_ubatch,
+        "recommendations": recommendations,
         "summary": {
             "totalNodes": node_rows.len(),
             "clusterRating": overall_grade,
