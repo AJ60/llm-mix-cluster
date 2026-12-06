@@ -2840,13 +2840,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
 
                 val isV11 = totalRead >= 32 && incoming.copyOfRange(0, 4).contentEquals(HANDSHAKE_MAGIC_V11)
-                val nonce = if (totalRead >= 32) {
-                    if (isV11) decodeV11Request(clusterSecret, incoming) else decodeV10Request(clusterSecret, incoming)
-                } else {
-                    null
+                if (!isV11) {
+                    appendLog("Rejected non-v11 handshake from ${socket.inetAddress.hostAddress}")
+                    return@use
                 }
+                val nonce = decodeV11Request(clusterSecret, incoming)
                 if (nonce == null) {
-                    appendLog("Rejected unauthorized ${if (isV11) "v11" else "v10"} handshake from ${socket.inetAddress.hostAddress} (nonce MAC mismatch)")
+                    appendLog("Rejected unauthorized v11 handshake from ${socket.inetAddress.hostAddress} (nonce MAC mismatch)")
                     return@use
                 }
 
@@ -2854,25 +2854,14 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val vFlags = FLAG_PLATFORM_ANDROID or
                     (if (snap.activeBackend.label.contains("Vulkan", ignoreCase = true)) FLAG_VULKAN_FP16 else 0)
                 val vStatus = if (snap.shouldShedLayers) 2 else if (snap.thermalThrottleThreads > 0) 1 else 0
-                val response = if (isV11) {
-                    buildV11Reply(
-                        secret = clusterSecret,
-                        nonce = nonce,
-                        cap = snap.safeCapMb.toInt(),
-                        cores = snap.bigCoreCount,
-                        flags = vFlags,
-                        status = vStatus
-                    )
-                } else {
-                    buildV10Reply(
-                        secret = clusterSecret,
-                        nonce = nonce,
-                        cap = snap.safeCapMb.toInt(),
-                        cores = snap.bigCoreCount,
-                        flags = vFlags,
-                        status = vStatus
-                    )
-                }
+                val response = buildV11Reply(
+                    secret = clusterSecret,
+                    nonce = nonce,
+                    cap = snap.safeCapMb.toInt(),
+                    cores = snap.bigCoreCount,
+                    flags = vFlags,
+                    status = vStatus
+                )
                 output.write(response)
                 output.flush()
 
@@ -2880,7 +2869,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                     it.copy(handshakesCompleted = it.handshakesCompleted + 1)
                 }
                 if (totalRead > 0) {
-                    appendLog("Verified nonce-bound GGUF RPC ${if (isV11) "v11 (HMAC-SHA256)" else "v10 (legacy)"} handshake with Master (${socket.inetAddress.hostAddress})")
+                    appendLog("Verified nonce-bound GGUF RPC v11 (HMAC-SHA256) handshake with Master (${socket.inetAddress.hostAddress})")
                 }
 
                 val bwHeader = ByteArray(8)

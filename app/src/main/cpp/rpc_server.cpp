@@ -1412,9 +1412,9 @@ inline bool serve_v10_client(
     }
 
     const bool is_v11 = (std::memcmp(trace.request_raw, "N11C", 4) == 0);
-    const bool is_v10 = (std::memcmp(trace.request_raw, "NONC", 4) == 0);
-    trace.request_magic_ok = is_v11 || is_v10;
-    trace.protocol_version = is_v11 ? 11U : 10U;
+    // v10 (NONC) is no longer served; reject it outright so only v11 is negotiated.
+    trace.request_magic_ok = is_v11;
+    trace.protocol_version = is_v11 ? 11U : 0U;
     if (!trace.request_magic_ok) {
         trace.verification_result = "BAD_MAGIC";
         flush_debug();

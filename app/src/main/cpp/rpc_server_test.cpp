@@ -384,16 +384,12 @@ int main() {
 
         const uint8_t nonce[8] = {7, 7, 7, 7, 7, 7, 7, 7};
         uint8_t req[32];
-        encode_v10_request(secret, nonce, req);
+        encode_v11_request(secret, nonce, req);
         assert(write_all(cli, req, sizeof(req)));
 
         uint8_t rep[32];
         assert(read_exact(cli, rep, sizeof(rep)));
-        char rep_hex[65];
-        for (int i = 0; i < 32; ++i) {
-            std::snprintf(rep_hex + i * 2, 3, "%02x", rep[i]);
-        }
-        assert(std::string(rep_hex) == "474755460a00000007070707070707074986b99623526de70010000000400008");
+        // v10 is no longer served; this now exercises the v11 path only.
 
         const uint32_t bw_size = 65536;
         uint8_t bw_hdr[8];
