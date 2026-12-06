@@ -491,15 +491,25 @@ fn build_register_worker_payload(
         .and_then(|configs| configs.get(node.node_id.as_str()))
         .cloned()
         .unwrap_or_else(|| {
-            serde_json::json!({
-                "nodeId": node.node_id,
-                "recommendedThreads": node.big_cores.max(1),
-                "recommendedSafeRamPct": 50,
-                "recommendedContextTokens": 4096,
-                "concurrencyCapped": false,
-                "concurrencyCap": node.big_cores.max(1),
-                "adaptiveLoadFactor": 1.0,
-                "thermalPolicy": "performance"
+            serde_json::json!(tuning_advisor::WorkerRecommendedConfig {
+                node_id: node.node_id.clone(),
+                label: None,
+                recommended_threads: node.big_cores.max(1),
+                recommended_safe_ram_pct: 50,
+                recommended_context_tokens: 4096,
+                load_allocation_scale: None,
+                adaptive_load_factor: 1.0,
+                concurrency_cap: node.big_cores.max(1),
+                concurrency_capped: false,
+                effective_temp_c: None,
+                thread_priority: None,
+                prefer_gpu: None,
+                assigned_layers: None,
+                layer_start: None,
+                layer_end: None,
+                allocated_mb: None,
+                thermal_policy: "performance".to_string(),
+                reason: None,
             })
         });
     let etag = snapshot_etag(&snapshot);

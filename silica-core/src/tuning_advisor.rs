@@ -3,11 +3,51 @@
 
 use crate::gguf::GgufModelCard;
 use crate::planner::{LiveNodeInput, ModelLoadConfig};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const TEMP_THRESHOLD_C: f64 = 40.0;
 const HOT_THRESHOLD_C: f64 = 48.0;
 const CRITICAL_THRESHOLD_C: f64 = 52.0;
+
+/// Per-node tuning the master returns in the register reply's `recommendedConfig`.
+///
+/// Both producers (this advisor's `workerConfigs` and the register fallback in
+/// `build_register_worker_payload`) build this struct, so the wire keys exist in
+/// exactly one place. Optional fields are omitted rather than sent as `null`, so
+/// a fallback config carries only the fields it can fill in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRecommendedConfig {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub recommended_threads: u32,
+    pub recommended_safe_ram_pct: u32,
+    pub recommended_context_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_allocation_scale: Option<f64>,
+    pub adaptive_load_factor: f64,
+    pub concurrency_cap: u32,
+    pub concurrency_capped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_gpu: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_layers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_mb: Option<u32>,
+    pub thermal_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct AdaptiveLoadFactor {
@@ -457,25 +497,25 @@ pub fn analyze(
 
         worker_configs.insert(
             node_id.clone(),
-            json!({
-                "nodeId": node_id,
-                "label": label,
-                "recommendedThreads": recommended_threads,
-                "recommendedSafeRamPct": safe_ram_pct,
-                "recommendedContextTokens": context_tokens,
-                "loadAllocationScale": load_scale,
-                "adaptiveLoadFactor": (alf.factor * 100.0).round() / 100.0,
-                "concurrencyCap": alf.cap,
-                "concurrencyCapped": alf.capped,
-                "effectiveTempC": alf.effective_temp_c,
-                "threadPriority": priority,
-                "preferGpu": prefer_gpu,
-                "assignedLayers": allocated_layers,
-                "layerStart": as_u32(plan_node.get("layerStart"), 0),
-                "layerEnd": as_u32(plan_node.get("layerEnd"), 0),
-                "allocatedMb": as_u32(plan_node.get("allocatedMb"), 0),
-                "thermalPolicy": thermal_policy,
-                "reason": alf.reason,
+            json!(WorkerRecommendedConfig {
+                node_id: node_id.clone(),
+                label: Some(label),
+                recommended_threads,
+                recommended_safe_ram_pct: safe_ram_pct,
+                recommended_context_tokens: context_tokens,
+                load_allocation_scale: Some(load_scale),
+                adaptive_load_factor: (alf.factor * 100.0).round() / 100.0,
+                concurrency_cap: alf.cap,
+                concurrency_capped: alf.capped,
+                effective_temp_c: Some(alf.effective_temp_c),
+                thread_priority: Some(priority.to_string()),
+                prefer_gpu: Some(prefer_gpu),
+                assigned_layers: Some(allocated_layers),
+                layer_start: Some(as_u32(plan_node.get("layerStart"), 0)),
+                layer_end: Some(as_u32(plan_node.get("layerEnd"), 0)),
+                allocated_mb: Some(as_u32(plan_node.get("allocatedMb"), 0)),
+                thermal_policy: thermal_policy.to_string(),
+                reason: Some(alf.reason),
             }),
         );
     }

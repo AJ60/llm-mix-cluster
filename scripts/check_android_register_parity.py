@@ -23,8 +23,9 @@ Any key sent but never read, accepted but never sent, or read from the reply but
 missing fails unless `tests/fixtures/android_register_parity_allowlist.json`
 documents it as a deliberate, backend-specific difference. The nested `loadState`
 object is diffed against silica-core's `WorkerLoadState` and the reply's
-`recommendedConfig` against the keys the master's tuning advisor and register
-fallback actually emit, so a renamed inner field cannot hide behind `object`.
+`recommendedConfig` against silica-core's `WorkerRecommendedConfig`, the struct
+both the tuning advisor and the register fallback serialize, so a renamed inner
+field cannot hide behind `object`.
 Patterns may use `*` globs and every entry needs a real reason: a missing or
 `"undocumented"` reason fails the guard, so drift cannot be parked by rerunning
 `--update`.
@@ -52,7 +53,6 @@ ALLOWLIST_PATH = ROOT / "tests" / "fixtures" / "android_register_parity_allowlis
 RUST_SOURCE = ROOT / "silica-core" / "src" / "discovery.rs"
 PLANNER_SOURCE = ROOT / "silica-core" / "src" / "planner.rs"
 TUNING_ADVISOR_SOURCE = ROOT / "silica-core" / "src" / "tuning_advisor.rs"
-MAIN_SOURCE = ROOT / "silica-core" / "src" / "main.rs"
 WORKER_SCRIPT = ROOT / "tests" / "qemu" / "guest_rpc_worker.py"
 UNDOCUMENTED = "undocumented"
 PAYLOAD_ARTIFACT = "android-register-payload"
@@ -214,46 +214,14 @@ def load_state_findings(variants, fields):
     return sorted(findings)
 
 
-def json_literal_keys(path, anchor=None, hint=None):
-    """Top-level keys of the rustfmt-formatted `json!({...})` map near a marker.
-
-    `anchor` is a line the literal follows; `hint` is a line inside it. Both
-    producers write one `"key": value,` per line, and the values are Rust
-    expressions rather than JSON, so only the key lines are read.
-    """
-    text = path.read_text()
-    marker = anchor or hint
-    start = text.find(marker)
-    if start < 0:
-        raise RuntimeError(f"could not find {marker!r} in {path}")
-    literal = text.find("json!({", start) if anchor else text.rfind("json!({", 0, start)
-    if literal < 0:
-        raise RuntimeError(f"could not find a json! object near {marker!r} in {path}")
-    keys = set()
-    for line in text[literal:].splitlines()[1:]:
-        stripped = line.strip()
-        if stripped.startswith("})"):
-            break
-        key = re.match(r'"(\w+)"\s*:', stripped)
-        if key:
-            keys.add(key.group(1))
-    if not keys:
-        raise RuntimeError(f"no keys found in the json! object near {marker!r} in {path}")
-    return keys
-
-
 def rust_reply_config_keys():
-    """Keys the master puts in the register reply's `recommendedConfig`.
+    """Wire keys of `WorkerRecommendedConfig`, the reply's `recommendedConfig`.
 
-    Two producers, both `serde_json` literals rather than one struct: the tuning
-    advisor's per-node `workerConfigs` map and the fallback object in
-    `build_register_worker_payload` for a node the advisor has no config for.
+    The tuning advisor's per-node `workerConfigs` and the register fallback both
+    serialize this struct, so its serde names are the whole emit contract.
     """
-    return json_literal_keys(
-        TUNING_ADVISOR_SOURCE, anchor="worker_configs.insert("
-    ) | json_literal_keys(
-        MAIN_SOURCE, hint='"recommendedThreads": node.big_cores'
-    )
+    fields = rust_struct_fields("WorkerRecommendedConfig", TUNING_ADVISOR_SOURCE)
+    return {meta["wire"] for meta in fields.values()}
 
 
 def reply_config_findings(reply_reads):
