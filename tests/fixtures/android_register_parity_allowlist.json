@@ -33,9 +33,23 @@
     "+android vulkanSupported": "Worker capability flag for its own UI and remote config; the master uses the v11 handshake flags.",
     "+android workerLoadPhase": "Convenience copy of loadState.phase, which the master does read.",
     "+rust linkBandwidthMbps": "Android does not measure throughput itself; the master's BWPR/BWOK probe fills it, and only browser workers report it.",
+    "+rust loadState.computeChecksum": "Optional per-layer compute checksum from the native verification step; the Android native path reports none, so silica-core defaults it.",
+    "+rust loadState.computeLatencyMs": "Optional per-layer compute latency from the same verification step; the Android native path does not measure it, so silica-core defaults it.",
     "+rust pktLossPct": "Loss is measured by the master's link-quality probe, not reported by the worker.",
     "+rust rttMs": "RTT is measured by the master over the v11 handshake samples, not reported by the worker.",
     "+rust workerKind": "Only WebGPU/browser workers send workerKind; Android workers register as native RPC endpoints."
   },
-  "reply": {}
+  "reply": {
+    "+rust replyConfig.allocatedMb": "Advisor's copy of the node's memory budget; the worker reads the reply's top-level allocatedMb instead.",
+    "+rust replyConfig.assignedLayers": "Advisor's copy of the assignment; the worker reads the reply's top-level assignedLayers instead.",
+    "+rust replyConfig.effectiveTempC": "Temperature the advisor derived for its own tiering; the worker reports tempC and does not re-read the smoothed value.",
+    "+rust replyConfig.label": "Cluster-UI display label for the node's config row; the worker never renders it.",
+    "+rust replyConfig.layerEnd": "Advisor's copy of the assignment; the worker reads the reply's top-level layerEnd instead.",
+    "+rust replyConfig.layerStart": "Advisor's copy of the assignment; the worker reads the reply's top-level layerStart instead.",
+    "+rust replyConfig.loadAllocationScale": "Planner-side thermal allocation factor for the UI; the worker applies adaptiveLoadFactor and the thread/concurrency caps.",
+    "+rust replyConfig.nodeId": "Echo of which node the config belongs to; the worker already knows its own node id.",
+    "+rust replyConfig.preferGpu": "Placement hint for browser workers and the cluster UI; the Android GPU path is negotiated by the v11 handshake flags.",
+    "+rust replyConfig.reason": "Human-readable tuning explanation shown in the UI; the worker shows its local thermal label instead.",
+    "+rust replyConfig.threadPriority": "Advisory nice value for host and browser workers; the Android worker sets its own process priority."
+  }
 }

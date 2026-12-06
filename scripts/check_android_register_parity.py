@@ -21,9 +21,13 @@ This guard closes that gap without a device:
 
 Any key sent but never read, accepted but never sent, or read from the reply but
 missing fails unless `tests/fixtures/android_register_parity_allowlist.json`
-documents it as a deliberate, backend-specific difference. Patterns may use `*`
-globs and every entry needs a real reason: a missing or `"undocumented"` reason
-fails the guard, so drift cannot be parked by rerunning `--update`.
+documents it as a deliberate, backend-specific difference. The nested `loadState`
+object is diffed against silica-core's `WorkerLoadState` and the reply's
+`recommendedConfig` against the keys the master's tuning advisor and register
+fallback actually emit, so a renamed inner field cannot hide behind `object`.
+Patterns may use `*` globs and every entry needs a real reason: a missing or
+`"undocumented"` reason fails the guard, so drift cannot be parked by rerunning
+`--update`.
 
 Run `./gradlew :app:testDebugUnitTest` first; regenerate patterns with
 `--update` after an intentional contract change, then explain each new finding.
@@ -46,6 +50,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PAYLOAD_PATH = ROOT / "app" / "build" / "parity" / "android-register-payload.json"
 ALLOWLIST_PATH = ROOT / "tests" / "fixtures" / "android_register_parity_allowlist.json"
 RUST_SOURCE = ROOT / "silica-core" / "src" / "discovery.rs"
+PLANNER_SOURCE = ROOT / "silica-core" / "src" / "planner.rs"
+TUNING_ADVISOR_SOURCE = ROOT / "silica-core" / "src" / "tuning_advisor.rs"
+MAIN_SOURCE = ROOT / "silica-core" / "src" / "main.rs"
 WORKER_SCRIPT = ROOT / "tests" / "qemu" / "guest_rpc_worker.py"
 UNDOCUMENTED = "undocumented"
 PAYLOAD_ARTIFACT = "android-register-payload"
@@ -64,9 +71,11 @@ RUST_JSON_TYPES = {
     "i32": "number",
     "i64": "number",
     "WorkerLoadState": "object",
+    "WorkerLoadPhase": "string",
 }
 ALIAS_RE = re.compile(r'alias\s*=\s*"([^"]+)"')
 FIELD_RE = re.compile(r"^\s*pub\s+(\w+)\s*:\s*(.+?),?\s*$")
+RENAME_RE = re.compile(r'rename_all\s*=\s*"([^"]+)"')
 
 
 def json_type(value):
@@ -83,27 +92,52 @@ def json_type(value):
     return "null"
 
 
-def rust_json_type(rust_type):
+def base_type(rust_type):
     stripped = rust_type.strip()
     while stripped.startswith("Option<") and stripped.endswith(">"):
         stripped = stripped[len("Option<"):-1].strip()
-    return RUST_JSON_TYPES.get(stripped, "object")
+    return stripped
 
 
-def rust_request_fields():
-    """WorkerRegisterRequest fields -> {accepted serde names, expected JSON type}.
+def rust_json_type(rust_type):
+    return RUST_JSON_TYPES.get(base_type(rust_type), "object")
+
+
+def wire_name_for(field, rename_all):
+    if rename_all in (None, "snake_case"):
+        return field
+    if rename_all == "camelCase":
+        head, *rest = field.split("_")
+        return head + "".join(part[:1].upper() + part[1:] for part in rest)
+    raise RuntimeError(f"unsupported serde rename_all {rename_all!r} for {field}")
+
+
+def serde_rename_all(text, struct_start):
+    """`rename_all` from the last #[serde(...)] attribute above the struct."""
+    window = text[max(0, struct_start - 400):struct_start]
+    attrs = re.findall(r"#\[serde\(([^\n]*)\)\]", window)
+    if not attrs:
+        return None
+    rename = RENAME_RE.search(attrs[-1])
+    return rename.group(1) if rename else None
+
+
+def rust_struct_fields(struct_name, source):
+    """Struct fields -> {accepted serde names, wire name, JSON type, optional}.
 
     serde accepts the Rust field name and every `alias`, so both spellings are
-    part of one field's contract; the camelCase alias is what the Android app
-    sends. A field counts as reachable when any of its spellings is on the wire.
+    part of one field's contract; `rename_all` adds the camelCase wire spelling
+    the Android app sends. A field counts as reachable when any spelling is on
+    the wire.
     """
     try:
-        text = RUST_SOURCE.read_text()
+        text = source.read_text()
     except FileNotFoundError:
-        raise RuntimeError(f"missing {RUST_SOURCE}")
-    match = re.search(r"pub struct WorkerRegisterRequest\s*\{(.*?)\n\}", text, re.S)
+        raise RuntimeError(f"missing {source}")
+    match = re.search(rf"pub struct {struct_name}\s*\{{(.*?)\n\}}", text, re.S)
     if not match:
-        raise RuntimeError(f"could not find WorkerRegisterRequest in {RUST_SOURCE}")
+        raise RuntimeError(f"could not find {struct_name} in {source}")
+    rename_all = serde_rename_all(text, match.start())
 
     fields = {}
     pending_alias = None
@@ -116,15 +150,115 @@ def rust_request_fields():
         if not field:
             continue
         name, rust_type = field.group(1), field.group(2)
-        meta = {"names": {name}, "type": rust_json_type(rust_type)}
+        wire = wire_name_for(name, rename_all)
+        meta = {
+            "names": {name, wire},
+            "wire": wire,
+            "type": rust_json_type(rust_type),
+            "optional": base_type(rust_type) != rust_type.strip(),
+        }
         if pending_alias:
             meta["names"].add(pending_alias)
             meta["wire"] = pending_alias
-        else:
-            meta["wire"] = name
         fields[name] = meta
         pending_alias = None
+    if not fields:
+        raise RuntimeError(f"no fields parsed from {struct_name} in {source}")
     return fields
+
+
+def rust_request_fields():
+    return rust_struct_fields("WorkerRegisterRequest", RUST_SOURCE)
+
+
+def load_state_findings(variants, fields):
+    """Diff each variant's nested `loadState` against `WorkerLoadState`."""
+    owner = {}
+    for field, meta in fields.items():
+        for name in meta["names"]:
+            owner[name] = field
+
+    findings = set()
+    seen = set()
+    for variant, payload in sorted(variants.items()):
+        state = payload.get("loadState")
+        if not isinstance(state, dict):
+            findings.add(f"+android loadState ({variant} sends {json_type(state)})")
+            continue
+        for key, value in sorted(state.items()):
+            if key not in owner:
+                findings.add(f"+android loadState.{key}")
+                continue
+            field = owner[key]
+            seen.add(field)
+            meta = fields[field]
+            actual = json_type(value)
+            if actual == "null" and meta["optional"]:
+                continue
+            if actual != meta["type"]:
+                findings.add(
+                    f"TYPE loadState.{key} (android {actual} vs rust {meta['type']})"
+                )
+    for field, meta in fields.items():
+        if field not in seen:
+            findings.add(f"+rust loadState.{meta['wire']}")
+    return sorted(findings)
+
+
+def json_object_keys(text, literal_open, source):
+    """Keys of the `json!({ ... })` object opening at `literal_open`."""
+    i = literal_open + len("json!({")
+    depth = 1
+    while i < len(text) and depth:
+        char = text[i]
+        if char == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        i += 1
+    keys = set(re.findall(r'"(\w+)"\s*:', text[literal_open:i]))
+    if not keys:
+        raise RuntimeError(f"no keys found in the json! object in {source}")
+    return keys
+
+
+def rust_reply_config_keys():
+    """Keys the master puts in the register reply's `recommendedConfig`.
+
+    There are two producers, both `serde_json` literals rather than one struct:
+    the tuning advisor's per-node `workerConfigs` map and the fallback object in
+    `build_register_worker_payload` for a node the advisor has no config for.
+    """
+    advisor = TUNING_ADVISOR_SOURCE.read_text()
+    anchor = advisor.find("worker_configs.insert(")
+    if anchor < 0:
+        raise RuntimeError(f"could not find worker_configs.insert in {TUNING_ADVISOR_SOURCE}")
+    literal = advisor.find("json!({", anchor)
+    if literal < 0:
+        raise RuntimeError(f"could not find the worker config literal in {TUNING_ADVISOR_SOURCE}")
+    keys = json_object_keys(advisor, literal, TUNING_ADVISOR_SOURCE)
+
+    main = MAIN_SOURCE.read_text()
+    hint = main.find('"recommendedThreads": node.big_cores')
+    if hint < 0:
+        raise RuntimeError(f"could not find the register fallback config in {MAIN_SOURCE}")
+    literal = main.rfind("json!({", 0, hint)
+    if literal < 0:
+        raise RuntimeError(f"could not find the register fallback literal in {MAIN_SOURCE}")
+    return keys | json_object_keys(main, literal, MAIN_SOURCE)
+
+
+def reply_config_findings(reply_reads):
+    """Diff the keys the worker reads from `recommendedConfig` against the emit set."""
+    emitted = rust_reply_config_keys()
+    read = set(reply_reads.get("recommendedConfig") or [])
+    findings = {f"+android replyConfig.{key}" for key in read - emitted}
+    findings |= {f"+rust replyConfig.{key}" for key in emitted - read}
+    return sorted(findings)
 
 
 def wire_name(meta):
@@ -380,11 +514,15 @@ def collect(port, secret, worker_port, variants, reply_reads):
         stop(worker)
         stop(rust)
 
-    findings = {"register": request_findings(variants, rust_request_fields())}
-    reply = []
+    register = request_findings(variants, rust_request_fields())
+    register += load_state_findings(
+        variants, rust_struct_fields("WorkerLoadState", PLANNER_SOURCE)
+    )
+    findings = {"register": sorted(set(register))}
+    reply = reply_config_findings(reply_reads)
     for variant, body in sorted(replies.items()):
         reply.extend(reply_findings(body, reply_reads))
-    findings["reply"] = reply
+    findings["reply"] = sorted(set(reply))
     return findings
 
 
