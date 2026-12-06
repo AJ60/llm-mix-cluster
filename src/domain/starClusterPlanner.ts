@@ -652,6 +652,14 @@ export function planStarCluster(
       tuningFlags: [],
       sharePct: 0,
       pruned: false,
+      pruneReason: null,
+      negotiatedProtocol:
+        n.negotiatedProtocol ?? (n.osType === 'webgpu' ? 'webgpu' : 'v11_hmac'),
+      rpcNativeReady: n.rpcNativeReady ?? true,
+      transportPriorityRank: n.transportPriorityRank ?? getTransportPriorityRank(n.linkType),
+      storageTotalMb: n.storageTotalMb ?? 0,
+      storageFreeMb: n.storageFreeMb ?? 0,
+      heartbeatAgeS: n.heartbeatAgeS ?? 0,
       bandwidthMeasured: n.bandwidthMeasured ?? (n.role === 'Master'),
       statusNote: !n.isConnected
         ? n.statusNote || 'Offline'

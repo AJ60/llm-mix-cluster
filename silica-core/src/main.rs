@@ -226,13 +226,63 @@ async fn version_handler() -> impl IntoResponse {
     }))
 }
 
+/// UTC ISO-8601 timestamp without pulling in a date-time crate.
+fn iso8601_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil_from_days: days since 1970-01-01 -> Y/M/D.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year,
+        month,
+        day,
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+fn default_simulation_config() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": false,
+        "scenarioId": "live_host",
+        "androidCount": 0,
+        "linuxWorkerCount": 0,
+        "transportMix": "auto_mixed",
+        "masterGpuProfile": "auto",
+        "androidGpuPolicy": "auto_vulkan_or_neon",
+        "simulatedTempOffsetC": 0,
+        "liveVmSupervisorActive": false
+    })
+}
+
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let eng = state.engine.status().await;
     Json(serde_json::json!({
+        "ok": true,
         "status": "ok",
         "service": "Silica Cluster",
+        "version": env!("CARGO_PKG_VERSION"),
         "runtime": "rust-clusterd",
+        "rpcProtocolVersion": 11,
         "bootId": state.boot_id,
+        "timestamp": iso8601_now(),
         "engineRunning": eng.running,
         "draining": eng.draining,
         "activeTurns": eng.active_turns,
@@ -1898,6 +1948,39 @@ fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
         gguf::ModelArchMode::MoE => "MoE",
         gguf::ModelArchMode::Ternary => "Ternary",
     };
+    let vision_suffix = if card.mmproj_path.is_some() {
+        " · Vision (mmproj)"
+    } else {
+        ""
+    };
+    let arch_label = if card.arch_mode == gguf::ModelArchMode::MoE {
+        "Sparse MoE"
+    } else {
+        arch
+    };
+    let mut tags = vec![
+        "local".to_string(),
+        card.quant_label.to_ascii_lowercase(),
+        arch.to_ascii_lowercase(),
+    ];
+    if card.mmproj_path.is_some() {
+        tags.push("vision".to_string());
+        tags.push("mmproj".to_string());
+    }
+    let per_layer_profiles: Vec<serde_json::Value> = card
+        .per_layer_profiles
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "layerIndex": p.layer_index,
+                "attentionMb": p.attention_weight_mb,
+                "ffnOrExpertMb": p.ffn_or_expert_weight_mb,
+                "totalWeightMb": p.total_weight_mb,
+                "kvCacheMb": p.kv_cache_mb,
+                "isMoeLayer": p.is_moe_layer,
+            })
+        })
+        .collect();
     serde_json::json!({
         "id": card.basename,
         "name": card.name,
@@ -1906,16 +1989,35 @@ fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
         "sizeMb": card.file_size_mb,
         "quant": card.quant_label,
         "contextLengthDefault": card.context_length,
+        "maxContextLength": card.profiled_context.max(card.context_length),
+        "hfRepo": format!("local/{}", card.basename),
+        "hfUrl": format!("file://{}", card.path),
+        "summary": format!(
+            "{:.2} GB · {}L · {}{}",
+            card.file_size_mb / 1024.0,
+            card.block_count,
+            arch_label,
+            vision_suffix
+        ),
+        "tags": tags,
         "totalParamsB": card.estimated_params_b,
         "activeParamsB": card.active_params_b,
         "headCount": card.head_count,
         "headCountKv": card.head_count_kv,
         "expertCount": card.expert_count,
+        "expertUsedCount": card.expert_used_count,
+        "embeddingLength": card.embedding_length,
+        "rawArchitecture": card.architecture,
+        "hasChatTemplate": card.has_chat_template,
+        "hasNativeMtp": card.has_native_mtp,
+        "vocabSize": card.vocab_size,
         "vocabHash": card.vocab_hash,
         "isLocal": true,
         "localPath": card.path,
         "mmprojPath": card.mmproj_path,
         "mmprojSizeMb": card.mmproj_size_mb,
+        "masterPinnedOverheadMb": card.master_pinned_overhead_mb,
+        "perLayerProfiles": per_layer_profiles,
     })
 }
 
@@ -2014,9 +2116,65 @@ fn plan_to_ui(
     plan: &planner::ClusterPlanOutput,
     nodes: &[LiveNodeInput],
     card: &GgufModelCard,
+    cfg: &ModelLoadConfig,
+    learned: Option<&history::LearnedProfile>,
     assignment_epoch: u64,
 ) -> serde_json::Value {
     let kv_per_layer_mb = plan.kv_per_layer_mb;
+    let assigned_layers: u32 = plan.nodes.iter().map(|n| n.layer_count).sum();
+    let unassigned_layers = card.block_count.saturating_sub(assigned_layers);
+    // Mirror the bridge: "active" means a worker that actually received layers.
+    let active_workers: Vec<&planner::PlannedNodeAllocation> = plan
+        .nodes
+        .iter()
+        .filter(|n| !n.is_master && n.layer_count > 0)
+        .collect();
+    let is_android = |id: &str| {
+        nodes
+            .iter()
+            .find(|i| i.node_id == id)
+            .map(|i| i.os == NodeOs::Android)
+            .unwrap_or(false)
+    };
+    let active_android_count = active_workers
+        .iter()
+        .filter(|n| is_android(&n.node_id))
+        .count();
+    let active_linux_worker_count = active_workers
+        .iter()
+        .filter(|n| !is_android(&n.node_id))
+        .count();
+    let wifi_24ghz_rescue_active = plan.nodes.iter().any(|n| {
+        !n.is_master
+            && n
+                .prune_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2.4 GHz") && reason.contains("Rescue"))
+    });
+    let master_only_nodes: Vec<LiveNodeInput> = nodes
+        .iter()
+        .filter(|n| n.is_master)
+        .cloned()
+        .collect();
+    let master_only_pool_mb = compute_cluster_plan(card, &master_only_nodes, cfg, learned)
+        .total_safe_pool_mb;
+    let master_only_coverage_pct = if plan.total_model_need_mb > 0.0 {
+        ((master_only_pool_mb / plan.total_model_need_mb) * 100.0)
+            .round()
+            .min(100.0)
+    } else {
+        0.0
+    };
+    let master_can_fit_solo =
+        plan.total_model_need_mb > 0.0 && master_only_pool_mb >= plan.total_model_need_mb * 1.08;
+    let mmproj_missing = card
+        .mmproj_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|p| !PathBuf::from(p).exists());
+    let compatibility =
+        planner::validate_model_node_compatibility(card, nodes, cfg, plan, mmproj_missing);
     let layer_weight_mb = plan.layer_weight_mb / card.block_count.max(1) as f64;
     let node_values = plan
         .nodes
@@ -2067,6 +2225,7 @@ fn plan_to_ui(
                 "handshakeVerified": input.map(|i| i.handshake_verified).unwrap_or(n.is_master),
                 "negotiatedProtocol": n.negotiated_protocol.as_deref().or_else(|| input.and_then(|i| i.negotiated_protocol.as_deref())).unwrap_or(if n.is_master { "local_ipc" } else { "v11_hmac" }),
                 "rpcNativeReady": n.native_rpc_ready,
+                "heartbeatAgeS": input.map(|i| i.heartbeat_age_s).unwrap_or(0),
                 "isConnected": !n.pruned,
                 "safeRamMb": n.safe_cap_mb,
                 "safeVramMb": n.vram_safe_mb,
@@ -2169,6 +2328,15 @@ fn plan_to_ui(
         "effectiveContext": plan.effective_context,
         "estimatedHandoffMs": (plan.estimated_handoff_ms * 10.0).round() / 10.0,
         "coveragePct": (coverage * 10.0).round() / 10.0,
+        "unassignedLayers": unassigned_layers,
+        "masterOnlySafePoolMb": master_only_pool_mb,
+        "masterOnlyCoveragePct": master_only_coverage_pct,
+        "masterCanFitSolo": master_can_fit_solo,
+        "activeAndroidCount": active_android_count,
+        "activeLinuxWorkerCount": active_linux_worker_count,
+        "wifi24GhzRescueActive": wifi_24ghz_rescue_active,
+        "emaLearnedRuns": learned.map(|l| l.runs).unwrap_or(0),
+        "compatibility": compatibility,
         "overallThermalState": overall_thermal,
         "estimatedClusterTokPerSec": plan.nodes.iter().map(|n| n.estimated_tok_per_sec).sum::<f64>(),
         "activeParamsPerTokenB": card.active_params_b,
@@ -2426,7 +2594,14 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             eng.rpc_fallback_active,
             eng.rpc_fallback_reason.as_deref(),
         );
-        plan = plan_to_ui(&computed, &nodes, card, assignment_epoch);
+        plan = plan_to_ui(
+            &computed,
+            &nodes,
+            card,
+            &cfg,
+            learned.as_ref(),
+            assignment_epoch,
+        );
         tuning_advice = tuning_advisor::analyze(&plan, card, &cfg, &nodes);
     }
     // Always report live workers even when no model is loaded, so the UI can
@@ -2504,10 +2679,21 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
         })
         .collect();
     let hw = cached_hardware(state).await;
+    // The bridge serialises unset optional paths as ""; mirror that so the shared
+    // UI DTO keeps one string type for every path field.
+    let mut tuning_cfg_json =
+        serde_json::to_value(&cfg).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = tuning_cfg_json.as_object_mut() {
+        for key in ["draftModelPath", "mmprojPath"] {
+            if obj.get(key).map(serde_json::Value::is_null).unwrap_or(false) {
+                obj.insert(key.to_string(), serde_json::json!(""));
+            }
+        }
+    }
     let snapshot = serde_json::json!({
         "activeModel": card.as_ref().map(model_card_to_preset),
         "clusterMode": cluster_mode,
-        "tuningConfig": cfg,
+        "tuningConfig": tuning_cfg_json,
         "masterHardware": {
             "hostname": hw.hostname,
             "gpuName": hw.gpu_name,
@@ -2530,6 +2716,10 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             "upstreamUrl": eng.upstream_url,
             "serverType": if !eng.running { "offline" } else if eng.upstream_url.as_deref().unwrap_or("").contains("11434") { "ollama" } else if eng.upstream_url.as_deref().unwrap_or("").contains("1234") { "lm-studio" } else { "llama-server" },
             "hasMmproj": eng.has_mmproj,
+            "mmprojPath": card.as_ref().and_then(|c| c.mmproj_path.clone()),
+            "lastError": serde_json::Value::Null,
+            "detectedLlamaBin": serde_json::Value::Null,
+            "reloadProgressPct": 0,
             "lastEvent": eng.last_event,
             "stderrTail": eng.stderr_tail,
             "cliArgs": eng.cli_args,
@@ -2537,12 +2727,16 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
             "rpcFallbackActive": eng.rpc_fallback_active,
             "rpcFallbackReason": eng.rpc_fallback_reason,
         },
-        "upstreamBaseUrl": eng.upstream_url,
+        "upstreamBaseUrl": eng.upstream_url.unwrap_or_default(),
         "learnedProfile": learned_profile,
         "plan": plan,
         "tuningAdvice": tuning_advice,
         "connectedWorkers": connected_workers,
         "assignmentEpoch": state.assignment_epoch.load(Ordering::Relaxed),
+        "simulationConfig": default_simulation_config(),
+        "vmLabProcesses": [],
+        "lastVmVerificationReport": serde_json::Value::Null,
+        "updatedAt": iso8601_now(),
     });
     *state.snapshot_cache.write().await = Some((std::time::Instant::now(), snapshot.clone()));
     snapshot
@@ -2712,17 +2906,7 @@ async fn models_activate_handler(
 async fn cluster_simulate_get_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
-        "simulationConfig": {
-            "enabled": false,
-            "scenarioId": "live_host",
-            "androidCount": 0,
-            "linuxWorkerCount": 0,
-            "transportMix": "auto_mixed",
-            "masterGpuProfile": "auto",
-            "androidGpuPolicy": "auto_vulkan_or_neon",
-            "simulatedTempOffsetC": 0,
-            "liveVmSupervisorActive": false
-        },
+        "simulationConfig": default_simulation_config(),
         "snapshot": build_snapshot(&state).await
     }))
 }
@@ -2733,17 +2917,7 @@ async fn cluster_simulate_post_handler(
 ) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
-        "simulationConfig": {
-            "enabled": false,
-            "scenarioId": "live_host",
-            "androidCount": 0,
-            "linuxWorkerCount": 0,
-            "transportMix": "auto_mixed",
-            "masterGpuProfile": "auto",
-            "androidGpuPolicy": "auto_vulkan_or_neon",
-            "simulatedTempOffsetC": 0,
-            "liveVmSupervisorActive": false
-        },
+        "simulationConfig": default_simulation_config(),
         "snapshot": build_snapshot(&state).await
     }))
 }

@@ -1768,6 +1768,7 @@ function buildNetworkAuditReport(plan: StarClusterPlan): ClusterNetworkAuditRepo
     return {
       nodeId: n.nodeId,
       label: n.label,
+      role: n.role,
       ip: n.ip,
       rpcPort: n.rpcPort ?? 50052,
       linkType: n.linkType,
@@ -1799,7 +1800,9 @@ function buildNetworkAuditReport(plan: StarClusterPlan): ClusterNetworkAuditRepo
         ? 'OPTIMAL'
         : 'GOOD';
 
+  const hostIp = plan.nodes.find((n) => n.role === 'Master')?.ip ?? '127.0.0.1';
   return {
+    hostIp,
     overallGrade,
     bottleneckNodeId: bottleneck?.nodeId ?? null,
     estimatedPipelineLatencyPenaltyPct: Math.min(
@@ -2078,6 +2081,13 @@ function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
         pruneReason: plan.degradedReason || 'Degraded fallback active',
         statusNote: plan.degradedReason || 'Degraded fallback active',
         isConnected: false,
+        negotiatedProtocol: worker.negotiatedProtocol ?? 'v11_hmac',
+        rpcNativeReady: worker.rpcNativeReady ?? true,
+        transportPriorityRank:
+          worker.transportPriorityRank ?? getTransportPriorityRank(worker.linkType),
+        storageTotalMb: worker.storageTotalMb ?? 0,
+        storageFreeMb: worker.storageFreeMb ?? 0,
+        heartbeatAgeS: worker.heartbeatAgeS ?? 0,
         loadState: workerLoadStates.get(worker.nodeId) ?? worker.loadState ?? null,
       });
     }
@@ -2147,6 +2157,7 @@ function buildRuntimeSnapshot(): RuntimeClusterSnapshot {
       externalRegisteredWorkers.size > 0 || simulationConfig.enabled
         ? activeWorkerInfos
         : connectedWorkers,
+    assignmentEpoch: currentAssignmentEpoch,
     simulationConfig,
     vmLabProcesses: Array.from(supervisedVms.values()).map((v) => v.info),
     lastVmVerificationReport,
@@ -2752,6 +2763,9 @@ async function startServer() {
         rpcProtocolVersion: 11,
         bootId,
         timestamp: new Date().toISOString(),
+        engineRunning: Boolean(upstreamBaseUrl),
+        draining: engineStatus.draining,
+        activeTurns: engineStatus.activeTurns,
       });
     }
   );

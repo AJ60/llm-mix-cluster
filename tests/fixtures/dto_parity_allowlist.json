@@ -1,0 +1,46 @@
+{
+  "/api/cluster/simulate": {
+    "+bridge /snapshot/plan/nodes[]/accelerationProfile": "Bridge planner classifies each node's accelerator tier (Vulkan/NEON/CPU AVX2 fallback badge); clusterd reports the same hardware through backendDriver/linkType instead.",
+    "+bridge /snapshot/tuningAdvice/items[]/patch": "Bridge tuning advice carries auto-tune config patches; clusterd advice is advisory-only and never patches load config.",
+    "+rust /snapshot/plan/deviceListArg": "clusterd computes the llama.cpp -dev routing argument from its device-tier allocator; the bridge planner has no device-tier routing.",
+    "+rust /snapshot/plan/nodes[]/estimatedHandoffMs": "clusterd per-node placement telemetry (handoff cost); the bridge planner only reports the cluster-wide estimatedHandoffMs.",
+    "+rust /snapshot/plan/nodes[]/handoffCount": "clusterd per-node placement telemetry (layer handoff count); not modelled by the bridge planner.",
+    "+rust /snapshot/plan/nodes[]/placementScore": "clusterd per-node placement score from its placement pass; not modelled by the bridge planner.",
+    "+rust /snapshot/plan/nodes[]/ramBoostMb": "clusterd RAM-boost tiering telemetry; the bridge planner has no swap/RAM boost model.",
+    "+rust /snapshot/plan/nodes[]/ramBoostTier": "clusterd RAM-boost tier label; the bridge planner has no swap/RAM boost model.",
+    "+rust /snapshot/plan/nodes[]/secondaryCpuRpcAddr": "clusterd secondary CPU RPC endpoint for RAM-boosted nodes; the bridge planner has no secondary RPC concept.",
+    "+rust /snapshot/plan/tierAllocations": "clusterd emits per-GPU/CPU tier split allocations; the bridge planner has no tier allocator.",
+    "+rust /snapshot/tuningConfig/binaryPath": "clusterd launches the engine itself, so it exposes the llama-server binary override; the bridge never launches a binary.",
+    "+rust /snapshot/tuningConfig/reasoningMode": "clusterd engine launch knob for reasoning-mode flags; the bridge does not manage engine process flags."
+  },
+  "/api/cluster/state": {
+    "+bridge /plan/nodes[]/accelerationProfile": "Bridge planner classifies each node's accelerator tier (Vulkan/NEON/CPU AVX2 fallback badge); clusterd reports the same hardware through backendDriver/linkType instead.",
+    "+bridge /tuningAdvice/items[]/patch": "Bridge tuning advice carries auto-tune config patches; clusterd advice is advisory-only and never patches load config.",
+    "+rust /plan/deviceListArg": "clusterd computes the llama.cpp -dev routing argument from its device-tier allocator; the bridge planner has no device-tier routing.",
+    "+rust /plan/nodes[]/estimatedHandoffMs": "clusterd per-node placement telemetry (handoff cost); the bridge planner only reports the cluster-wide estimatedHandoffMs.",
+    "+rust /plan/nodes[]/handoffCount": "clusterd per-node placement telemetry (layer handoff count); not modelled by the bridge planner.",
+    "+rust /plan/nodes[]/placementScore": "clusterd per-node placement score from its placement pass; not modelled by the bridge planner.",
+    "+rust /plan/nodes[]/ramBoostMb": "clusterd RAM-boost tiering telemetry; the bridge planner has no swap/RAM boost model.",
+    "+rust /plan/nodes[]/ramBoostTier": "clusterd RAM-boost tier label; the bridge planner has no swap/RAM boost model.",
+    "+rust /plan/nodes[]/secondaryCpuRpcAddr": "clusterd secondary CPU RPC endpoint for RAM-boosted nodes; the bridge planner has no secondary RPC concept.",
+    "+rust /plan/tierAllocations": "clusterd emits per-GPU/CPU tier split allocations; the bridge planner has no tier allocator.",
+    "+rust /tuningConfig/binaryPath": "clusterd launches the engine itself, so it exposes the llama-server binary override; the bridge never launches a binary.",
+    "+rust /tuningConfig/reasoningMode": "clusterd engine launch knob for reasoning-mode flags; the bridge does not manage engine process flags."
+  },
+  "/api/cluster/vm-lab/status": {
+    "+bridge /processes[]/*": "The bridge supervises VM-lab worker processes (pid/port/isolation/measured link); clusterd's vm-lab endpoint is a status stub with an empty process list.",
+    "+bridge /snapshot/plan/nodes[]/accelerationProfile": "Bridge planner classifies each node's accelerator tier (Vulkan/NEON/CPU AVX2 fallback badge); clusterd reports the same hardware through backendDriver/linkType instead.",
+    "+bridge /snapshot/tuningAdvice/items[]/patch": "Bridge tuning advice carries auto-tune config patches; clusterd advice is advisory-only and never patches load config.",
+    "+bridge /snapshot/vmLabProcesses[]/*": "The bridge supervises VM-lab worker processes (pid/port/isolation/measured link); clusterd's vm-lab endpoint is a status stub with an empty process list.",
+    "+rust /snapshot/plan/deviceListArg": "clusterd computes the llama.cpp -dev routing argument from its device-tier allocator; the bridge planner has no device-tier routing.",
+    "+rust /snapshot/plan/nodes[]/estimatedHandoffMs": "clusterd per-node placement telemetry (handoff cost); the bridge planner only reports the cluster-wide estimatedHandoffMs.",
+    "+rust /snapshot/plan/nodes[]/handoffCount": "clusterd per-node placement telemetry (layer handoff count); not modelled by the bridge planner.",
+    "+rust /snapshot/plan/nodes[]/placementScore": "clusterd per-node placement score from its placement pass; not modelled by the bridge planner.",
+    "+rust /snapshot/plan/nodes[]/ramBoostMb": "clusterd RAM-boost tiering telemetry; the bridge planner has no swap/RAM boost model.",
+    "+rust /snapshot/plan/nodes[]/ramBoostTier": "clusterd RAM-boost tier label; the bridge planner has no swap/RAM boost model.",
+    "+rust /snapshot/plan/nodes[]/secondaryCpuRpcAddr": "clusterd secondary CPU RPC endpoint for RAM-boosted nodes; the bridge planner has no secondary RPC concept.",
+    "+rust /snapshot/plan/tierAllocations": "clusterd emits per-GPU/CPU tier split allocations; the bridge planner has no tier allocator.",
+    "+rust /snapshot/tuningConfig/binaryPath": "clusterd launches the engine itself, so it exposes the llama-server binary override; the bridge never launches a binary.",
+    "+rust /snapshot/tuningConfig/reasoningMode": "clusterd engine launch knob for reasoning-mode flags; the bridge does not manage engine process flags."
+  }
+}

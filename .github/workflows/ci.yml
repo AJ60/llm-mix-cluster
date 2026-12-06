@@ -34,6 +34,11 @@ jobs:
       - name: Build clusterd for API harness tests
         run: cargo build --manifest-path silica-core/Cargo.toml
 
+      - name: Rust <-> Express DTO shape parity
+        env:
+          CLUSTER_SECRET: clusterd-default-hmac-key
+        run: python3 scripts/check_dto_parity.py
+
       - name: Prepare fake llama-server stub
         run: chmod +x scripts/fake_llama_server.py
 

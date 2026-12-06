@@ -231,6 +231,7 @@ export interface VmLabVerificationReport {
 export interface NodeNetworkAudit {
   nodeId: string;
   label: string;
+  role: 'Master' | 'Worker';
   ip: string;
   rpcPort: number;
   linkType: ClusterLinkType;
@@ -253,6 +254,7 @@ export interface NodeNetworkAudit {
 }
 
 export interface ClusterNetworkAuditReport {
+  hostIp: string;
   overallGrade: 'OPTIMAL' | 'GOOD' | 'DEGRADED' | 'CRITICAL';
   bottleneckNodeId: string | null;
   estimatedPipelineLatencyPenaltyPct: number;
@@ -650,7 +652,7 @@ export interface PlannedStarNode extends StarClusterNode {
   tuningFlags: string[];
   sharePct: number;
   pruned?: boolean;
-  pruneReason?: string;
+  pruneReason?: string | null;
   statusNote: string;
   placementScore?: number;
   handoffCount?: number;
@@ -920,6 +922,7 @@ export interface RuntimeClusterSnapshot {
   learnedProfile?: LearnedEmaProfile | null;
   tuningAdvice?: ClusterTuningAdvice | null;
   connectedWorkers?: ConnectedWorkerInfo[];
+  assignmentEpoch?: number;
   simulationConfig?: ClusterSimulationConfig;
   vmLabProcesses?: VmLabProcessInfo[];
   lastVmVerificationReport?: VmLabVerificationReport | null;
@@ -1114,6 +1117,9 @@ export interface HealthResponse {
   rpcProtocolVersion?: number;
   bootId?: string;
   timestamp: string;
+  engineRunning?: boolean;
+  draining?: boolean;
+  activeTurns?: number;
 }
 
 export interface ClusterBeaconResponse {
