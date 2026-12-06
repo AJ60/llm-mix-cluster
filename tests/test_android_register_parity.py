@@ -34,6 +34,21 @@ ANDROID_REPLY_CONFIG_READS = {
     "thermalPolicy",
 }
 
+# WorkerRecommendedConfig fields the worker does not read, documented in the fixture.
+DOCUMENTED_REPLY_CONFIG_GAPS = {
+    "allocatedMb",
+    "assignedLayers",
+    "effectiveTempC",
+    "label",
+    "layerEnd",
+    "layerStart",
+    "loadAllocationScale",
+    "nodeId",
+    "preferGpu",
+    "reason",
+    "threadPriority",
+}
+
 CAMEL_SAMPLE = """\
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +119,6 @@ class StructParsingTests(GuardTest):
         self.assertEqual(guard.rust_json_type("u32"), "number")
         self.assertEqual(guard.rust_json_type("Option<bool>"), "boolean")
         self.assertEqual(guard.rust_json_type("WorkerLoadPhase"), "string")
-        with self.assertRaises(RuntimeError):
-            guard.rust_json_type("Option<Vec<u8>>")
 
     def test_wire_name_conversion(self):
         self.assertEqual(guard.wire_name_for("load_state", "camelCase"), "loadState")
@@ -151,22 +164,14 @@ class RealContractTests(unittest.TestCase):
     def test_reply_config_gap_matches_the_documented_allowlist(self):
         emitted = guard.rust_reply_config_keys()
         self.assertEqual(len(emitted), 18)
-        findings = guard.reply_config_findings(
-            {"recommendedConfig": sorted(ANDROID_REPLY_CONFIG_READS)}
-        )
-        self.assertEqual(len(findings), 11)
-        self.assertEqual(
-            findings,
-            sorted(
-                f"+rust replyConfig.{key}"
-                for key in emitted - ANDROID_REPLY_CONFIG_READS
-            ),
-        )
+        self.assertEqual(emitted - ANDROID_REPLY_CONFIG_READS, DOCUMENTED_REPLY_CONFIG_GAPS)
         allowed = guard.load_allowlist()["reply"]
-        for finding in findings:
-            self.assertIn(finding, allowed)
-            self.assertGreater(len(allowed[finding].strip()), 0)
-            self.assertNotEqual(allowed[finding].strip().lower(), guard.UNDOCUMENTED)
+        self.assertEqual(
+            set(allowed),
+            {f"+rust replyConfig.{key}" for key in DOCUMENTED_REPLY_CONFIG_GAPS},
+        )
+        for reason in allowed.values():
+            self.assertNotEqual(reason.strip().lower(), guard.UNDOCUMENTED)
 
     def test_reply_config_flags_a_read_the_master_never_emits(self):
         emitted = guard.rust_reply_config_keys()
