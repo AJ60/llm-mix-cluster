@@ -146,6 +146,15 @@ jobs:
           "$SDK_DIR/bin/glslc" --version
           test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
 
+      # Robolectric downloads its android-all runtime into ~/.m2 on first use;
+      # Maven Central fetches from runners are occasionally throttled, so warm it
+      # from the cache instead of relying on every run's download.
+      - name: Cache Robolectric android-all runtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-android-all-14-robolectric-10818077-i7
+
       - name: Compile Android Debug Kotlin sources
         run: chmod +x ./gradlew && ./gradlew :app:compileDebugKotlin
 
@@ -159,6 +168,11 @@ jobs:
           set +e
           ./gradlew :app:testDebugUnitTest --continue 2>&1 | tee "$RUNNER_TEMP/android-unit.log"
           status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ] && grep -q 'Failed to fetch maven artifact' "$RUNNER_TEMP/android-unit.log"; then
+            echo 'Robolectric runtime fetch failed on the runner; retrying once'
+            ./gradlew :app:testDebugUnitTest --continue 2>&1 | tee "$RUNNER_TEMP/android-unit.log"
+            status=${PIPESTATUS[0]}
+          fi
           python3 - "$RUNNER_TEMP/android-unit.log" <<'PY' | head -10
           import glob, sys, xml.etree.ElementTree as ET
           reported = False
