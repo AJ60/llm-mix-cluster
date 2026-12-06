@@ -651,7 +651,12 @@ mod tests {
     #[test]
     fn worker_configs_pin_the_recommended_config_contract() {
         let card = sample_card();
-        let advice = analyze(&plan_with_android_worker(), &card, &ModelLoadConfig::default(), &[]);
+        let advice = analyze(
+            &plan_with_android_worker(),
+            &card,
+            &ModelLoadConfig::default(),
+            &[],
+        );
         let config = advice
             .get("workerConfigs")
             .and_then(|configs| configs.get("phone"))

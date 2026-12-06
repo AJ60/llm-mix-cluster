@@ -2156,18 +2156,14 @@ fn plan_to_ui(
         .count();
     let wifi_24ghz_rescue_active = plan.nodes.iter().any(|n| {
         !n.is_master
-            && n
-                .prune_reason
+            && n.prune_reason
                 .as_deref()
                 .is_some_and(|reason| reason.contains("2.4 GHz") && reason.contains("Rescue"))
     });
-    let master_only_nodes: Vec<LiveNodeInput> = nodes
-        .iter()
-        .filter(|n| n.is_master)
-        .cloned()
-        .collect();
-    let master_only_pool_mb = compute_cluster_plan(card, &master_only_nodes, cfg, learned)
-        .total_safe_pool_mb;
+    let master_only_nodes: Vec<LiveNodeInput> =
+        nodes.iter().filter(|n| n.is_master).cloned().collect();
+    let master_only_pool_mb =
+        compute_cluster_plan(card, &master_only_nodes, cfg, learned).total_safe_pool_mb;
     let master_only_coverage_pct = if plan.total_model_need_mb > 0.0 {
         ((master_only_pool_mb / plan.total_model_need_mb) * 100.0)
             .round()
@@ -2691,11 +2687,14 @@ async fn build_snapshot(state: &AppState) -> serde_json::Value {
     let hw = cached_hardware(state).await;
     // The bridge serialises unset optional paths as ""; mirror that so the shared
     // UI DTO keeps one string type for every path field.
-    let mut tuning_cfg_json =
-        serde_json::to_value(&cfg).unwrap_or_else(|_| serde_json::json!({}));
+    let mut tuning_cfg_json = serde_json::to_value(&cfg).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = tuning_cfg_json.as_object_mut() {
         for key in ["draftModelPath", "mmprojPath"] {
-            if obj.get(key).map(serde_json::Value::is_null).unwrap_or(false) {
+            if obj
+                .get(key)
+                .map(serde_json::Value::is_null)
+                .unwrap_or(false)
+            {
                 obj.insert(key.to_string(), serde_json::json!(""));
             }
         }
