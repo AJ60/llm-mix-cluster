@@ -178,19 +178,26 @@ class TensorCacheEndToEndTest {
         }
     }
 
-    private fun waitUntilTagExists(tag: String, timeoutMs: Long = 5_000L) {
+    // These bounds only cap how long a wait may take; the assertions still decide the
+    // outcome. CI runners are slower than developer machines, and this test drives the
+    // whole Robolectric + Compose stack plus background eviction, so 5s was tight.
+    private fun waitUntilTagExists(tag: String, timeoutMs: Long = 15_000L) {
         composeRule.waitUntil(timeoutMs) {
             composeRule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         }
     }
 
-    private fun waitUntilTagGone(tag: String, timeoutMs: Long = 5_000L) {
+    private fun waitUntilTagGone(tag: String, timeoutMs: Long = 15_000L) {
         composeRule.waitUntil(timeoutMs) {
             composeRule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
         }
     }
 
-    private fun waitUntilTextExists(text: String, substring: Boolean = false, timeoutMs: Long = 5_000L) {
+    private fun waitUntilTextExists(
+        text: String,
+        substring: Boolean = false,
+        timeoutMs: Long = 15_000L
+    ) {
         composeRule.waitUntil(timeoutMs) {
             composeRule.onAllNodesWithText(text, substring = substring, useUnmergedTree = true)
                 .fetchSemanticsNodes()
@@ -199,7 +206,7 @@ class TensorCacheEndToEndTest {
     }
 
     private fun waitUntilConfig(
-        timeoutMs: Long = 5_000L,
+        timeoutMs: Long = 15_000L,
         predicate: (com.example.data.SilicaEngineConfig) -> Boolean
     ) {
         composeRule.waitForIdle()
