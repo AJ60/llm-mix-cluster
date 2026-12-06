@@ -3748,11 +3748,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 if (respBody.isNotBlank()) {
                                     runCatching {
                                         val json = org.json.JSONObject(respBody)
-                                        val assignmentEpoch = json.optLong("assignmentEpoch", -1L)
-                                        val assignedLayers = json.optInt("assignedLayers", -1)
-                                        val layerStart = json.optInt("layerStart", -1)
-                                        val layerEnd = json.optInt("layerEnd", -1)
-                                        val allocatedMb = json.optLong("allocatedMb", 0L)
+                                        val assignmentEpoch = json.optLong(AndroidRegisterReplyContract.ASSIGNMENT_EPOCH, -1L)
+                                        val assignedLayers = json.optInt(AndroidRegisterReplyContract.ASSIGNED_LAYERS, -1)
+                                        val layerStart = json.optInt(AndroidRegisterReplyContract.LAYER_START, -1)
+                                        val layerEnd = json.optInt(AndroidRegisterReplyContract.LAYER_END, -1)
+                                        val allocatedMb = json.optLong(AndroidRegisterReplyContract.ALLOCATED_MB, 0L)
                                         val epochChanged = assignmentEpoch < 0L || assignmentEpoch != lastAppliedAssignmentEpoch
                                         if (assignedLayers >= 0 && epochChanged) {
                                             syncAssignedLayersFromMaster(
@@ -3774,18 +3774,18 @@ class RpcService : Service(), ComponentCallbacks2 {
                                             )
                                             TensorCacheManager.writeResidencyManifest(applicationContext, lastResidency!!)
                                         }
-                                        val recCfg = json.optJSONObject("recommendedConfig")
+                                        val recCfg = json.optJSONObject(AndroidRegisterReplyContract.RECOMMENDED_CONFIG)
                                         // Master advice is re-applied only when the assignment epoch
                                         // advances; otherwise a noisy advice delta can restart the RPC
                                         // process mid-session and break the worker's registered port.
                                         if (recCfg != null && epochChanged) {
-                                            val recThreads = recCfg.optInt("recommendedThreads", 0)
-                                            val recRamPct = recCfg.optInt("recommendedSafeRamPct", 0)
-                                            val recCtx = recCfg.optInt("recommendedContextTokens", 0)
-                                            val concurrencyCapped = recCfg.optBoolean("concurrencyCapped", false)
-                                            val concurrencyCap = recCfg.optInt("concurrencyCap", 0)
-                                            val adaptiveLoadFactor = recCfg.optDouble("adaptiveLoadFactor", 1.0).toFloat().coerceIn(0.0f, 1.0f)
-                                            val thermalPolicy = recCfg.optString("thermalPolicy", "performance")
+                                            val recThreads = recCfg.optInt(AndroidRegisterReplyContract.RECOMMENDED_THREADS, 0)
+                                            val recRamPct = recCfg.optInt(AndroidRegisterReplyContract.RECOMMENDED_SAFE_RAM_PCT, 0)
+                                            val recCtx = recCfg.optInt(AndroidRegisterReplyContract.RECOMMENDED_CONTEXT_TOKENS, 0)
+                                            val concurrencyCapped = recCfg.optBoolean(AndroidRegisterReplyContract.CONCURRENCY_CAPPED, false)
+                                            val concurrencyCap = recCfg.optInt(AndroidRegisterReplyContract.CONCURRENCY_CAP, 0)
+                                            val adaptiveLoadFactor = recCfg.optDouble(AndroidRegisterReplyContract.ADAPTIVE_LOAD_FACTOR, 1.0).toFloat().coerceIn(0.0f, 1.0f)
+                                            val thermalPolicy = recCfg.optString(AndroidRegisterReplyContract.THERMAL_POLICY, "performance")
                                             val curState = _telemetry.value
                                             val safePct = if (recRamPct in 25..50) recRamPct else (curState.safeRamPercentOverride.takeIf { it in 25..50 } ?: 50)
                                             val masterCapThreads = when {

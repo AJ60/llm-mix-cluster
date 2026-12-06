@@ -1,6 +1,48 @@
 package com.example.service
 
 /**
+ * Keys the worker reads back out of the `POST /api/cluster/nodes/register` reply.
+ *
+ * Used by the parse path in `RpcService` and exported by
+ * `AndroidRegisterPayloadTest` so `scripts/check_android_register_parity.py` can
+ * prove the master still emits every key the worker consumes.
+ */
+internal object AndroidRegisterReplyContract {
+    const val ASSIGNMENT_EPOCH = "assignmentEpoch"
+    const val ASSIGNED_LAYERS = "assignedLayers"
+    const val LAYER_START = "layerStart"
+    const val LAYER_END = "layerEnd"
+    const val ALLOCATED_MB = "allocatedMb"
+    const val RECOMMENDED_CONFIG = "recommendedConfig"
+    const val RECOMMENDED_THREADS = "recommendedThreads"
+    const val RECOMMENDED_SAFE_RAM_PCT = "recommendedSafeRamPct"
+    const val RECOMMENDED_CONTEXT_TOKENS = "recommendedContextTokens"
+    const val CONCURRENCY_CAPPED = "concurrencyCapped"
+    const val CONCURRENCY_CAP = "concurrencyCap"
+    const val ADAPTIVE_LOAD_FACTOR = "adaptiveLoadFactor"
+    const val THERMAL_POLICY = "thermalPolicy"
+
+    val topLevelKeys: List<String> = listOf(
+        ASSIGNMENT_EPOCH,
+        ASSIGNED_LAYERS,
+        LAYER_START,
+        LAYER_END,
+        ALLOCATED_MB,
+        RECOMMENDED_CONFIG
+    )
+
+    val recommendedConfigKeys: List<String> = listOf(
+        RECOMMENDED_THREADS,
+        RECOMMENDED_SAFE_RAM_PCT,
+        RECOMMENDED_CONTEXT_TOKENS,
+        CONCURRENCY_CAPPED,
+        CONCURRENCY_CAP,
+        ADAPTIVE_LOAD_FACTOR,
+        THERMAL_POLICY
+    )
+}
+
+/**
  * Wire DTO emitted by the Android worker on `POST /api/cluster/nodes/register`.
  *
  * Extracted from `RpcService.notifyMasterViaUdpOrHttp` so the exact set of keys the
