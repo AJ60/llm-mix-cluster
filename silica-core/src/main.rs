@@ -2187,6 +2187,7 @@ fn plan_to_ui(
         "deviceListArg": plan.device_list_arg,
         "tierAllocations": plan.tier_allocations,
         "cliArgs": plan.cli_args,
+        "recommendedUbatchSize": plan.cli_args.windows(2).find(|pair| pair[0] == "-ub").and_then(|pair| pair[1].parse::<u32>().ok()).unwrap_or(256),
     })
 }
 
@@ -3735,15 +3736,7 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
         .iter()
         .max_by(|a, b| a.estimated_handoff_ms.total_cmp(&b.estimated_handoff_ms))
         .map(|n| n.node_id.clone());
-    let recommended_ubatch = plan["cliArgs"]
-        .as_array()
-        .and_then(|args| {
-            args.windows(2)
-                .find(|pair| pair[0].as_str() == Some("-ub"))
-                .and_then(|pair| pair[1].as_str())
-                .and_then(|value| value.parse::<u32>().ok())
-        })
-        .unwrap_or(256);
+    let recommended_ubatch = plan["recommendedUbatchSize"].as_u64().unwrap_or(256) as u32;
     let node_rows: Vec<serde_json::Value> = nodes
         .iter()
         .map(|n| {
@@ -3783,7 +3776,6 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
                 "linkType": n.link_type,
                 "rttP50Ms": rtt_p50,
                 "rttP95Ms": n.rtt_p95_ms,
-                "rttMs": n.rtt_p95_ms,
                 "jitterMs": jitter,
                 "bandwidthMbps": n.bandwidth_mbps,
                 "pktLossPct": n.pkt_loss_pct,
@@ -3797,7 +3789,6 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
                 "keepAliveIntervalSec": 15,
                 "linkGrade": link_grade,
                 "recommendation": recommendation,
-                "status": if n.pruned { "pruned" } else { "online" }
             })
         })
         .collect();
@@ -3813,7 +3804,7 @@ async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRespon
         "summary": {
             "totalNodes": node_rows.len(),
             "clusterRating": overall_grade,
-            "avgRttMs": (avg_rtt * 10.0).round() / 10.0
+            "avgRttMs": round2(avg_rtt)
         },
         "nodes": node_rows
     }))
