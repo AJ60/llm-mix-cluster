@@ -536,9 +536,26 @@ class ClusterVmTestHarness:
                     pass
             try:
                 http_json(self.master_url, "/api/cluster/state", {"upstreamBaseUrl": ""}, method="POST")
-                http_json(self.master_url, "/api/models/activate", {"modelId": "small-1.5b"}, method="POST")
             except Exception:
                 pass
+            # `modelId` is a legacy bridge-only preset id; both backends activate a
+            # GGUF file path, so reset with a real (synthetic) small model file.
+            reset_path = (
+                Path(tempfile.gettempdir()) / f"silica-teardown-small-1.5b-{os.getpid()}.gguf"
+            )
+            reset_path.write_bytes(
+                build_synthetic_gguf_v3(
+                    "qwen2", "Qwen2.5-1.5B-Instruct", 28, context_length=8192
+                )
+            )
+            try:
+                st, res = http_json(
+                    self.master_url, "/api/models/activate", {"model": str(reset_path)}, method="POST"
+                )
+            finally:
+                reset_path.unlink(missing_ok=True)
+            if st != 200 or not res.get("ok"):
+                raise RuntimeError(f"Teardown failed to reset active model: HTTP {st}: {res}")
 
         if self._tmp_models_dir:
             shutil.rmtree(self._tmp_models_dir, ignore_errors=True)

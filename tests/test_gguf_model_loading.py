@@ -134,22 +134,32 @@ class TestGgufModelLoading(unittest.TestCase):
         )
         self.assertEqual(st, 200)
 
+        # `?wait=true` runs validation and the engine spawn synchronously. When no
+        # llama-server binary is installed clusterd honestly returns 503 (instead of
+        # acknowledging a background job), but the computed plan is still exposed.
         st, reloaded = http_json(
             self.harness.master_url,
-            "/api/engine/reload",
+            "/api/engine/reload?wait=true",
             {"model": inspected["model"]},
             method="POST",
         )
-        self.assertEqual(st, 200)
-        self.assertTrue(reloaded.get("ok"))
+        self.assertIn(st, (200, 503))
+        if st == 200:
+            self.assertTrue(reloaded.get("ok"))
 
-        cli_args = reloaded["cliArgs"]
+        plan = reloaded["snapshot"]["plan"]
+        cli_args = plan["cliArgs"]
         self.assertIn("--mmproj", cli_args)
         self.assertIn("--jinja", cli_args)
         self.assertIn("--kv-unified", cli_args)
-        self.assertIn("--tensor-split", cli_args)
+        # The bridge shards across every RPC device with --tensor-split; clusterd
+        # instead pins the chosen device with explicit layer placement (-ngl/-dev).
+        if "--tensor-split" in cli_args:
+            self.assertIn("--rpc", cli_args)
+        else:
+            self.assertIn("-ngl", cli_args)
+            self.assertIn("-dev", cli_args)
 
-        plan = reloaded["snapshot"]["plan"]
         self.assertAlmostEqual(sum(plan["tensorSplit"]), 100.0, delta=0.1)
 
         total_layers = 0

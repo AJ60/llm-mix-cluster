@@ -599,6 +599,15 @@ async fn inspect_gguf_handler(
             Json(serde_json::json!({ "error": "Only .gguf model files are supported" })),
         );
     }
+    if !path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Could not read GGUF file at \"{}\".", req.path),
+            })),
+        );
+    }
     let (default_ctx, default_kvq) = inspect_context(&state).await;
     let ctx = req.context_length.unwrap_or(default_ctx);
     let kvq = req.kv_cache_quant.as_ref().unwrap_or(&default_kvq).clone();
@@ -1893,6 +1902,7 @@ fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
         "activeParamsB": card.active_params_b,
         "headCount": card.head_count,
         "headCountKv": card.head_count_kv,
+        "expertCount": card.expert_count,
         "vocabHash": card.vocab_hash,
         "isLocal": true,
         "localPath": card.path,
@@ -3615,15 +3625,22 @@ async fn failover_config_handler(
 }
 
 async fn network_audit_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let nodes = state.registry.active_verified_workers().await;
-    let avg_rtt = if nodes.is_empty() {
+    // Mirror the TS ClusterNetworkAuditReport: the master is a node too, so the
+    // report and `summary.totalNodes` cover the whole plan (master + workers).
+    let nodes = collect_nodes(&state).await;
+    let workers: Vec<_> = nodes.iter().filter(|n| !n.is_master).collect();
+    let avg_rtt = if workers.is_empty() {
         0.0
     } else {
-        nodes.iter().map(|n| n.rtt_p95_ms).sum::<f64>() / nodes.len() as f64
+        workers.iter().map(|n| n.rtt_p95_ms).sum::<f64>() / workers.len() as f64
     };
     Json(serde_json::json!({
         "hostIp": "127.0.0.1",
-        "summary": { "clusterRating": "healthy", "avgRttMs": (avg_rtt * 10.0).round() / 10.0 },
+        "summary": {
+            "totalNodes": nodes.len(),
+            "clusterRating": "healthy",
+            "avgRttMs": (avg_rtt * 10.0).round() / 10.0
+        },
         "nodes": nodes.iter().map(|n| serde_json::json!({
             "nodeId": n.node_id, "label": n.label, "ip": n.ip,
             "linkType": format!("{:?}", n.transport), "rttMs": n.rtt_p95_ms,

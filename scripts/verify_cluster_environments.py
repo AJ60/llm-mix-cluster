@@ -268,27 +268,14 @@ def build_synthetic_gguf(arch: str, name: str, blocks: int, experts: int, pad_by
     return b"".join(parts)
 
 
-def activate_model_compat(base_url: str, model_id: str, gguf_path: str):
-    """Activates a model across both `server.ts` (preset modelId) and canonical Rust `clusterd` (file path)."""
-    st, res = http_json(
+def activate_model_compat(base_url: str, gguf_path: str):
+    """Activates a GGUF file path on both `server.ts` and canonical Rust `clusterd`."""
+    return http_json(
         base_url,
         "/api/models/activate",
-        {"modelId": model_id},
+        {"model": gguf_path},
         method="POST",
     )
-    if st != 200 or not res.get("ok"):
-        st, res = http_json(
-            base_url,
-            "/api/models/activate",
-            {
-                "model": gguf_path,
-                "modelPath": gguf_path,
-                "filePath": gguf_path,
-                "path": gguf_path,
-            },
-            method="POST",
-        )
-    return st, res
 
 
 def spawn_isolated_vm(vm_name: str, python_code: str, args: list[str], use_unshare: bool):
@@ -609,7 +596,7 @@ def run_suite(base_url: str, hold_seconds: float):
         # Stage 3: Heterogeneous 4-Node Multi-VM Auto-Sharding (`Qwen3-30B-A3B MoE`)
         # ------------------------------------------------------------------
         print("\n[Stage 3/9] Multi-VM Auto-Sharding & Mathematical Invariants (Ethernet + USB + Wi-Fi 5)")
-        st, act = activate_model_compat(base_url, "moe-30b", moe_30b_gguf)
+        st, act = activate_model_compat(base_url, moe_30b_gguf)
         assert st == 200 and act.get("ok") is True, f"Model activate failed: {st} {act}"
         plan = act["snapshot"]["plan"]
         nodes = plan["nodes"]
@@ -653,7 +640,7 @@ def run_suite(base_url: str, hold_seconds: float):
         # Stage 4: Real-World Wi-Fi 5 Jitter / Latency Spike Dynamic Auto-Pruning
         # ------------------------------------------------------------------
         print("\n[Stage 4/9] Real-World Wi-Fi 5 Jitter / Latency Spike (48ms RTT, 2.5% loss) Auto-Pruning")
-        st, small_act = activate_model_compat(base_url, "small-1.5b", small_15b_gguf)
+        st, small_act = activate_model_compat(base_url, small_15b_gguf)
         assert st == 200 and small_act.get("ok") is True
 
         degraded_wifi = {k: v for k, v in vm_specs[2].items() if k not in ("flags", "rogue")}
@@ -682,7 +669,7 @@ def run_suite(base_url: str, hold_seconds: float):
         recovered_wifi = {k: v for k, v in vm_specs[2].items() if k not in ("flags", "rogue")}
         st, rec_res = http_json(base_url, "/api/cluster/nodes/register", recovered_wifi, method="POST")
         assert st == 200 and rec_res.get("ok") is True
-        st, act = activate_model_compat(base_url, "moe-30b", moe_30b_gguf)
+        st, act = activate_model_compat(base_url, moe_30b_gguf)
         assert st == 200 and act.get("ok") is True
 
         if hold_seconds > 0:
@@ -808,7 +795,7 @@ def run_suite(base_url: str, hold_seconds: float):
 
         http_json(base_url, "/api/engine/stop", {}, method="POST")
         http_json(base_url, "/api/cluster/state", {"upstreamBaseUrl": ""}, method="POST")
-        activate_model_compat(base_url, "small-1.5b", small_15b_gguf)
+        activate_model_compat(base_url, small_15b_gguf)
 
         st, final_state = http_json(base_url, "/api/cluster/state")
         vm_nodes_remaining = [n for n in final_state["plan"]["nodes"] if n["nodeId"].startswith("vm-")]

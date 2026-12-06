@@ -70,18 +70,21 @@ class TestClusterNodeEndToEnd(unittest.TestCase):
         )
         self.assertEqual(st, 200)
 
+        # `?wait=true` makes clusterd validate and spawn synchronously. A host without
+        # a llama-server binary gets an honest 503, but still receives the computed plan.
         st, reload_res = http_json(
             self.harness.master_url,
-            "/api/engine/reload",
+            "/api/engine/reload?wait=true",
             {"model": inspect_res["model"]},
             method="POST",
         )
-        self.assertEqual(st, 200)
+        self.assertIn(st, (200, 503))
         plan = reload_res["snapshot"]["plan"]
+        cli_args = plan["cliArgs"]
         self.assertGreaterEqual(len(plan["nodes"]), 3)
         self.assertAlmostEqual(sum(plan["tensorSplit"]), 100.0, delta=0.1)
-        self.assertIn("--mmproj", reload_res["cliArgs"])
-        self.assertIn("--kv-unified", reload_res["cliArgs"])
+        self.assertIn("--mmproj", cli_args)
+        self.assertIn("--kv-unified", cli_args)
 
     def test_02_ssrf_guard_blocks_internal_vm_subnet_and_metadata(self):
         for internal_url in (

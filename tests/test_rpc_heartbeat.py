@@ -12,6 +12,7 @@ import unittest
 
 from cluster_test_lib import (
     ClusterVmTestHarness,
+    build_synthetic_gguf_v3,
     compute_cluster_auth_token,
     decode_v11_reply,
     encode_v10_request,
@@ -102,9 +103,14 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         self.assertFalse(rogue_resp.get("ok"))
 
     def test_05_heartbeat_updates_thermal_shedding_and_network_audit(self):
-        # Activate 30B MoE so workers hold real layers before thermal spike
+        # Activate a real 30B MoE GGUF so workers hold real layers before the
+        # thermal spike. clusterd resolves `model` as a file path (or preset name).
+        model_path = self.harness.models_dir / "thermal-shed-moe-30b.gguf"
+        model_path.write_bytes(
+            build_synthetic_gguf_v3("qwen3moe", "Thermal-Shed-MoE-30B", 48, experts=128)
+        )
         st, _ = http_json(
-            self.harness.master_url, "/api/models/activate", {"modelId": "moe-30b"}, method="POST"
+            self.harness.master_url, "/api/models/activate", {"model": str(model_path)}, method="POST"
         )
         self.assertEqual(st, 200)
 
