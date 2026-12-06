@@ -381,10 +381,10 @@ def collect(port, secret, worker_port, variants, reply_reads):
         stop(rust)
 
     findings = {"register": request_findings(variants, rust_request_fields())}
-    reply = {"request": [], "reply": []}
+    reply = []
     for variant, body in sorted(replies.items()):
-        reply["reply"].extend(reply_findings(body, reply_reads))
-    findings["reply"] = reply["reply"]
+        reply.extend(reply_findings(body, reply_reads))
+    findings["reply"] = reply
     return findings
 
 
