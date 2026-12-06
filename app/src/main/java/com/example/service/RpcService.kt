@@ -3603,132 +3603,114 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
                 val cacheStats = TensorCacheManager.getStats(applicationContext, enabled = true)
 
-                val jsonPayload = org.json.JSONObject().apply {
-                    put("id", buildDeviceWorkerId())
-                    put("label", "${curTel.deviceModel.trim()} · ${shortIdentityTag()}")
-                    put("platform", "Android")
-                    put("osType", "android")
-                    put("addr", "$lanAdvertiseIp:$activePort")
-                    put("ip", lanAdvertiseIp)
-                    put("rpcPort", activePort)
-                    put("totalRamMb", curTel.totalRamMb)
-                    put("availableRamMb", curTel.availableRamMb)
-                    put("safeCapMb", curTel.safeCapMb)
-                    val reportedThreads = if (curTel.thermalThrottleThreads > 0) curTel.thermalThrottleThreads else curTel.bigCoreCount
-                    put("bigCores", curTel.bigCoreCount)
-                    put("targetThreads", reportedThreads)
-                    val reportedTempC = max(curTel.temperatureCelsius, curTel.internalHeatCelsius).toDouble()
-                    put("tempC", reportedTempC)
-                    put("batteryTempC", curTel.temperatureCelsius.toDouble())
-                    put("internalTempC", curTel.internalHeatCelsius.toDouble())
-                    put("tempSlopeCPerMin", curTel.tempSlopeCPerMin.toDouble())
-                    put("thermalHeadroom", if (curTel.thermalHeadroom.isNaN()) 0.25 else curTel.thermalHeadroom.toDouble())
-                    put("thermalStatusLabel", curTel.thermalStatusLabel)
-                    put("thermalPressureScore", curTel.thermalPressureScore.toDouble())
-                    put("ramPressureScore", curTel.ramPressureScore.toDouble())
-                    put("thermalSensorSource", curTel.thermalSensorSource)
-                    put("thermalTier", curTel.thermalScalingTier.policyCode)
-                    put("loadAllocationScale", curTel.loadAllocationScale.toDouble())
-                    put("recommendedContextTokens", curTel.targetContextTokens)
-                    put("threadNicePriority", curTel.threadNicePriority)
-                    put("shedLayers", curTel.shouldShedLayers || curTel.thermalScalingTier == ThermalScalingTier.THROTTLE_HOT || curTel.thermalScalingTier == ThermalScalingTier.SHED_LAYERS_CRITICAL)
-                    put("layersShedCount", curTel.layersShedCount)
-                    val vkReady = curTel.vulkanProbePassed &&
-                        curTel.hasVulkan16BitStorage &&
-                        !curTel.legacyHardwareMode &&
-                        !curTel.vulkanFallbackActive &&
-                        curTel.thermalScalingTier != ThermalScalingTier.THROTTLE_HOT &&
-                        curTel.thermalScalingTier != ThermalScalingTier.SHED_LAYERS_CRITICAL
-                    if (measuredMemBwGbps <= 0.0) {
-                        measuredMemBwGbps = HardwareProbe.measureMemoryBandwidthGbps()
-                    }
-                    val computeScale = curTel.calibration.performanceScore
-                        .coerceIn(10, 100)
-                        .toDouble() / 100.0
-                    put("computeTflops", computeScale * if (vkReady) 8.0 else 3.0)
-                    put("memBwGbps", measuredMemBwGbps)
-                    put("calibrationScore", curTel.calibration.performanceScore)
-                    val storageStats = StatFs(applicationContext.filesDir.path)
-                    put("storageTotalMb", storageStats.totalBytes / (1024L * 1024L))
-                    put("storageFreeMb", storageStats.availableBytes / (1024L * 1024L))
-                    put("cpuUsagePct", HardwareProbe.readCpuUsagePct())
-                    put("gpuUsagePct", 0.0)
-                    put(
-                        "backendType",
-                        if (vkReady) "Vulkan0 (${curTel.activeBackend.label})"
-                        else curTel.activeBackend.label
-                    )
-                    put("vramTotalMb", if (vkReady) curTel.totalRamMb.toDouble() else 0.0)
-                    put("vramFreeMb", if (vkReady) curTel.availableRamMb.toDouble() else 0.0)
-                    put("linkType", if (isUsb || lanAdvertiseIp == "127.0.0.1") "USB-C Tunnel" else "Wi-Fi LAN")
-                    val nativeRpcOpcodeReady = isNativeRpcRunning &&
-                        BuildConfig.SILICA_GGML_RPC &&
-                        ggmlRpcOpcodeReady &&
-                        !forceEmbeddedRpc
-                    put("nativeRpcReady", nativeRpcOpcodeReady)
-                    put("ggmlRpcOpcodeReady", if (nativeRpcOpcodeReady) true else false)
-                    if (nativeRpcOpcodeReady && ggmlRpcPort in 1..65535) {
-                        put("ggmlRpcPort", ggmlRpcPort)
-                    }
-                    put("swapTotalMb", curTel.swapTotalMb.toDouble())
-                    put("swapFreeMb", curTel.swapFreeMb.toDouble())
-                    put("ramBoostBonusMb", if (curTel.ramBoostEnabled) curTel.ramBoostBonusMb.toDouble() else 0.0)
-                    put("ramBoostEnabled", curTel.ramBoostEnabled)
-                    put("ramBoostTier", curTel.ramBoostTier)
-                    val secCpuReady = !isUsb && lanAdvertiseIp != "127.0.0.1" &&
-                        secondaryCpuProcess?.isAlive == true &&
-                        secondaryCpuGgmlPort in 1..65535 &&
-                        File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$secondaryCpuGgmlPort").exists()
-                    if (secCpuReady) {
-                        put("secondaryCpuRpcPort", secondaryCpuGgmlPort)
-                        put("secondaryCpuSafeCapMb", secondaryCpuSafeCapMb.toDouble())
-                    }
-                    put("vulkanSupported", vkReady)
-                    put("vulkan16BitStorage", vkReady)
-                    put("vulkanApiVersion", curTel.vulkanApiVersion)
-                    put("activeBackend", curTel.activeBackend.label)
-                    put("allowHttpRegistration", true)
-                    put("cachedBytes", cacheStats.cachedBytes)
-                    put("cachedShards", cacheStats.layerCount)
-                    put("cacheHits", cacheStats.hitCount)
-                    put("cacheStatus", cacheStats.statusLabel)
-                    put("assignmentEpochAck", lastAppliedAssignmentEpoch)
-                    put("cacheCapability", if (nativeRpcOpcodeReady) "resident_rpc" else "manifest_only")
-                    val ctrlPort = if (controlServerSocket != null && controlServerSocket?.isClosed == false) {
-                        effectiveControlPort()
-                    } else {
-                        0
-                    }
-                    if (ctrlPort in 1..65535) {
-                        put("controlPort", ctrlPort)
-                    }
-                    val diskMb = cacheStats.cachedBytes / (1024.0 * 1024.0)
-                    val curLs = WorkerLoadController.recordDiskManifest(
-                        modelId = lastResidency?.modelHash ?: "",
-                        layerStart = lastResidency?.layerStart ?: -1,
-                        layerEnd = lastResidency?.layerEnd ?: -1,
-                        diskCacheMb = diskMb,
-                        nativeRpcReady = nativeRpcOpcodeReady
-                    )
-                    syncWorkerVerificationTelemetry(curLs)
-                    put("workerLoadPhase", curLs.phase)
-                    put(
-                        "verificationStatus",
-                        curLs.verificationStatus ?: if (curLs.phase == "ready" && curLs.residentLayersVerified) {
-                            "verified"
-                        } else if (curLs.phase == "failed") {
-                            "failed"
-                        } else {
-                            "unverified"
-                        }
-                    )
-                    put("loadState", WorkerLoadController.toJson(curLs))
-                    lastResidency?.let { residency ->
-                        put("cachedLayerStart", residency.layerStart)
-                        put("cachedLayerEnd", residency.layerEnd)
-                        put("cachedLayersAllPresent", residency.allCached)
-                    }
+                val vkReady = curTel.vulkanProbePassed &&
+                    curTel.hasVulkan16BitStorage &&
+                    !curTel.legacyHardwareMode &&
+                    !curTel.vulkanFallbackActive &&
+                    curTel.thermalScalingTier != ThermalScalingTier.THROTTLE_HOT &&
+                    curTel.thermalScalingTier != ThermalScalingTier.SHED_LAYERS_CRITICAL
+                if (measuredMemBwGbps <= 0.0) {
+                    measuredMemBwGbps = HardwareProbe.measureMemoryBandwidthGbps()
                 }
+                val computeScale = curTel.calibration.performanceScore
+                    .coerceIn(10, 100)
+                    .toDouble() / 100.0
+                val storageStats = StatFs(applicationContext.filesDir.path)
+                val nativeRpcOpcodeReady = isNativeRpcRunning &&
+                    BuildConfig.SILICA_GGML_RPC &&
+                    ggmlRpcOpcodeReady &&
+                    !forceEmbeddedRpc
+                val secCpuReady = !isUsb && lanAdvertiseIp != "127.0.0.1" &&
+                    secondaryCpuProcess?.isAlive == true &&
+                    secondaryCpuGgmlPort in 1..65535 &&
+                    File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$secondaryCpuGgmlPort").exists()
+                val ctrlPort = if (controlServerSocket != null && controlServerSocket?.isClosed == false) {
+                    effectiveControlPort()
+                } else {
+                    0
+                }
+                val diskMb = cacheStats.cachedBytes / (1024.0 * 1024.0)
+                val curLs = WorkerLoadController.recordDiskManifest(
+                    modelId = lastResidency?.modelHash ?: "",
+                    layerStart = lastResidency?.layerStart ?: -1,
+                    layerEnd = lastResidency?.layerEnd ?: -1,
+                    diskCacheMb = diskMb,
+                    nativeRpcReady = nativeRpcOpcodeReady
+                )
+                syncWorkerVerificationTelemetry(curLs)
+                val verificationStatus = curLs.verificationStatus ?: if (curLs.phase == "ready" && curLs.residentLayersVerified) {
+                    "verified"
+                } else if (curLs.phase == "failed") {
+                    "failed"
+                } else {
+                    "unverified"
+                }
+                val jsonPayload = org.json.JSONObject(
+                    AndroidRegisterPayloadInputs(
+                        workerId = buildDeviceWorkerId(),
+                        label = "${curTel.deviceModel.trim()} · ${shortIdentityTag()}",
+                        ip = lanAdvertiseIp,
+                        rpcPort = activePort,
+                        linkType = if (isUsb || lanAdvertiseIp == "127.0.0.1") "USB-C Tunnel" else "Wi-Fi LAN",
+                        totalRamMb = curTel.totalRamMb,
+                        availableRamMb = curTel.availableRamMb,
+                        safeCapMb = curTel.safeCapMb,
+                        bigCores = curTel.bigCoreCount,
+                        targetThreads = if (curTel.thermalThrottleThreads > 0) curTel.thermalThrottleThreads else curTel.bigCoreCount,
+                        tempC = max(curTel.temperatureCelsius, curTel.internalHeatCelsius).toDouble(),
+                        batteryTempC = curTel.temperatureCelsius.toDouble(),
+                        internalTempC = curTel.internalHeatCelsius.toDouble(),
+                        tempSlopeCPerMin = curTel.tempSlopeCPerMin.toDouble(),
+                        thermalHeadroom = if (curTel.thermalHeadroom.isNaN()) 0.25 else curTel.thermalHeadroom.toDouble(),
+                        thermalStatusLabel = curTel.thermalStatusLabel,
+                        thermalPressureScore = curTel.thermalPressureScore.toDouble(),
+                        ramPressureScore = curTel.ramPressureScore.toDouble(),
+                        thermalSensorSource = curTel.thermalSensorSource,
+                        thermalTier = curTel.thermalScalingTier.policyCode,
+                        loadAllocationScale = curTel.loadAllocationScale.toDouble(),
+                        recommendedContextTokens = curTel.targetContextTokens,
+                        threadNicePriority = curTel.threadNicePriority,
+                        shedLayers = curTel.shouldShedLayers || curTel.thermalScalingTier == ThermalScalingTier.THROTTLE_HOT || curTel.thermalScalingTier == ThermalScalingTier.SHED_LAYERS_CRITICAL,
+                        layersShedCount = curTel.layersShedCount,
+                        computeTflops = computeScale * if (vkReady) 8.0 else 3.0,
+                        memBwGbps = measuredMemBwGbps,
+                        calibrationScore = curTel.calibration.performanceScore,
+                        storageTotalMb = storageStats.totalBytes / (1024L * 1024L),
+                        storageFreeMb = storageStats.availableBytes / (1024L * 1024L),
+                        cpuUsagePct = HardwareProbe.readCpuUsagePct(),
+                        gpuUsagePct = 0.0,
+                        backendType = if (vkReady) "Vulkan0 (${curTel.activeBackend.label})" else curTel.activeBackend.label,
+                        vramTotalMb = if (vkReady) curTel.totalRamMb.toDouble() else 0.0,
+                        vramFreeMb = if (vkReady) curTel.availableRamMb.toDouble() else 0.0,
+                        nativeRpcReady = nativeRpcOpcodeReady,
+                        ggmlRpcOpcodeReady = nativeRpcOpcodeReady,
+                        ggmlRpcPort = if (nativeRpcOpcodeReady) ggmlRpcPort else null,
+                        swapTotalMb = curTel.swapTotalMb.toDouble(),
+                        swapFreeMb = curTel.swapFreeMb.toDouble(),
+                        ramBoostBonusMb = if (curTel.ramBoostEnabled) curTel.ramBoostBonusMb.toDouble() else 0.0,
+                        ramBoostEnabled = curTel.ramBoostEnabled,
+                        ramBoostTier = curTel.ramBoostTier,
+                        secondaryCpuRpcPort = if (secCpuReady) secondaryCpuGgmlPort else null,
+                        secondaryCpuSafeCapMb = if (secCpuReady) secondaryCpuSafeCapMb.toDouble() else null,
+                        vulkanSupported = vkReady,
+                        vulkan16BitStorage = vkReady,
+                        vulkanApiVersion = curTel.vulkanApiVersion,
+                        activeBackend = curTel.activeBackend.label,
+                        cachedBytes = cacheStats.cachedBytes,
+                        cachedShards = cacheStats.layerCount,
+                        cacheHits = cacheStats.hitCount.toLong(),
+                        cacheStatus = cacheStats.statusLabel,
+                        assignmentEpochAck = lastAppliedAssignmentEpoch,
+                        cacheCapability = if (nativeRpcOpcodeReady) "resident_rpc" else "manifest_only",
+                        controlPort = if (ctrlPort in 1..65535) ctrlPort else null,
+                        workerLoadPhase = curLs.phase,
+                        verificationStatus = verificationStatus,
+                        loadState = WorkerLoadController.toJson(curLs),
+                        cachedLayerStart = lastResidency?.layerStart,
+                        cachedLayerEnd = lastResidency?.layerEnd,
+                        cachedLayersAllPresent = lastResidency?.allCached
+                    ).toMap()
+                )
 
                 val registerUrl = if (isUsb || host == "127.0.0.1") {
                     "http://127.0.0.1:$httpPort/api/cluster/nodes/register"
