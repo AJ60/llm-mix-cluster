@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.content.ComponentCallbacks2
+import com.example.BuildConfig
 import java.io.ByteArrayInputStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -52,6 +53,59 @@ class RpcServiceWorkerTest {
         val reply = RpcService.buildV10Reply("clusterd-default-hmac-key", nonce, 4096, 8, 64, 0)
         val hex = java.util.HexFormat.of().formatHex(reply)
         assertEquals("474755460a00000007070707070707074986b99623526de70010000000400008", hex)
+    }
+
+    @Test
+    fun `ggml rpc device telemetry parses the served device type`() {
+        assertEquals(true, GgmlRpcDeviceTelemetry.parseType("ggml_rpc_device_type=GPU"))
+        assertEquals(false, GgmlRpcDeviceTelemetry.parseType("ggml_rpc_device_type=CPU"))
+        assertEquals(false, GgmlRpcDeviceTelemetry.parseType("  ggml_rpc_device_type=none  "))
+        assertNull(GgmlRpcDeviceTelemetry.parseType("ggml_rpc_device_name=Vulkan0"))
+        assertNull(GgmlRpcDeviceTelemetry.parseType("ggml_vulkan: 0 = Mali-G78"))
+        assertNull(GgmlRpcDeviceTelemetry.parseType("ggml_rpc_device_type=maybe"))
+    }
+
+    @Test
+    fun `vulkan is advertised only for an active gpu device`() {
+        // Probe passed, but the native process serves the CPU device: no Vulkan claim.
+        assertFalse(
+            RpcService.advertiseVulkanGpu(
+                probePassed = true,
+                has16BitStorage = true,
+                nativeGpuDeviceActive = false,
+                legacyHardwareMode = false,
+                vulkanFallbackActive = false
+            )
+        )
+        assertFalse(
+            RpcService.advertiseVulkanGpu(
+                probePassed = true,
+                has16BitStorage = true,
+                nativeGpuDeviceActive = true,
+                legacyHardwareMode = true,
+                vulkanFallbackActive = false
+            )
+        )
+        assertFalse(
+            RpcService.advertiseVulkanGpu(
+                probePassed = true,
+                has16BitStorage = true,
+                nativeGpuDeviceActive = true,
+                legacyHardwareMode = false,
+                vulkanFallbackActive = true
+            )
+        )
+        // With every runtime condition met, the build flag alone decides.
+        assertEquals(
+            BuildConfig.SILICA_VULKAN_RPC,
+            RpcService.advertiseVulkanGpu(
+                probePassed = true,
+                has16BitStorage = true,
+                nativeGpuDeviceActive = true,
+                legacyHardwareMode = false,
+                vulkanFallbackActive = false
+            )
+        )
     }
 
     @Test

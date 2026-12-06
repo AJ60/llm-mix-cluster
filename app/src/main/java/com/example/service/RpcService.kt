@@ -862,6 +862,8 @@ data class DeviceTelemetryState(
     val assignedLayerEnd: Int = -1,
     val assignedRamMb: Long = 0L,
     val vulkanFallbackActive: Boolean = false,
+    /** True only once the native rpc_server reports it actually serves a GPU device. */
+    val nativeGpuDeviceActive: Boolean = false,
     val thermalThrottleThreads: Int = 0,
     val handshakesCompleted: Int = 0,
     val lastTrimLevel: Int = 0,
@@ -889,9 +891,74 @@ data class DeviceTelemetryState(
     val workerVerifiedLatencyMs: Double? = null
 )
 
+/**
+ * Parses the `ggml_rpc_device_type=` line that `rpc_server.cpp` prints once it has chosen
+ * the ggml device it serves.
+ *
+ * A Vulkan hardware probe can pass while the shipped build registered the CPU device
+ * (Vulkan not compiled in, or Vulkan device creation failed). Advertising Vulkan and VRAM
+ * is gated on this signal so the master never plans GPU offload for a CPU-only shard.
+ */
+internal object GgmlRpcDeviceTelemetry {
+    private const val TYPE_PREFIX = "ggml_rpc_device_type="
+
+    /** `true` = GPU device, `false` = CPU/none, `null` = not a device-type line. */
+    fun parseType(line: String): Boolean? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith(TYPE_PREFIX)) return null
+        return when (trimmed.removePrefix(TYPE_PREFIX).trim().uppercase()) {
+            "GPU" -> true
+            "CPU", "NONE" -> false
+            else -> null
+        }
+    }
+}
+
 class RpcService : Service(), ComponentCallbacks2 {
 
     companion object {
+        /**
+         * A worker may advertise Vulkan (handshake flag, backendType, VRAM pool) only when
+         * this build contains the Vulkan backend *and* the running native process reports it
+         * is actually serving the GPU device. Probe-only capability is not enough.
+         */
+        internal fun advertiseVulkanGpu(snap: DeviceTelemetryState): Boolean =
+            advertiseVulkanGpu(
+                probePassed = snap.vulkanProbePassed,
+                has16BitStorage = snap.hasVulkan16BitStorage,
+                nativeGpuDeviceActive = snap.nativeGpuDeviceActive,
+                legacyHardwareMode = snap.legacyHardwareMode,
+                vulkanFallbackActive = snap.vulkanFallbackActive
+            )
+
+        internal fun advertiseVulkanGpu(
+            probePassed: Boolean,
+            has16BitStorage: Boolean,
+            nativeGpuDeviceActive: Boolean,
+            legacyHardwareMode: Boolean,
+            vulkanFallbackActive: Boolean
+        ): Boolean = BuildConfig.SILICA_VULKAN_RPC &&
+            nativeGpuDeviceActive &&
+            probePassed &&
+            has16BitStorage &&
+            !legacyHardwareMode &&
+            !vulkanFallbackActive
+
+        /**
+         * Records the ggml device the native rpc_server reports it actually serves.
+         * Advertisement stays off until it says GPU; see [advertiseVulkanGpu].
+         */
+        internal fun applyGgmlRpcDeviceTelemetry(line: String) {
+            val active = GgmlRpcDeviceTelemetry.parseType(line) ?: return
+            _telemetry.update { it.copy(nativeGpuDeviceActive = active) }
+        }
+
+        internal fun clearNativeGpuDeviceTelemetry() {
+            if (_telemetry.value.nativeGpuDeviceActive) {
+                _telemetry.update { it.copy(nativeGpuDeviceActive = false) }
+            }
+        }
+
         internal fun readFully(input: InputStream, buffer: ByteArray): Boolean {
             var total = 0
             return try {
@@ -2591,6 +2658,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                         env.putAll(initPlan.processEnv)
 
                         val useGpu = !initPlan.forceNeonCpu
+                        // A freshly spawned process has not reported its ggml device yet; fail
+                        // closed so a stale "GPU" from the previous run is never advertised.
+                        clearNativeGpuDeviceTelemetry()
                         val spawnStartMs = System.currentTimeMillis()
                         lastRpcReloadEpochMs = spawnStartMs
                         val vulkanRuntimeFailureDetected = AtomicBoolean(false)
@@ -2607,6 +2677,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         if (useGpu &&
                             currentSnap.dualGpuCpuEnabled &&
                             BuildConfig.SILICA_GGML_RPC &&
+                            BuildConfig.SILICA_VULKAN_RPC &&
                             effectiveTotalPool >= 5000L &&
                             currentSnap.totalCoreCount >= 6 &&
                             liveThermal.tempCelsius < 40.0f
@@ -2676,6 +2747,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 proc.inputStream.bufferedReader().useLines { lines ->
                                     lines.forEach { line ->
                                         appendLog("[rpc] $line")
+                                        applyGgmlRpcDeviceTelemetry(line)
                                         if (useGpu && VulkanComputeProber.isVulkan16BitStorageFailureLine(line)) {
                                             if (vulkanRuntimeFailureDetected.compareAndSet(false, true)) {
                                                 appendLog("[vulkan-guard] Runtime Vulkan VK_KHR_16bit_storage/driver fault -> triggering immediate ARM NEON fallback")
@@ -2691,6 +2763,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 proc.errorStream.bufferedReader().useLines { lines ->
                                     lines.forEach { line ->
                                         appendLog("[rpc] $line")
+                                        applyGgmlRpcDeviceTelemetry(line)
                                         if (useGpu && VulkanComputeProber.isVulkan16BitStorageFailureLine(line)) {
                                             if (vulkanRuntimeFailureDetected.compareAndSet(false, true)) {
                                                 appendLog("[vulkan-guard] Runtime Vulkan error detected -> triggering immediate ARM NEON fallback")
@@ -2707,6 +2780,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                         outJob.cancel()
                         errJob.cancel()
                         nativeProcess = null
+                        // The shard is no longer served, so stop advertising its GPU/VRAM.
+                        clearNativeGpuDeviceTelemetry()
 
                         // Seamless, zero-delay fallback to the optimized ARM NEON CPU execution path
                         val fatalCrashSignal = useGpu && exitCode > 128 && exitCode != 143 && runtimeMs < 15_000L
@@ -2852,7 +2927,7 @@ class RpcService : Service(), ComponentCallbacks2 {
 
                 val snap = _telemetry.value
                 val vFlags = FLAG_PLATFORM_ANDROID or
-                    (if (snap.activeBackend.label.contains("Vulkan", ignoreCase = true)) FLAG_VULKAN_FP16 else 0)
+                    (if (advertiseVulkanGpu(snap)) FLAG_VULKAN_FP16 else 0)
                 val vStatus = if (snap.shouldShedLayers) 2 else if (snap.thermalThrottleThreads > 0) 1 else 0
                 val response = buildV11Reply(
                     secret = clusterSecret,
@@ -2911,7 +2986,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         buf.putInt(safeCapMb)
         buf.putInt(bigCores)
         var flags = FLAG_PLATFORM_ANDROID
-        if (snap.vulkanProbePassed && snap.hasVulkan16BitStorage && !snap.legacyHardwareMode && !snap.vulkanFallbackActive) {
+        if (advertiseVulkanGpu(snap)) {
             flags = flags or FLAG_VULKAN_FP16
         }
         if (snap.hasDotProd) flags = flags or FLAG_ARM_DOTPROD
@@ -3603,10 +3678,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
                 val cacheStats = TensorCacheManager.getStats(applicationContext, enabled = true)
 
-                val vkReady = curTel.vulkanProbePassed &&
-                    curTel.hasVulkan16BitStorage &&
-                    !curTel.legacyHardwareMode &&
-                    !curTel.vulkanFallbackActive &&
+                // Probe-verified Vulkan is not enough: advertise the GPU, its backend label
+                // and its VRAM pool only once the native process reports a live GPU device.
+                val vkReady = advertiseVulkanGpu(curTel) &&
                     curTel.thermalScalingTier != ThermalScalingTier.THROTTLE_HOT &&
                     curTel.thermalScalingTier != ThermalScalingTier.SHED_LAYERS_CRITICAL
                 if (measuredMemBwGbps <= 0.0) {
@@ -3694,8 +3768,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                         secondaryCpuSafeCapMb = if (secCpuReady) secondaryCpuSafeCapMb.toDouble() else null,
                         vulkanSupported = vkReady,
                         vulkan16BitStorage = vkReady,
-                        vulkanApiVersion = curTel.vulkanApiVersion,
-                        activeBackend = curTel.activeBackend.label,
+                        vulkanApiVersion = if (vkReady) curTel.vulkanApiVersion else "None",
+                        activeBackend = if (vkReady) curTel.activeBackend.label else ComputeBackend.ARM_V8_0_NEON.label,
                         cachedBytes = cacheStats.cachedBytes,
                         cachedShards = cacheStats.layerCount,
                         cacheHits = cacheStats.hitCount.toLong(),

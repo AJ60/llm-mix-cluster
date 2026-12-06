@@ -1488,6 +1488,8 @@ inline bool serve_v10_client(
 }
 
 #if defined(SILICA_WITH_GGML)
+/// Serves ggml RPC on the best available device.
+/// Returns true only when that device is a GPU, i.e. when this process may advertise Vulkan.
 inline bool start_ggml_rpc_server(
     const std::string& host,
     int port,
@@ -1505,32 +1507,44 @@ inline bool start_ggml_rpc_server(
     const size_t worker_threads = static_cast<size_t>(std::max(1, threads));
 
     ggml_backend_load_all();
-    std::thread([endpoint, cache_dir, worker_threads, gpu_backend_enabled]() {
-        // Expose the verified Vulkan GPU when the startup probe enabled it; otherwise fall
-        // back to the CPU device. A single device keeps the master's per-node memory
-        // accounting predictable, and mobile GPUs share system RAM anyway.
-        ggml_backend_dev_t device = nullptr;
-        if (gpu_backend_enabled) {
-            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-            if (device == nullptr) {
-                device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
-            }
-            if (device == nullptr) {
-                device = ggml_backend_dev_by_name("Vulkan0");
-            }
+    // Expose the verified Vulkan GPU when the startup probe enabled it; otherwise fall back
+    // to the CPU device. A single device keeps the master's per-node memory accounting
+    // predictable, and mobile GPUs share system RAM anyway. Selection happens here, not in
+    // the serving thread, so callers can report exactly what is served: a Vulkan probe that
+    // passed on the hardware can still land on the CPU device (Vulkan not compiled in, or
+    // device creation failing), and `ggml_rpc_device_type=` is the only signal the worker
+    // advertises Vulkan/VRAM on.
+    ggml_backend_dev_t device = nullptr;
+    bool gpu_device = false;
+    if (gpu_backend_enabled) {
+        device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (device == nullptr) {
+            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
         }
         if (device == nullptr) {
-            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            device = ggml_backend_dev_by_name("Vulkan0");
         }
-        if (device == nullptr) {
-            return; // no backend device registered; leave the opcode-ready marker absent
-        }
+        gpu_device = device != nullptr;
+    }
+    if (device == nullptr) {
+        device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    if (device == nullptr) {
+        // No backend device registered; leave the opcode-ready marker absent and let the
+        // worker advertise no GPU.
+        std::cout << "ggml_rpc_device_type=none" << std::endl;
+        return false;
+    }
+    std::cout << "ggml_rpc_device_type=" << (gpu_device ? "GPU" : "CPU") << std::endl;
+    std::thread([endpoint, cache_dir, worker_threads, device]() {
+        // Lambda captures are const, but ggml takes a mutable dev handle.
+        ggml_backend_dev_t served = device;
         ggml_backend_rpc_start_server(
             endpoint.c_str(),
             cache_dir.empty() ? nullptr : cache_dir.c_str(),
             worker_threads,
             1,
-            &device
+            &served
         );
     }).detach();
 
@@ -1548,11 +1562,11 @@ inline bool start_ggml_rpc_server(
                     std::fclose(file);
                 }
             }
-            return true;
+            return gpu_device;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    return false;
+    return gpu_device;
 }
 #endif
 
@@ -1678,9 +1692,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Only a GPU device this process actually serves may be advertised on the wire.
+    bool gpu_device_serving = false;
 #if defined(SILICA_WITH_GGML)
     if (ggml_rpc_port > 0) {
-        silica::start_ggml_rpc_server(
+        gpu_device_serving = silica::start_ggml_rpc_server(
             host,
             ggml_rpc_port,
             threads > 0 ? threads : 4,
@@ -1701,7 +1717,7 @@ int main(int argc, char** argv) {
     const std::string tier = env_tier == nullptr ? "" : env_tier;
     const uint8_t status = tier == "shed_layers" ? 2 : (tier == "throttle" ? 1 : 0);
     uint16_t flags = 0;
-    if (cfg.gpu_backend_enabled) flags |= 1U;
+    if (gpu_device_serving) flags |= 1U;
     if (std::getenv("SILICA_ARM_NEON_FASTPATH") != nullptr) flags |= (1U << 6);
     const uint8_t cores = static_cast<uint8_t>(std::max(1, cfg.cpu_threads));
 
