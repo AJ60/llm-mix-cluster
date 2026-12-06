@@ -186,7 +186,7 @@ jobs:
           curl -fsS http://127.0.0.1:3000/health > /dev/null
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Run Express bridge full multi-VM Python E2E suite
+      - name: Run full Python E2E suite against Express bridge
         env:
           NODE_ENV: production
           CLUSTER_SECRET: clusterd-default-hmac-key

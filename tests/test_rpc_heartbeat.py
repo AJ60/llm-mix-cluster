@@ -141,17 +141,12 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
             "DEGRADED_WIFI_24G",
             "CRITICAL_HIGH_LOSS",
         }
+        master_audit = next(n for n in audit["nodes"] if n["nodeId"] == "master-host")
+        self.assertEqual(master_audit["linkGrade"], "EXCELLENT_USB_ETH")
         for node in audit["nodes"]:
             self.assertLessEqual(node["rttP50Ms"], node["rttP95Ms"])
             self.assertAlmostEqual(node["jitterMs"], node["rttP95Ms"] - node["rttP50Ms"], delta=0.01)
             self.assertIn(node["linkGrade"], link_grades)
-        master_audit = next(n for n in audit["nodes"] if n["nodeId"] == "master-host")
-        self.assertEqual(master_audit["linkGrade"], "EXCELLENT_USB_ETH")
-        self.assertEqual(
-            master_audit["recommendation"],
-            "Primary PCIe / Local DMA host coordinator",
-        )
-        for node in audit["nodes"]:
             if node["nodeId"] == "master-host":
                 expected_rec = "Primary PCIe / Local DMA host coordinator"
             elif node["linkGrade"] == "EXCELLENT_USB_ETH":
