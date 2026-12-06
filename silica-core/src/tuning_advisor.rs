@@ -3,7 +3,7 @@
 
 use crate::gguf::GgufModelCard;
 use crate::planner::{LiveNodeInput, ModelLoadConfig};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 const TEMP_THRESHOLD_C: f64 = 40.0;
@@ -16,36 +16,36 @@ const CRITICAL_THRESHOLD_C: f64 = 52.0;
 /// `build_register_worker_payload`) build this struct, so the wire keys exist in
 /// exactly one place. Optional fields are omitted rather than sent as `null`, so
 /// a fallback config carries only the fields it can fill in.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerRecommendedConfig {
     pub node_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub recommended_threads: u32,
     pub recommended_safe_ram_pct: u32,
     pub recommended_context_tokens: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub load_allocation_scale: Option<f64>,
     pub adaptive_load_factor: f64,
     pub concurrency_cap: u32,
     pub concurrency_capped: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_temp_c: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_priority: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_gpu: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub assigned_layers: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub layer_start: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub layer_end: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allocated_mb: Option<u32>,
     pub thermal_policy: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -571,6 +571,123 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf::{LayerFootprint, ModelArchMode};
+
+    fn sample_card() -> GgufModelCard {
+        let per_layer_profiles = (0..24)
+            .map(|i| LayerFootprint {
+                layer_index: i,
+                attention_weight_mb: 120.0,
+                ffn_or_expert_weight_mb: 280.0,
+                total_weight_mb: 400.0,
+                kv_cache_mb: 12.0,
+                is_moe_layer: false,
+            })
+            .collect();
+        GgufModelCard {
+            path: "/models/test-24l.gguf".to_string(),
+            file_size_mb: 10200.0,
+            gguf_version: 3,
+            name: "Test24L".to_string(),
+            basename: "Test24L".to_string(),
+            architecture: "qwen3".to_string(),
+            arch_mode: ModelArchMode::Dense,
+            quant_label: "Q4_K_M".to_string(),
+            block_count: 24,
+            embedding_length: 4096,
+            feed_forward_length: 11008,
+            head_count: 32,
+            head_count_kv: 8,
+            expert_count: 0,
+            expert_used_count: 0,
+            context_length: 32768,
+            profiled_context: 8192,
+            has_chat_template: true,
+            has_native_mtp: false,
+            vocab_size: 151936,
+            vocab_hash: "abcd1234abcd1234".to_string(),
+            mmproj_path: None,
+            mmproj_size_mb: 0.0,
+            master_pinned_overhead_mb: 400.0,
+            per_layer_profiles,
+            estimated_params_b: 14.0,
+            active_params_b: 14.0,
+        }
+    }
+
+    fn plan_with_android_worker() -> Value {
+        json!({
+            "nodes": [
+                {
+                    "role": "Master",
+                    "nodeId": "master",
+                    "label": "Master",
+                    "totalRamMb": 32768.0,
+                    "vramTotalMb": 8192.0,
+                },
+                {
+                    "role": "Worker",
+                    "nodeId": "phone",
+                    "label": "Phone",
+                    "osType": "android",
+                    "physicalCores": 6,
+                    "totalRamMb": 8192.0,
+                    "tempC": 34.0,
+                    "thermalHeadroom": 20.0,
+                    "allocatedLayers": 12,
+                    "layerStart": 12,
+                    "layerEnd": 23,
+                    "allocatedMb": 1400.0,
+                    "rpcNativeReady": true,
+                    "backendDriver": "vulkan",
+                },
+            ]
+        })
+    }
+
+    /// The advisor's `recommendedConfig` is the register reply the Android worker
+    /// reads; pin its exact key set and value types so a field that is dropped or
+    /// left `None` cannot ship unobserved (the parity guard only sees the struct).
+    #[test]
+    fn worker_configs_pin_the_recommended_config_contract() {
+        let card = sample_card();
+        let advice = analyze(&plan_with_android_worker(), &card, &ModelLoadConfig::default(), &[]);
+        let config = advice
+            .get("workerConfigs")
+            .and_then(|configs| configs.get("phone"))
+            .expect("advisor emits a config for the android worker");
+        let object = config.as_object().expect("config is a JSON object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "adaptiveLoadFactor",
+                "allocatedMb",
+                "assignedLayers",
+                "concurrencyCap",
+                "concurrencyCapped",
+                "effectiveTempC",
+                "label",
+                "layerEnd",
+                "layerStart",
+                "loadAllocationScale",
+                "nodeId",
+                "preferGpu",
+                "reason",
+                "recommendedContextTokens",
+                "recommendedSafeRamPct",
+                "recommendedThreads",
+                "thermalPolicy",
+                "threadPriority",
+            ]
+        );
+        assert_eq!(config["nodeId"], json!("phone"));
+        assert!(config["recommendedThreads"].is_u64());
+        assert!(config["threadPriority"].is_string());
+        assert!(config["preferGpu"].is_boolean());
+        assert_eq!(config["assignedLayers"], json!(12));
+    }
 
     #[test]
     fn adaptive_load_factor_bands_match_ts() {
