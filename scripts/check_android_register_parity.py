@@ -100,7 +100,13 @@ def base_type(rust_type):
 
 
 def rust_json_type(rust_type):
-    return RUST_JSON_TYPES.get(base_type(rust_type), "object")
+    base = base_type(rust_type)
+    if base not in RUST_JSON_TYPES:
+        raise RuntimeError(
+            f"unsupported Rust field type {base!r}; add it to RUST_JSON_TYPES, and "
+            "diff its keys like loadState if it is a struct"
+        )
+    return RUST_JSON_TYPES[base]
 
 
 def wire_name_for(field, rename_all):
@@ -113,13 +119,16 @@ def wire_name_for(field, rename_all):
 
 
 def serde_rename_all(text, struct_start):
-    """`rename_all` from the last #[serde(...)] attribute above the struct."""
-    window = text[max(0, struct_start - 400):struct_start]
-    attrs = re.findall(r"#\[serde\(([^\n]*)\)\]", window)
-    if not attrs:
-        return None
-    rename = RENAME_RE.search(attrs[-1])
-    return rename.group(1) if rename else None
+    """`rename_all` from the attribute block attached directly above the struct."""
+    above = text[:struct_start].rstrip().splitlines()
+    attrs = []
+    while above and above[-1].lstrip().startswith("#["):
+        attrs.append(above.pop())
+    for attr in attrs:
+        rename = RENAME_RE.search(attr)
+        if rename:
+            return rename.group(1)
+    return None
 
 
 def rust_struct_fields(struct_name, source):
@@ -205,51 +214,46 @@ def load_state_findings(variants, fields):
     return sorted(findings)
 
 
-def json_object_keys(text, literal_open, source):
-    """Keys of the `json!({ ... })` object opening at `literal_open`."""
-    i = literal_open + len("json!({")
-    depth = 1
-    while i < len(text) and depth:
-        char = text[i]
-        if char == '"':
-            i += 1
-            while i < len(text) and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-        i += 1
-    keys = set(re.findall(r'"(\w+)"\s*:', text[literal_open:i]))
+def json_literal_keys(path, anchor=None, hint=None):
+    """Top-level keys of the rustfmt-formatted `json!({...})` map near a marker.
+
+    `anchor` is a line the literal follows; `hint` is a line inside it. Both
+    producers write one `"key": value,` per line, and the values are Rust
+    expressions rather than JSON, so only the key lines are read.
+    """
+    text = path.read_text()
+    marker = anchor or hint
+    start = text.find(marker)
+    if start < 0:
+        raise RuntimeError(f"could not find {marker!r} in {path}")
+    literal = text.find("json!({", start) if anchor else text.rfind("json!({", 0, start)
+    if literal < 0:
+        raise RuntimeError(f"could not find a json! object near {marker!r} in {path}")
+    keys = set()
+    for line in text[literal:].splitlines()[1:]:
+        stripped = line.strip()
+        if stripped.startswith("})"):
+            break
+        key = re.match(r'"(\w+)"\s*:', stripped)
+        if key:
+            keys.add(key.group(1))
     if not keys:
-        raise RuntimeError(f"no keys found in the json! object in {source}")
+        raise RuntimeError(f"no keys found in the json! object near {marker!r} in {path}")
     return keys
 
 
 def rust_reply_config_keys():
     """Keys the master puts in the register reply's `recommendedConfig`.
 
-    There are two producers, both `serde_json` literals rather than one struct:
-    the tuning advisor's per-node `workerConfigs` map and the fallback object in
+    Two producers, both `serde_json` literals rather than one struct: the tuning
+    advisor's per-node `workerConfigs` map and the fallback object in
     `build_register_worker_payload` for a node the advisor has no config for.
     """
-    advisor = TUNING_ADVISOR_SOURCE.read_text()
-    anchor = advisor.find("worker_configs.insert(")
-    if anchor < 0:
-        raise RuntimeError(f"could not find worker_configs.insert in {TUNING_ADVISOR_SOURCE}")
-    literal = advisor.find("json!({", anchor)
-    if literal < 0:
-        raise RuntimeError(f"could not find the worker config literal in {TUNING_ADVISOR_SOURCE}")
-    keys = json_object_keys(advisor, literal, TUNING_ADVISOR_SOURCE)
-
-    main = MAIN_SOURCE.read_text()
-    hint = main.find('"recommendedThreads": node.big_cores')
-    if hint < 0:
-        raise RuntimeError(f"could not find the register fallback config in {MAIN_SOURCE}")
-    literal = main.rfind("json!({", 0, hint)
-    if literal < 0:
-        raise RuntimeError(f"could not find the register fallback literal in {MAIN_SOURCE}")
-    return keys | json_object_keys(main, literal, MAIN_SOURCE)
+    return json_literal_keys(
+        TUNING_ADVISOR_SOURCE, anchor="worker_configs.insert("
+    ) | json_literal_keys(
+        MAIN_SOURCE, hint='"recommendedThreads": node.big_cores'
+    )
 
 
 def reply_config_findings(reply_reads):
