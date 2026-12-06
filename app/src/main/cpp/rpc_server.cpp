@@ -1320,7 +1320,7 @@ struct V10HandshakeDebugTrace {
 
 inline std::string format_v10_handshake_debug_dump(const V10HandshakeDebugTrace& trace) {
     std::ostringstream oss;
-    oss << "[silica-v10-handshake-debug] peer=" << trace.peer_addr
+    oss << "[silica-handshake-debug] peer=" << trace.peer_addr
         << " protocol=v" << trace.protocol_version
         << " result=" << trace.verification_result
         << " handshakeVerified=" << (trace.handshake_verified ? "true" : "false")

@@ -6,8 +6,8 @@
 
 use crate::planner::{LinkTransport, LiveNodeInput, NodeOs, WorkerLoadState};
 use crate::protocol::{
-    is_handshake_debug_enabled, probe_worker_bandwidth, probe_worker_handshake,
-    probe_worker_link_quality,
+    is_default_cluster_secret, is_handshake_debug_enabled, probe_worker_bandwidth,
+    probe_worker_handshake, probe_worker_link_quality, DEFAULT_CLUSTER_SECRET,
 };
 use crate::protocol::{GgufHandshakeFrame, LinkQuality, WorkerHandshakeStatus};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,18 @@ fn is_loopback(ip: &str) -> bool {
     ip.parse::<IpAddr>()
         .map(|addr| addr.is_loopback())
         .unwrap_or(false)
+}
+
+/// Rejects trusting a non-loopback worker while the cluster still uses the public default
+/// HMAC secret. Loopback (`adb reverse`) development stays allowed.
+fn enforce_non_loopback_secret_policy(addr: SocketAddr, secret: &str) -> Result<(), String> {
+    if addr.ip().is_loopback() || !is_default_cluster_secret(secret) {
+        return Ok(());
+    }
+    Err(format!(
+        "Refusing to register non-loopback worker {} while CLUSTER_SECRET is empty or the default; set a strong CLUSTER_SECRET.",
+        addr
+    ))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,6 +165,7 @@ impl WorkerRegistry {
             .parse()
             .map_err(|_| format!("Invalid worker IP address: {}", req.ip))?;
         let sock_addr = SocketAddr::new(ip, port);
+        enforce_non_loopback_secret_policy(sock_addr, &self.cluster_secret)?;
 
         let browser_worker = req.worker_kind.as_deref() == Some("browser")
             || req.os_type.eq_ignore_ascii_case("webgpu");
@@ -590,7 +603,7 @@ pub fn discover_master_udp(timeout_ms: u64) -> Option<(String, u16, String)> {
         return None;
     }
     let mut port = 3000u16;
-    let mut secret = "clusterd-default-hmac-key".to_string();
+    let mut secret = DEFAULT_CLUSTER_SECRET.to_string();
     for kv in reply.trim_start_matches("CLUSTERD_MASTER:").split(';') {
         if let Some((k, v)) = kv.split_once('=') {
             match k.trim() {
@@ -769,7 +782,7 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
         "extra_native_rpc".to_string(),
         "true".to_string(),
     ];
-    if !cluster_secret.trim().is_empty() && cluster_secret != "clusterd-default-hmac-key" {
+    if !is_default_cluster_secret(&cluster_secret) {
         start_args.push("--es".to_string());
         start_args.push("extra_cluster_secret".to_string());
         start_args.push(cluster_secret);
@@ -899,7 +912,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_worst_case_reported_rtt_and_loss_on_tcp_registration() {
-        use crate::protocol::{decode_v10_request, encode_v10_reply, WorkerHandshakeStatus};
+        use crate::protocol::{decode_v11_request, encode_v11_reply, WorkerHandshakeStatus};
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -917,8 +930,8 @@ mod tests {
                 if stream.read_exact(&mut buf).is_err() {
                     continue;
                 }
-                if let Some(req) = decode_v10_request(&server_secret, &buf) {
-                    let reply = encode_v10_reply(
+                if let Some(req) = decode_v11_request(&server_secret, &buf) {
+                    let reply = encode_v11_reply(
                         &server_secret,
                         &req.nonce,
                         4096,
@@ -969,7 +982,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_probe_heartbeat_fallback_refreshes_clamps_and_rejects_mismatch() {
-        use crate::protocol::{decode_v10_request, encode_v10_reply};
+        use crate::protocol::{decode_v11_request, encode_v11_reply};
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -997,8 +1010,8 @@ mod tests {
                 if stream.read_exact(&mut buf).is_err() {
                     continue;
                 }
-                if let Some(req) = decode_v10_request(&server_secret, &buf) {
-                    let reply = encode_v10_reply(
+                if let Some(req) = decode_v11_request(&server_secret, &buf) {
+                    let reply = encode_v11_reply(
                         &server_secret,
                         &req.nonce,
                         4096,
@@ -1101,5 +1114,15 @@ mod tests {
         let mut unknown = base_req;
         unknown.id = "unverified-worker".to_string();
         assert!(registry.register_and_verify(unknown).await.is_err());
+    }
+
+    #[test]
+    fn default_secret_is_rejected_for_non_loopback_workers() {
+        let lan: SocketAddr = "192.168.1.50:50052".parse().expect("lan addr");
+        let loopback: SocketAddr = "127.0.0.1:50052".parse().expect("loopback addr");
+        assert!(enforce_non_loopback_secret_policy(lan, DEFAULT_CLUSTER_SECRET).is_err());
+        assert!(enforce_non_loopback_secret_policy(lan, "").is_err());
+        assert!(enforce_non_loopback_secret_policy(lan, "strong-lan-secret").is_ok());
+        assert!(enforce_non_loopback_secret_policy(loopback, DEFAULT_CLUSTER_SECRET).is_ok());
     }
 }

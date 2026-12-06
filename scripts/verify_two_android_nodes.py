@@ -137,13 +137,13 @@ def wait_handshake_ok(host_port: int, secret: str, timeout: float = 60.0) -> tup
             ok, frame, rtt = False, None, 0.0
             print(f"port {host_port}: probe retry ({exc})")
         if ok and frame is not None:
-            ver = frame.get("rpc_version", 10)
+            ver = frame.get("rpc_version", 11)
             print(
                 f"port {host_port}: v{ver} handshake OK ({rtt:.1f}ms, cap={frame['safe_cap_mb']}MB)"
             )
             return frame, rtt
         if time.time() > deadline:
-            raise RuntimeError(f"port {host_port} never answered v11/v10 handshake")
+            raise RuntimeError(f"port {host_port} never answered v11 handshake")
         time.sleep(1.0)
 
 

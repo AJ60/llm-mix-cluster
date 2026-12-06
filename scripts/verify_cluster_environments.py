@@ -6,7 +6,7 @@ Silica Cluster — Live Multi-VM / Isolated-Namespace End-to-End Verification Su
 Compatible with both the canonical Rust `clusterd` engine (`silica-core`) and the Node
 reference server (`server.ts`). Spawns real OS-isolated virtual nodes using Linux namespaces
 (`unshare --uts --ipc --pid --fork`) or isolated subprocesses with distinct per-node virtual IPs
-(`127.0.10.2`..`127.0.10.5`, `127.0.10.9`), live TCP 32-byte keyed GGUF/RPC v10 handshakes,
+(`127.0.10.2`..`127.0.10.5`, `127.0.10.9`), live TCP 32-byte keyed GGUF/RPC v11 handshakes,
 and a live OpenAI-compatible upstream VM server.
 
 Usage:
@@ -28,47 +28,12 @@ import urllib.request
 
 DEFAULT_BASE_URL = "http://127.0.0.1:3000"
 DEFAULT_SECRET = os.environ.get("CLUSTER_SECRET", "clusterd-default-hmac-key")
-HANDSHAKE_CHALLENGE = b"GGUF_PROBE_V10"
-REPLY_CHALLENGE_V10 = b"GGUF_REPLY_V10"
-HANDSHAKE_MAGIC_V10 = b"NONC"
-MASK_64 = (1 << 64) - 1
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def rotl64(x: int, k: int) -> int:
-    return (((x << k) & MASK_64) | (x >> (64 - k))) & MASK_64
-
-
-def rotr64(x: int, k: int) -> int:
-    return ((x >> k) | ((x << (64 - k)) & MASK_64)) & MASK_64
-
-
-def compute_cluster_auth_token(secret: str, challenge: bytes = HANDSHAKE_CHALLENGE) -> bytes:
-    """Bit-exact Python mirror of Rust/TS/Kotlin 32-byte keyed auth token."""
-    state = [
-        0x6A09E667F3BCC908,
-        0xBB67AE8584CAA73B,
-        0x3C6EF372FE94F82B,
-        0xA54FF53A5F1D36F1,
-    ]
-    data = secret.encode("utf-8") + challenge
-    for i, b in enumerate(data):
-        lane = i & 3
-        next_lane = (lane + 1) & 3
-        mixed = rotl64((state[lane] + ((b * 0x9E3779B97F4A7C15) & MASK_64)) & MASK_64, 13)
-        state[lane] = (mixed ^ state[next_lane]) & MASK_64
-
-    for rnd in range(8):
-        for lane in range(4):
-            mul = (state[lane] * 0xBF58476D1CE4E5B9) & MASK_64
-            state[lane] = rotr64((mul + rnd) & MASK_64, 17)
-
-    return b"".join(struct.pack("<Q", w) for w in state)
 
 
 # Embedded isolated VM worker daemon (runs inside `unshare --uts --ipc --pid --fork`)
 VM_WORKER_DAEMON_CODE = r"""
-import socket, struct, sys
+import hashlib, hmac, socket, struct, sys
 
 host = sys.argv[1]
 port = int(sys.argv[2])
@@ -78,35 +43,32 @@ big_cores = int(sys.argv[5])
 flags = int(sys.argv[6])
 rogue_mode = sys.argv[7] == "1"
 
-MASK_64 = (1 << 64) - 1
-def rotl64(x, k): return (((x << k) & MASK_64) | (x >> (64 - k))) & MASK_64
-def rotr64(x, k): return ((x >> k) | ((x << (64 - k)) & MASK_64)) & MASK_64
+HANDSHAKE_CHALLENGE_V11 = b"GGUF_PROBE_V11"
+REPLY_CHALLENGE_V11 = b"GGUF_REPLY_V11"
+HANDSHAKE_MAGIC_V11 = b"N11C"
 
-def auth_token(sec, challenge):
-    st = [0x6A09E667F3BCC908, 0xBB67AE8584CAA73B, 0x3C6EF372FE94F82B, 0xA54FF53A5F1D36F1]
-    data = sec.encode("utf-8") + challenge
-    for i, b in enumerate(data):
-        l = i & 3
-        nl = (l + 1) & 3
-        st[l] = (rotl64((st[l] + ((b * 0x9E3779B97F4A7C15) & MASK_64)) & MASK_64, 13) ^ st[nl]) & MASK_64
-    for r in range(8):
-        for l in range(4):
-            st[l] = rotr64((((st[l] * 0xBF58476D1CE4E5B9) & MASK_64) + r) & MASK_64, 17)
-    return b"".join(struct.pack("<Q", w) for w in st)
-
-def decode_v10_request(sec, frame):
-    if len(frame) < 32 or frame[0:4] != b"NONC":
+def decode_v11_request(sec, frame):
+    if len(frame) < 32 or frame[0:4] != HANDSHAKE_MAGIC_V11:
         return None
     nonce = frame[4:12]
-    expected = b"NONC" + nonce + auth_token(sec, b"GGUF_PROBE_V10" + nonce)[:20]
-    return nonce if expected[12:32] == frame[12:32] else None
+    mac = hmac.new(sec.encode("utf-8"), HANDSHAKE_CHALLENGE_V11 + nonce, hashlib.sha256).digest()
+    return nonce if hmac.compare_digest(frame[12:32], mac[:20]) else None
 
-def encode_v10_reply(sec, nonce, cap, cores, flags, status):
-    data = b"GGUF_REPLY_V10" + nonce + struct.pack("<I", cap) + bytes([cores]) + struct.pack("<H", flags) + bytes([status])
-    t = auth_token(sec, data)
-    mac = bytes(t[i + 8] ^ t[i + 24] for i in range(8))
+def encode_v11_reply(sec, nonce, cap, cores, flags, status):
+    data = REPLY_CHALLENGE_V11 + nonce + struct.pack("<I", cap) + bytes([cores]) + struct.pack("<H", flags) + bytes([status])
+    mac = hmac.new(sec.encode("utf-8"), data, hashlib.sha256).digest()[:8]
     packed = (status & 0xFF) | ((flags & 0xFFFF) << 8) | ((cores & 0xFF) << 24)
-    return b"GGUF" + struct.pack("<I", 10) + nonce + mac + struct.pack("<II", cap, packed)
+    return b"GGUF" + struct.pack("<I", 11) + nonce + mac + struct.pack("<II", cap, packed)
+
+def recv_exact(conn, length):
+    data = b""
+    while len(data) < length:
+        chunk = conn.recv(length - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind((host, port))
@@ -117,25 +79,18 @@ while True:
     conn, _ = srv.accept()
     try:
         conn.settimeout(2.0)
-        received = b""
-        while len(received) < 32:
-            chunk = conn.recv(32 - len(received))
-            if not chunk:
-                break
-            received += chunk
-        if received[:4] == b"BWPR":
-            while len(received) < 65536:
-                more = conn.recv(min(16384, 65536 - len(received)))
-                if not more:
-                    break
-                received += more
-            conn.sendall(b"BWOK" + received[4:])
-            continue
-        nonce = None if rogue_mode or len(received) < 32 else decode_v10_request(secret, received[:32])
+        nonce = None if rogue_mode else decode_v11_request(secret, recv_exact(conn, 32))
         if nonce is None:
             conn.sendall(b"NOPE" + b"\x00" * 28)
-        else:
-            conn.sendall(encode_v10_reply(secret, nonce, safe_cap_mb, big_cores, flags, 0))
+            continue
+        conn.sendall(encode_v11_reply(secret, nonce, safe_cap_mb, big_cores, flags, 0))
+        header = recv_exact(conn, 8)
+        if len(header) == 8 and header[0:4] == b"BWPR":
+            length = struct.unpack("<I", header[4:8])[0]
+            if 0 < length <= 4 * 1024 * 1024:
+                payload = recv_exact(conn, length)
+                if len(payload) == length:
+                    conn.sendall(b"BWOK" + struct.pack("<I", length) + payload)
     except Exception:
         pass
     finally:
@@ -490,11 +445,12 @@ def run_suite(base_url: str, hold_seconds: float):
         # ------------------------------------------------------------------
         # Stage 1: Health, Beacon & Honest Offline 503 Gate
         # ------------------------------------------------------------------
-        print("\n[Stage 1/9] Master Health, Beacon (RPC v10), & Honest HTTP 503 Offline Gate")
+        print("\n[Stage 1/9] Master Health, Beacon (RPC v11), & Honest HTTP 503 Offline Gate")
         st, health = http_json(base_url, "/health")
         assert st == 200 and health.get("service") == "Silica Cluster", f"Bad /health: {st} {health}"
         st, beacon = http_json(base_url, "/api/cluster/beacon")
         assert st == 200 and beacon.get("protocolVersion") in (9, 10), f"Bad /beacon: {st} {beacon}"
+        assert beacon.get("handshakeVersion") == 11, f"Beacon does not advertise v11 handshake: {beacon}"
 
         # Ensure upstream is disconnected so offline 503 check is deterministic
         http_json(base_url, "/api/engine/stop", {}, method="POST")
@@ -508,7 +464,7 @@ def run_suite(base_url: str, hold_seconds: float):
         assert st == 503 and offline_chat.get("error", {}).get("code") in ("ENGINE_OFFLINE", "ENGINE_LOADING"), (
             f"Expected HTTP 503 ENGINE_OFFLINE, got {st}: {offline_chat}"
         )
-        print("  [PASS] Master online, RPC v10 beacon active, /v1/chat/completions honestly returns HTTP 503.")
+        print("  [PASS] Master online, RPC v11 beacon active, /v1/chat/completions honestly returns HTTP 503.")
 
         # ------------------------------------------------------------------
         # Stage 2: Boot 4 Isolated Worker VMs + Live 32-Byte Keyed TCP Handshakes
@@ -641,7 +597,7 @@ def run_suite(base_url: str, hold_seconds: float):
             st, res = http_json(base_url, "/api/cluster/nodes/register", reg_payload, method="POST")
             assert st == 200 and res.get("ok") is True, f"Legitimate VM {vm['id']} failed handshake: {st} {res}"
             registered_ids.append(vm["id"])
-            print(f"  [PASS] {vm['id']} ({vm['ip']}:{vm['rpcPort']}) verified via 32-byte GGUF/RPC v10 handshake.")
+            print(f"  [PASS] {vm['id']} ({vm['ip']}:{vm['rpcPort']}) verified via 32-byte GGUF/RPC v11 handshake.")
 
         # Register the rogue VM — MUST fail with HTTP 502!
         rogue_payload = {k: v for k, v in vm_specs[3].items() if k not in ("flags", "rogue")}

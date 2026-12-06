@@ -416,7 +416,7 @@ int main() {
         server_thread.join();
     }
 
-    // 13. Opt-in v10 handshake debug dump formatting, MAC mismatch diagnostics, and secret non-leakage
+    // 13. Opt-in v10/v11 handshake debug dump formatting, MAC mismatch diagnostics, and secret non-leakage
     {
         const std::string secret = "super-sensitive-cluster-secret-42";
         const uint8_t nonce[8] = {7, 7, 7, 7, 7, 7, 7, 7};

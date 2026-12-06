@@ -1,0 +1,36 @@
+{
+  "name": "clusterlab",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "dev:clusterd": "npm run build:client && tsx bin/silica.ts serve",
+    "silica": "tsx bin/silica.ts",
+    "build:client": "tsc -b && vite build",
+    "build": "npm run build:client",
+    "start": "NODE_ENV=production tsx server.ts",
+    "lint": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "test": "tsx --test src/__tests__/clusterdHarness.test.ts src/__tests__/clusterdApi.test.ts src/__tests__/clusterdE2e.test.ts src/__tests__/virtualEnvironmentsSmallModel.test.ts src/domain/__tests__/starClusterPlanner.test.ts src/domain/__tests__/sseParser.test.ts src/domain/__tests__/tensorCache.test.ts src/domain/__tests__/chatStateCache.test.ts src/domain/__tests__/backendTuner.test.ts src/domain/__tests__/settings.test.ts src/domain/__tests__/clusterAuth.test.ts src/domain/__tests__/qrEncoder.test.ts src/domain/__tests__/networkTelemetry.test.ts src/data/__tests__/localModelsScanner.test.ts src/data/__tests__/hfModelsCatalog.test.ts",
+    "preview": "vite preview --host 0.0.0.0 --port 3000"
+  },
+  "dependencies": {
+    "@types/express": "^5.0.6",
+    "express": "^5.3.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "esbuild": "^0.25.12",
+    "tailwindcss": "^4.1.4",
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

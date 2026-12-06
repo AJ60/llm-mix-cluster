@@ -6,7 +6,7 @@ End-to-end verification of the Silica Android Worker app stack:
 2. Launches live compiled C++ Android RPC TCP daemons with RpcService.kt environment variables
    (USB-C flagship + Wi-Fi 5GHz legacy CPU-only worker).
 3. Exercises /api/cluster/beacon discovery and POST /api/cluster/nodes/register using the exact
-   JSON schema emitted by RpcService.kt, verifying live Master -> C++ TCP GGUF_PROBE_V10
+   JSON schema emitted by RpcService.kt, verifying live Master -> C++ TCP GGUF_PROBE_V11
    handshakes, BWPR/BWOK throughput echoes, layer assignment sync (assignmentEpoch,
    assignedLayers, layerStart, layerEnd, allocatedMb), and recommendedConfig.
 4. Verifies wrong-secret rejection (HTTP 502) against a mismatched C++ worker secret.
@@ -225,7 +225,7 @@ class AndroidAppEndToEndTest(unittest.TestCase):
         self.assertIn("rpc_backend_cpu_isa=ARMv8.0-A NEON", out)
         self.assertIn("rpc_backend_threads=", out)
 
-    def test_2_android_beacon_registration_v10_bwpr_and_layer_sync(self):
+    def test_2_android_beacon_registration_v11_bwpr_and_layer_sync(self):
         # 1. Beacon discovery (matches RpcService.probeLoopbackMaster)
         code, beacon = http_json("/api/cluster/beacon")
         self.assertEqual(code, 200)

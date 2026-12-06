@@ -8,8 +8,8 @@ Five work areas, each with its own verification gate:
 - **Python E2E**: `tests/` (namespace/QEMU multi-VM cluster verification).
 
 ## Commands (source of truth: package.json, ci.yml)
-- `npm install`; `npm run dev` → builds client then runs `clusterd` (Rust master, port 3000)
-- `npm run lint` → `tsc --noEmit`; `npm test` → `tsx --test` over 8 explicit test files (43 tests). Focused run: `npx tsx --test src/__tests__/clusterdApi.test.ts`.
+- `npm install`; `npm run dev` → legacy Express bridge (`tsx server.ts`); `npm run dev:clusterd` → builds client then runs `clusterd` (Rust master, port 3000)
+- `npm run lint` → `tsc --noEmit`; `npm test` → `tsx --test` over 15 explicit test files (80 tests). Focused run: `npx tsx --test src/__tests__/clusterdApi.test.ts`.
 - `npm run build` → client only (`tsc -b && vite build`); Rust embeds `dist/` at compile time
 - `npm run silica` → `tsx bin/silica.ts` CLI (`serve|run|status|cache|test`)
 - Rust: `npm run build:client && cd silica-core && cargo build --release && cargo test`; focused: `cargo test <filter>`. `rust-embed` requires `dist/` even for `cargo test`.
@@ -22,12 +22,12 @@ Five work areas, each with its own verification gate:
 - `tsconfig.json` includes only `src`; Node tests under `src/__tests__` are typechecked, `bin/silica.ts` is not unless checked explicitly.
 - `clusterd` binds `127.0.0.1` by default. Exposing it with `--bind 0.0.0.0` requires `CLUSTER_API_TOKEN`; API routes then require `Authorization: Bearer <token>` (health/beacon remain public).
 - `rust-embed` compiles `../dist/` at build time — build the client before `cargo build`.
-- `CLUSTER_SECRET` defaults to `clusterd-default-hmac-key` and drives the nonce-bound 32-byte `GGUF_PROBE_V10` handshake (32-byte request: `NONC`+u64 nonce+20-byte MAC; reply carries nonce echo, capability MAC and packed telemetry). Golden vectors live in `tests/fixtures/handshake_v10_vectors.json`. Rust `clusterd` deliberately does not broadcast the secret (HTTP beacon or UDP discovery) and does not enable permissive CORS; keep it that way.
-- Link quality: `probe_worker_link_quality` takes 3 v10 handshake samples (RTT p95 + loss) and a separate optional `BWPR`/`BWOK` 256 KB echo for throughput. The 32-byte golden frames are untouched; unsupported workers fall back to transport-derived bandwidth estimates.
+- `CLUSTER_SECRET` drives the nonce-bound 32-byte handshake. `clusterd` advertises and probes **v11 only** (`GGUF_PROBE_V11` / `N11C`, RFC 2104 HMAC-SHA256, MAC on the reply over cap/cores/flags/status); v10 primitives and `tests/fixtures/handshake_v10_vectors.json` remain decode-only golden vectors for compatibility. The default `clusterd-default-hmac-key` (or an empty secret) is refused for non-loopback binds *and* for non-loopback worker registration/joining; loopback/`adb reverse` development still works. Rust `clusterd` deliberately does not broadcast the secret (HTTP beacon or UDP discovery) and does not enable permissive CORS; keep it that way.
+- Link quality: `probe_worker_link_quality` takes 3 v11 handshake samples (RTT p95 + loss) and a separate optional `BWPR`/`BWOK` 256 KB echo for throughput. The 32-byte golden frames are untouched; unsupported workers fall back to transport-derived bandwidth estimates.
 - Context: stock llama.cpp cannot shard context. KV cache is per-layer and charged to the node owning that layer; Rust picks `effectiveContext` from the fast-tier memory pool and `-c` uses it. Do not describe this as a split context window.
 - Server writes `cluster_history.json` to cwd and uses `.silica-kv-cache/`; both gitignored.
 - Android `app/build.gradle.kts` signing configs carry "do not remove/modify" AI Studio comments and require a root `debug.keystore` (copy `~/.android/debug.keystore` if missing). `.env` feeds the Secrets plugin; keys with empty values must be in its `ignoreList` or BuildConfig generation fails.
-- Android native `rpc_server_exec*.so` now listens and answers the v10 handshake; ggml RPC/Vulkan backends are opt-in with `-DSILICA_WITH_GGML=ON` (FetchContent of llama.cpp v1.0.0). Full RPC opcode dispatch/inference is not wired yet — use `EXTRA_FORCE_EMBEDDED_RPC` for handshake-only debugging.
+- Android native `rpc_server_exec*.so` listens and answers the v11 handshake (and still decodes v10); ggml RPC/Vulkan backends are opt-in with `-DSILICA_WITH_GGML=ON` (FetchContent of llama.cpp v1.0.0). Full RPC opcode dispatch/inference is not wired yet — use `EXTRA_FORCE_EMBEDDED_RPC` for handshake-only debugging.
 - ADB/headless start uses the exported `RpcControlActivity` (`am start -n <pkg>/com.example.service.RpcControlActivity`); `RpcService` itself is not exported. The activity passes `EXTRA_FORCE_EMBEDDED_RPC` for debug/handshake-only testing; real inference still needs a native RPC worker.
 - UI accepts the LAN bearer token via `?apiToken=<token>` (stored in `sessionStorage`); all UI fetches go through `src/service/apiAuth.ts`. CLI/workers read `CLUSTER_API_TOKEN` from env.
 - Two-device verification: `python3 scripts/verify_two_android_nodes.py --install` attaches the first two `adb` devices, assigns host ports 50055/50056 via `--ei extra_rpc_port`, waits for TCP readiness, and asserts both workers register. Verified serials: `RZCT810AMVV`→50055, `ab52c291`→50056; a transient `probe retry` is benign.

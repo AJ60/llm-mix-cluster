@@ -239,7 +239,7 @@ async fn beacon_handler(State(state): State<AppState>) -> impl IntoResponse {
         "masterPort": state.port,
         "rpcPort": 50052,
         "protocolVersion": 9,
-        "handshakeVersion": 10,
+        "handshakeVersion": crate::protocol::HANDSHAKE_VERSION_V11,
     }))
 }
 
@@ -3749,8 +3749,10 @@ async fn main() {
     let api_token = std::env::var("CLUSTER_API_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty());
-    let is_loopback_bind =
-        bind_host == "127.0.0.1" || bind_host == "localhost" || bind_host == "::1";
+    let is_loopback_bind = bind_host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or_else(|_| bind_host.eq_ignore_ascii_case("localhost"));
     if !is_loopback_bind && api_token.is_none() {
         eprintln!(
             "Refusing to bind {} without CLUSTER_API_TOKEN; use --bind 127.0.0.1 for local-only use.",
@@ -3758,11 +3760,9 @@ async fn main() {
         );
         std::process::exit(2);
     }
-    let cluster_secret =
-        std::env::var("CLUSTER_SECRET").unwrap_or_else(|_| "clusterd-default-hmac-key".to_string());
-    if !is_loopback_bind
-        && (cluster_secret.trim().is_empty() || cluster_secret == "clusterd-default-hmac-key")
-    {
+    let cluster_secret = std::env::var("CLUSTER_SECRET")
+        .unwrap_or_else(|_| crate::protocol::DEFAULT_CLUSTER_SECRET.to_string());
+    if !is_loopback_bind && crate::protocol::is_default_cluster_secret(&cluster_secret) {
         eprintln!(
             "Refusing to bind {} with default or empty CLUSTER_SECRET; set a strong CLUSTER_SECRET for LAN deployments.",
             bind_host

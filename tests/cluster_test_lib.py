@@ -207,20 +207,11 @@ def _probe_tcp_once(host: str, port: int, req: bytes, timeout: float) -> tuple[b
 
 
 def probe_tcp_rpc_handshake(host: str, port: int, secret: str, timeout: float = 3.0) -> tuple[bool, dict | None, float]:
-    """Performs a live TCP 32-byte handshake, negotiating v11 HMAC-SHA256 first with v10 fallback."""
-    nonce_v11 = os.urandom(8)
-    try:
-        reply_v11, rtt_v11 = _probe_tcp_once(host, port, encode_v11_request(secret, nonce_v11), timeout)
-        decoded_v11 = decode_v11_reply(secret, reply_v11, nonce_v11)
-        if decoded_v11 is not None:
-            return True, decoded_v11, rtt_v11
-    except OSError:
-        pass
-
-    nonce_v10 = os.urandom(8)
-    reply_v10, rtt_v10 = _probe_tcp_once(host, port, encode_v10_request(secret, nonce_v10), timeout)
-    decoded_v10 = decode_v10_reply(secret, reply_v10, nonce_v10)
-    return (decoded_v10 is not None), decoded_v10, rtt_v10
+    """Performs a live TCP 32-byte v11 (HMAC-SHA256) handshake; v10 is no longer negotiated."""
+    nonce = os.urandom(8)
+    reply, rtt = _probe_tcp_once(host, port, encode_v11_request(secret, nonce), timeout)
+    decoded = decode_v11_reply(secret, reply, nonce)
+    return (decoded is not None), decoded, rtt
 
 
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))

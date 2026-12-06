@@ -188,9 +188,11 @@ class TestGgufModelLoading(unittest.TestCase):
         )
         self.assertEqual(st, 200)
 
+        # `?wait=true` makes Rust clusterd run validation synchronously instead of
+        # acknowledging a background reload job with HTTP 200.
         st, reload_err = http_json(
             self.harness.master_url,
-            "/api/engine/reload",
+            "/api/engine/reload?wait=true",
             {
                 "model": inspected["model"],
                 "tuningConfig": {

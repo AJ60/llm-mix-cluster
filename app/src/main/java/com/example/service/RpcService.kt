@@ -1187,6 +1187,22 @@ class RpcService : Service(), ComponentCallbacks2 {
 
         fun currentPairedApiToken(): String? = activeService?.pairedApiToken
 
+        /** Reads the paired token from disk so master calls work before [RpcService] starts. */
+        fun loadPairedApiToken(context: Context): String =
+            context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
+                .getString("paired_api_token", null)
+                ?.takeIf { it.isNotBlank() }
+                .orEmpty()
+
+        fun savePairedApiToken(context: Context, apiToken: String) {
+            val token = apiToken.trim()
+            context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
+                .putString("paired_api_token", token)
+                .apply()
+            activeService?.pairedApiToken = token.ifBlank { null }
+            appendLog(if (token.isNotEmpty()) "Paired master API token updated" else "Paired master API token cleared")
+        }
+
         fun setRamBoostEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
                 .putBoolean("ram_boost_enabled", enabled)
@@ -2800,12 +2816,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val input: InputStream = socket.getInputStream()
                 val output: OutputStream = socket.getOutputStream()
 
-                // Only frames starting with the v10 "NONC" request magic are
-                // handshake requests (the reply uses "GGUF"). The master also
-                // sends a legacy 33-byte ggml-rpc HELLO liveness probe, and
-                // llama.cpp sends inference opcodes during model load — neither
-                // is a v10 handshake and neither should be reported as an
-                // authorization failure.
+                // Only frames starting with the request magic are handshake
+                // requests: v11 "N11C" or legacy v10 "NONC" (replies use "GGUF").
+                // llama.cpp sends inference opcodes during model load; those are
+                // not handshakes and must not be reported as authorization failures.
                 val firstByte = ByteArray(1)
                 if ((runCatching { input.read(firstByte, 0, 1) }.getOrDefault(-1)) != 1) {
                     return@use

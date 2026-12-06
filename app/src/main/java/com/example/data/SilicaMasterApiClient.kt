@@ -1,5 +1,7 @@
 package com.example.data
 
+import android.content.Context
+import com.example.service.RpcService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -61,6 +63,18 @@ data class ChatCompletionMessage(
  */
 object SilicaMasterApiClient {
 
+    @Volatile
+    private var appContext: Context? = null
+
+    /** Called once from the ViewModel so persisted pairing survives before RpcService starts. */
+    fun initialize(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun pairedApiToken(): String? =
+        RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }
+            ?: appContext?.let { ctx -> RpcService.loadPairedApiToken(ctx).takeIf { it.isNotBlank() } }
+
     fun normalizeBaseUrl(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isEmpty()) return "http://127.0.0.1:3000"
@@ -76,7 +90,7 @@ object SilicaMasterApiClient {
         }
     }
 
-    suspend fun probeHealth(baseUrl: String, secret: String): MasterHealthResult =
+    suspend fun probeHealth(baseUrl: String): MasterHealthResult =
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val start = System.currentTimeMillis()
@@ -99,10 +113,7 @@ object SilicaMasterApiClient {
                         connectTimeout = 2000
                         readTimeout = 2500
                         setRequestProperty("Accept", "application/json")
-                        if (secret.isNotBlank()) {
-                            setRequestProperty("X-Cluster-Secret", secret)
-                        }
-                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                        pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
                             setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
@@ -147,7 +158,7 @@ object SilicaMasterApiClient {
             )
         }
 
-    suspend fun fetchModels(baseUrl: String, secret: String): List<String> =
+    suspend fun fetchModels(baseUrl: String): List<String> =
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val altUrl = when {
@@ -163,10 +174,7 @@ object SilicaMasterApiClient {
                         connectTimeout = 2500
                         readTimeout = 3000
                         setRequestProperty("Accept", "application/json")
-                        if (secret.isNotBlank()) {
-                            setRequestProperty("X-Cluster-Secret", secret)
-                        }
-                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                        pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
                             setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
@@ -190,7 +198,7 @@ object SilicaMasterApiClient {
             emptyList()
         }
 
-    suspend fun fetchClusterState(baseUrl: String, secret: String): MasterClusterSnapshot? =
+    suspend fun fetchClusterState(baseUrl: String): MasterClusterSnapshot? =
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val altUrl = when {
@@ -206,10 +214,7 @@ object SilicaMasterApiClient {
                         connectTimeout = 2500
                         readTimeout = 3000
                         setRequestProperty("Accept", "application/json")
-                        if (secret.isNotBlank()) {
-                            setRequestProperty("X-Cluster-Secret", secret)
-                        }
-                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                        pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
                             setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
@@ -270,7 +275,7 @@ object SilicaMasterApiClient {
             null
         }
 
-    suspend fun activateModelOnMaster(baseUrl: String, modelId: String, secret: String): Boolean =
+    suspend fun activateModelOnMaster(baseUrl: String, modelId: String): Boolean =
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val altUrl = when {
@@ -291,10 +296,7 @@ object SilicaMasterApiClient {
                         readTimeout = 4000
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
-                        if (secret.isNotBlank()) {
-                            setRequestProperty("X-Cluster-Secret", secret)
-                        }
-                        com.example.service.RpcService.currentPairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                        pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
                             setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
@@ -334,7 +336,6 @@ object SilicaMasterApiClient {
         messages: List<ChatCompletionMessage>,
         temperature: Float,
         systemPrompt: String,
-        secret: String,
         webToolsEnabled: Boolean = false,
         onDelta: suspend (accumulatedText: String, tokenEstimate: Int, tokPerSec: Float) -> Unit
     ): Result<Triple<String, Float, Long>> = withContext(Dispatchers.IO) {
@@ -366,10 +367,12 @@ object SilicaMasterApiClient {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("Accept", "text/event-stream, application/json")
-                    if (secret.isNotBlank()) {
-                        setRequestProperty("X-Cluster-Secret", secret)
-                        setRequestProperty("Authorization", "Bearer $secret")
-                    }
+                    // Authenticate with the paired master API token (CLUSTER_API_TOKEN). Never send
+                    // the cluster HMAC secret here: the master compares the bearer against its API
+                    // token and forwards Authorization upstream, so a secret yields 401 on LAN.
+                    pairedApiToken()
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { setRequestProperty("Authorization", "Bearer $it") }
                 }
 
                 val msgArray = JSONArray()

@@ -4,7 +4,7 @@ scripts/preflight_local_hardware.py
 Silica Cluster — Real Local Hardware Pre-Flight Readiness Validator.
 
 Verifies that a live Master Coordinator (Rust `clusterd` or Node `server.ts`) is:
-1. Healthy on `/health` and serving the RPC v10 beacon on `/api/cluster/beacon`
+1. Healthy on `/health` and serving the v11 handshake beacon on `/api/cluster/beacon`
 2. Running with real host hardware telemetry (NOT synthetic simulation mode)
 3. Enumerating local GPUs (NVIDIA CUDA / Vulkan dGPU + iGPU) and safe RAM caps
 4. Detecting connected ADB Android phones and verified RPC workers (`nativeRpcReady`, dual ports)
@@ -74,10 +74,10 @@ def main():
         failures.append(f"/health check failed: HTTP {st_h} {health}")
     else:
         runtime = version.get("runtime", health.get("runtime", "unknown")) if st_v == 200 else health.get("runtime", "unknown")
-        proto_v = health.get("rpcProtocolVersion") or 10
+        proto_v = health.get("rpcProtocolVersion") or 11
         print(f"[PASS] Master Online       : {health.get('service')} ({runtime}, protocol v{proto_v})")
 
-    # 2. Beacon v9/v10 (Rust clusterd returns protocolVersion=9, handshakeVersion=10)
+    # 2. Beacon v9/v11 (Rust clusterd returns protocolVersion=9, handshakeVersion=11)
     st_b, beacon = http_json(base_url, "/api/cluster/beacon", token)
     proto_ver = beacon.get("protocolVersion")
     hs_ver = beacon.get("handshakeVersion") or proto_ver
@@ -134,7 +134,7 @@ def main():
             nready = w.get("native_rpc_ready") if "native_rpc_ready" in w else w.get("nativeRpcReady")
             rtt = w.get("rtt_p95_ms") if "rtt_p95_ms" in w else w.get("rttMs", 0.0)
             bw = w.get("bandwidth_mbps") if "bandwidth_mbps" in w else w.get("bandwidthMbps", 0.0)
-            print(f"       - {nid} (v10 :{rport}, ggml :{gport}, nativeRpcReady={nready}, RTT={rtt:.1f}ms, BW={bw:.0f}Mbps)")
+            print(f"       - {nid} (v11 :{rport}, ggml :{gport}, nativeRpcReady={nready}, RTT={rtt:.1f}ms, BW={bw:.0f}Mbps)")
 
         if len(workers) < args.require_workers:
             failures.append(f"Expected at least {args.require_workers} verified workers, found {len(workers)}")

@@ -76,6 +76,10 @@ class SilicaViewModel(
     private var activeStreamJob: Job? = null
     private var lastSyncedPairedAddr: String = ""
 
+    init {
+        SilicaMasterApiClient.initialize(app)
+    }
+
     private val activeMessagesFlow = activeSessionId.flatMapLatest { id ->
         if (id > 0L) repository.observeMessages(id) else flowOf(emptyList())
     }
@@ -367,7 +371,7 @@ class SilicaViewModel(
                     repository.updateEngineConfig { cfg ->
                         cfg.copy(masterBaseUrl = url, clusterSecret = tel.clusterSecret)
                     }
-                    syncWithMaster(url, tel.clusterSecret)
+                    syncWithMaster(url)
                 }
             }
         }
@@ -381,7 +385,7 @@ class SilicaViewModel(
                 val workerActive = tel.workerState == WorkerRunState.RUNNING_USB ||
                     tel.workerState == WorkerRunState.RUNNING_WIFI
                 if (workerActive || masterHealth.value.reachable || clusterSnapshot.value == null) {
-                    syncWithMaster(cfg.masterBaseUrl, cfg.clusterSecret)
+                    syncWithMaster(cfg.masterBaseUrl)
                 }
                 delay(6000L)
             }
@@ -525,8 +529,7 @@ class SilicaViewModel(
             withContext(Dispatchers.IO) {
                 SilicaMasterApiClient.activateModelOnMaster(
                     baseUrl = uiState.value.config.masterBaseUrl,
-                    modelId = modelId,
-                    secret = uiState.value.config.clusterSecret
+                    modelId = modelId
                 )
             }
             syncWithMaster()
@@ -621,7 +624,8 @@ class SilicaViewModel(
         baseUrl: String,
         secret: String,
         temperature: Float,
-        systemPrompt: String
+        systemPrompt: String,
+        apiToken: String = ""
     ) {
         val normalized = SilicaMasterApiClient.normalizeBaseUrl(baseUrl)
         viewModelScope.launch {
@@ -633,8 +637,11 @@ class SilicaViewModel(
                     systemPrompt = systemPrompt.trim()
                 )
             }
+            if (apiToken.isNotBlank()) {
+                RpcService.savePairedApiToken(app, apiToken)
+            }
             RpcService.logEngineEvent("Master endpoint configured -> $normalized")
-            syncWithMaster(normalized, secret)
+            syncWithMaster(normalized)
         }
     }
 
@@ -674,7 +681,7 @@ class SilicaViewModel(
                     clusterSecret = tel.clusterSecret.ifBlank { it.clusterSecret }
                 )
             }
-            syncWithMaster(resolvedUrl, tel.clusterSecret.ifBlank { uiState.value.config.clusterSecret })
+            syncWithMaster(resolvedUrl)
         }
     }
 
@@ -698,7 +705,7 @@ class SilicaViewModel(
                     )
                 }
                 delay(400L)
-                syncWithMaster(url, secret)
+                syncWithMaster(url)
             }
         }
         showQrDialog.value = false
@@ -712,21 +719,20 @@ class SilicaViewModel(
     }
 
     fun syncWithMaster(
-        baseUrl: String = uiState.value.config.masterBaseUrl,
-        secret: String = uiState.value.config.clusterSecret
+        baseUrl: String = uiState.value.config.masterBaseUrl
     ) {
         viewModelScope.launch {
             isProbingMaster.value = true
             val wasReachable = masterHealth.value.reachable
             val normalized = SilicaMasterApiClient.normalizeBaseUrl(baseUrl)
-            val health = SilicaMasterApiClient.probeHealth(normalized, secret)
+            val health = SilicaMasterApiClient.probeHealth(normalized)
             masterHealth.value = health
             if (health.reachable) {
-                val models = SilicaMasterApiClient.fetchModels(normalized, secret)
+                val models = SilicaMasterApiClient.fetchModels(normalized)
                 if (models.isNotEmpty()) {
                     liveModels.value = models
                 }
-                val snap = SilicaMasterApiClient.fetchClusterState(normalized, secret)
+                val snap = SilicaMasterApiClient.fetchClusterState(normalized)
                 clusterSnapshot.value = snap
                 if (snap != null && snap.nodes.isNotEmpty()) {
                     val phoneNode = findLocalWorkerNode(snap)
@@ -1344,7 +1350,6 @@ class SilicaViewModel(
                 messages = historyPayload,
                 temperature = cfg.temperature,
                 systemPrompt = cfg.systemPrompt,
-                secret = cfg.clusterSecret,
                 webToolsEnabled = cfg.webToolsEnabled,
                 onDelta = { text, count, tps ->
                     liveStreamingTokPerSec.value = tps
@@ -1553,7 +1558,7 @@ class SilicaViewModel(
                     label = saved.label,
                     address = saved.address,
                     roleLabel = if (saved.role == "MASTER") "MASTER HUB" else "REMOTE WORKER",
-                    backendDriver = "TCP RPC v9",
+                    backendDriver = "TCP RPC v11",
                     layerRangeLabel = if (saved.lastLatencyMs >= 0L) "Ready for shards" else "Unreachable",
                     allocatedLayers = if (saved.lastLatencyMs >= 0L) 8 else 0,
                     allocatedMb = if (saved.lastLatencyMs >= 0L) 2048L else 0L,

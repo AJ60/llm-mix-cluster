@@ -9,9 +9,11 @@ All notable changes to **ClusterLab** are documented in this file.
 - **Web Settings page:** new `Settings` tab (`src/components/SettingsPage.tsx`, `src/domain/settings.ts`) with theme, update channel, engine defaults (GPU assist, context, agent tools), and session prefs; versioned `localStorage` with legacy theme-key migration + banner.
 - **Tauri desktop MVP:** `src-tauri/` shell that spawns `clusterd` as a loopback sidecar (`--port`, default 3000), health-checks it, and serves `dist/`; killed on app exit.
 - **Engine-side settings endpoint:** `GET/PUT /api/settings` (`silica-core/src/settings_store.rs`) persisting a JSON blob to `%APPDATA%\silica\settings.json` / `~/.config/silica/settings.json` (override `SILICA_SETTINGS_PATH`).
-- **E2E coverage:** `src/__tests__/clusterdE2e.test.ts` — async reload-job lifecycle, sync reload 400, settings endpoint round-trip, chat-session persistence across a clusterd restart, and synthetic two-worker v10 registration.
+- **E2E coverage:** `src/__tests__/clusterdE2e.test.ts` — async reload-job lifecycle, sync reload 400, settings endpoint round-trip, chat-session persistence across a clusterd restart, and synthetic two-worker v11 registration.
 
 ### Fixed
+- **Android master auth:** `streamChatCompletion` sent the cluster HMAC secret as a bearer token (401 on any master with `CLUSTER_API_TOKEN`), and every `SilicaMasterApiClient` call also leaked it via `X-Cluster-Secret`. All master API calls (`probeHealth`, `fetchModels`, `fetchClusterState`, `activateModelOnMaster`, chat) now authenticate with the paired API token only; the unused `secret` parameters were removed from those APIs and `syncWithMaster`.
+- **Handshake v11 only:** the master beacon reports handshake 11 and worker probes/bandwidth checks negotiate v11 HMAC-SHA256 with no v10 fallback; v10 remains decode-only for golden vectors. The default/empty `CLUSTER_SECRET` is rejected for non-loopback worker registration and `clusterd worker` joins.
 - Android ggml/Vulkan CMake configure+link failures (FetchContent subdir skipping, `add_dependencies` on subproject targets, SPIRV-Headers package discovery, host Ninja/glslc/DLL/PATH issues, missing `vulkan.hpp`/`spirv.hpp` in NDK sysroot).
 
 ### Verified

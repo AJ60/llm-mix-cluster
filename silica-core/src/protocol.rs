@@ -106,6 +106,16 @@ pub const BANDWIDTH_REQUEST_MAGIC: &[u8; 4] = b"BWPR";
 pub const BANDWIDTH_REPLY_MAGIC: &[u8; 4] = b"BWOK";
 pub const BANDWIDTH_PROBE_BYTES: usize = 256 * 1024;
 
+/// Well-known fallback secret. Only acceptable for loopback-only development.
+pub const DEFAULT_CLUSTER_SECRET: &str = "clusterd-default-hmac-key";
+
+/// True when the secret is empty or the published default; such a secret must never
+/// authenticate a non-loopback (LAN/Wi-Fi) peer.
+pub fn is_default_cluster_secret(secret: &str) -> bool {
+    let trimmed = secret.trim();
+    trimmed.is_empty() || trimmed == DEFAULT_CLUSTER_SECRET
+}
+
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -716,34 +726,15 @@ fn probe_worker_handshake_version(
 }
 
 /// Performs a live TCP + 32-byte keyed GGUF/RPC handshake probe against a worker.
-/// Prefers v11 (RFC 2104 HMAC-SHA256) and falls back once to legacy v10 for older workers.
+/// Negotiates v11 (RFC 2104 HMAC-SHA256) only; legacy v10 is no longer attempted.
 pub fn probe_worker_handshake(
     addr: SocketAddr,
     secret: &str,
     timeout: Duration,
 ) -> Result<(GgufHandshakeFrame, f64), String> {
-    // Stage 1: native ggml-rpc v7 HELLO is only a liveness probe and never authenticates.
-    {
-        let mut hello = [0u8; 33];
-        hello[0] = 14;
-        hello[1..9].copy_from_slice(&24u64.to_le_bytes());
-        hello[9] = 7;
-        if let Ok(mut native) = TcpStream::connect_timeout(&addr, timeout) {
-            let _ = native.set_read_timeout(Some(Duration::from_millis(200)));
-            let _ = native.set_write_timeout(Some(timeout));
-            let _ = native.write_all(&hello);
-            let _ = native.flush();
-        }
-    }
-
-    // Stage 2: negotiate v11 HMAC-SHA256 first, falling back once to v10.
-    match probe_worker_handshake_version(addr, secret, timeout, HANDSHAKE_VERSION_V11) {
-        Ok(res) => Ok(res),
-        Err(v11_err) => {
-            probe_worker_handshake_version(addr, secret, timeout, HANDSHAKE_VERSION_V10)
-                .map_err(|_| v11_err)
-        }
-    }
+    // v11 (RFC 2104 HMAC-SHA256) only. Legacy v10 primitives remain decode-only for
+    // golden-vector compatibility, but are no longer negotiated with peers.
+    probe_worker_handshake_version(addr, secret, timeout, HANDSHAKE_VERSION_V11)
 }
 
 fn open_authenticated_bandwidth_stream(
@@ -789,13 +780,8 @@ pub fn probe_worker_bandwidth(
     timeout: Duration,
 ) -> Result<f64, String> {
     let mut stream =
-        match open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V11) {
-            Ok(s) => s,
-            Err(v11_err) => {
-                open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V10)
-                    .map_err(|_| v11_err)?
-            }
-        };
+        open_authenticated_bandwidth_stream(addr, secret, timeout, HANDSHAKE_VERSION_V11)
+            .map_err(|error| format!("v11 handshake required for bandwidth probe: {}", error))?;
 
     let payload: Vec<u8> = (0..BANDWIDTH_PROBE_BYTES)
         .map(|i| (i % 251) as u8)
@@ -851,7 +837,7 @@ pub fn probe_worker_link_quality(
             Err(_) => failures += 1,
         }
     }
-    let frame = frame.ok_or_else(|| "All v10 handshake samples failed".to_string())?;
+    let frame = frame.ok_or_else(|| "All v11 handshake samples failed".to_string())?;
     rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let rtt_ms = rtts.iter().sum::<f64>() / rtts.len() as f64;
     let p95_index = (rtts.len() * 95 / 100).min(rtts.len() - 1);
@@ -1126,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_automatically_falls_back_from_v11_to_legacy_v10() {
+    fn probe_rejects_v10_only_worker_without_fallback() {
         use std::net::TcpListener;
         use std::thread;
 
@@ -1135,28 +1121,11 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let server_secret = secret.to_string();
         let server = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut head = [0u8; 4];
-                if stream.read_exact(&mut head).is_err() {
-                    continue;
-                }
-                if head[0] == 14 {
-                    // ggml HELLO liveness packet: ignore rest and wait for next probe
-                    continue;
-                }
-                let mut rest = [0u8; 28];
-                if stream.read_exact(&mut rest).is_err() {
-                    continue;
-                }
-                let mut frame = [0u8; 32];
-                frame[0..4].copy_from_slice(&head);
-                frame[4..32].copy_from_slice(&rest);
-                if &head == HANDSHAKE_MAGIC_V11 {
-                    // Simulate legacy worker that refuses v11 and closes immediately
-                    continue;
-                }
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut frame = [0u8; 32];
+            if stream.read_exact(&mut frame).is_ok() {
+                // A legacy worker only understands v10; it cannot verify the v11 frame.
                 if let Some(req) = decode_v10_request(&server_secret, &frame) {
                     let reply = encode_v10_reply(
                         &server_secret,
@@ -1166,17 +1135,20 @@ mod tests {
                         FLAG_PLATFORM_ANDROID as u16,
                         WorkerHandshakeStatus::Ready,
                     );
-                    stream.write_all(&reply).expect("write v10 reply");
-                    break;
+                    let _ = stream.write_all(&reply);
                 }
             }
         });
 
-        let (frame, _rtt) =
-            probe_worker_handshake(addr, secret, Duration::from_secs(2)).expect("v10 fallback");
-        assert_eq!(frame.rpc_version, HANDSHAKE_VERSION_V10);
-        assert_eq!(frame.negotiated_protocol(), "v10_legacy");
-        assert_eq!(frame.safe_cap_mb, 3072);
+        assert!(probe_worker_handshake(addr, secret, Duration::from_secs(2)).is_err());
         server.join().expect("server");
+    }
+
+    #[test]
+    fn default_cluster_secret_is_detected() {
+        assert!(is_default_cluster_secret(""));
+        assert!(is_default_cluster_secret("  "));
+        assert!(is_default_cluster_secret(" clusterd-default-hmac-key "));
+        assert!(!is_default_cluster_secret("strong-lan-secret"));
     }
 }

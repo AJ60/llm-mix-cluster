@@ -240,8 +240,8 @@ fun SilicaAppScreen(
             uiState = uiState,
             onDismiss = { viewModel.closeModelEndpointSheet() },
             onSelectModel = { modelId -> viewModel.selectModel(modelId) },
-            onSaveEndpoint = { url, secret, temp, sysPrompt ->
-                viewModel.saveMasterEndpointSettings(url, secret, temp, sysPrompt)
+            onSaveEndpoint = { url, secret, apiToken, temp, sysPrompt ->
+                viewModel.saveMasterEndpointSettings(url, secret, temp, sysPrompt, apiToken)
             }
         )
     }

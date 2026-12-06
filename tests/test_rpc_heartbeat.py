@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
 tests/test_rpc_heartbeat.py
-Verifies Silica Cluster core RPC v9 32-byte keyed handshakes, periodic heartbeats,
+Verifies Silica Cluster core RPC v11 32-byte keyed handshakes, periodic heartbeats,
 thermal load shedding, network audit telemetry, and zero-ghost-node unregister
 against QEMU/Alpine Linux virtual machines (or local isolated namespace VMs).
 """
 
+import socket
 import time
 import unittest
 
 from cluster_test_lib import (
     ClusterVmTestHarness,
     compute_cluster_auth_token,
+    decode_v11_reply,
+    encode_v10_request,
     http_json,
     probe_tcp_rpc_handshake,
 )
@@ -37,6 +40,7 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn(beacon.get("service"), ("Silica-Cluster-Master", "Silica Cluster"))
         self.assertIn(beacon.get("protocolVersion"), (9, 10))
+        self.assertEqual(beacon.get("handshakeVersion"), 11)
         self.assertEqual(beacon.get("rpcPort", beacon.get("rpcPortBase")), 50052)
 
     def test_02_32byte_keyed_auth_token_determinism(self):
@@ -47,14 +51,14 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         self.assertEqual(token_a, token_b)
         self.assertNotEqual(token_a, token_bad)
 
-    def test_03_direct_tcp_gguf_rpc_v9_handshake_against_alpine_vms(self):
+    def test_03_direct_tcp_gguf_rpc_v11_handshake_against_alpine_vms(self):
         for ep in (self.harness.worker_1, self.harness.worker_2):
             ok, frame, rtt_ms = probe_tcp_rpc_handshake(
                 ep.host, ep.port, self.harness.cluster_secret
             )
-            self.assertTrue(ok, f"Expected valid GGUF/RPC v10 handshake from {ep.host}:{ep.port}")
+            self.assertTrue(ok, f"Expected valid GGUF/RPC v11 handshake from {ep.host}:{ep.port}")
             assert frame is not None
-            self.assertEqual(frame["rpc_version"], 10)
+            self.assertEqual(frame["rpc_version"], 11)
             self.assertEqual(frame["status"], "READY")
             self.assertEqual(frame["big_cores"], ep.big_cores)
             self.assertGreater(frame["safe_cap_mb"], 0)
@@ -141,6 +145,24 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         st, re_reg = self.harness.register_worker(self.harness.worker_2)
         self.assertEqual(st, 200)
         self.assertTrue(re_reg.get("ok"))
+
+    def test_07_guest_rejects_legacy_v10_nonce_request(self):
+        # v10 is decode-only for golden vectors: the guest must not negotiate it.
+        ep = self.harness.worker_1
+        nonce = b"v10nonce"
+        with socket.create_connection((ep.host, ep.port), timeout=3.0) as sock:
+            sock.settimeout(3.0)
+            sock.sendall(encode_v10_request(self.harness.cluster_secret, nonce))
+            reply = b""
+            while len(reply) < 32:
+                chunk = sock.recv(32 - len(reply))
+                if not chunk:
+                    break
+                reply += chunk
+
+        self.assertEqual(len(reply), 32)
+        self.assertEqual(reply[:4], b"NOPE")
+        self.assertIsNone(decode_v11_reply(self.harness.cluster_secret, reply, nonce))
 
 
 if __name__ == "__main__":

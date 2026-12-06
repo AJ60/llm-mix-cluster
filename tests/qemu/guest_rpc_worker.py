@@ -6,14 +6,17 @@ Silica Cluster Alpine Linux / QEMU Guest RPC Worker Daemon (stdlib only).
 Runs inside a QEMU Alpine Linux VM (reading `silica.*` kernel cmdline args)
 or directly inside an isolated Linux namespace during local verification:
   1. Listens on TCP `RPC_PORT` and enforces the bit-exact 32-byte keyed
-     `GGUF` / RPC v9 / `v1.0.0` binary handshake matching Rust `protocol.rs`,
-     TypeScript `clusterAuth.ts`, and Android `RpcService.kt`.
+     `GGUF` / RPC v11 (`N11C`, RFC 2104 HMAC-SHA256) handshake matching Rust
+     `protocol.rs`, TypeScript `clusterAuth.ts`, and Android `RpcService.kt`.
+     Only v11 is accepted; legacy `NONC` frames get `NOPE`.
   2. Sends periodic HTTP heartbeats to `MASTER_URL/api/cluster/nodes/register`.
   3. On SIGTERM/SIGINT, immediately calls `/api/cluster/nodes/unregister`
      so zero ghost nodes remain on the Master.
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -26,79 +29,40 @@ import time
 import urllib.error
 import urllib.request
 
-HANDSHAKE_CHALLENGE = b"GGUF_PROBE_V10"
-REPLY_CHALLENGE_V10 = b"GGUF_REPLY_V10"
-HANDSHAKE_MAGIC_V10 = b"NONC"
-RPC_PROTOCOL_VERSION = 10
-STOCK_VERSION_TAG = b"v1.0.0\x00\x00"
-MASK_64 = (1 << 64) - 1
+HANDSHAKE_CHALLENGE_V11 = b"GGUF_PROBE_V11"
+REPLY_CHALLENGE_V11 = b"GGUF_REPLY_V11"
+HANDSHAKE_MAGIC_V11 = b"N11C"
+RPC_PROTOCOL_VERSION = 11
 
 
-def rotl64(x: int, k: int) -> int:
-    return (((x << k) & MASK_64) | (x >> (64 - k))) & MASK_64
-
-
-def rotr64(x: int, k: int) -> int:
-    return ((x >> k) | ((x << (64 - k)) & MASK_64)) & MASK_64
-
-
-def compute_cluster_auth_token(secret: str, challenge: bytes = HANDSHAKE_CHALLENGE) -> bytes:
-    state = [
-        0x6A09E667F3BCC908,
-        0xBB67AE8584CAA73B,
-        0x3C6EF372FE94F82B,
-        0xA54FF53A5F1D36F1,
-    ]
-    data = secret.encode("utf-8") + challenge
-    for i, b in enumerate(data):
-        lane = i & 3
-        next_lane = (lane + 1) & 3
-        mixed = rotl64((state[lane] + ((b * 0x9E3779B97F4A7C15) & MASK_64)) & MASK_64, 13)
-        state[lane] = (mixed ^ state[next_lane]) & MASK_64
-
-    for rnd in range(8):
-        for lane in range(4):
-            mul = (state[lane] * 0xBF58476D1CE4E5B9) & MASK_64
-            state[lane] = rotr64((mul + rnd) & MASK_64, 17)
-
-    return b"".join(struct.pack("<Q", w) for w in state)
-
-
-def constant_time_eq(a: bytes, b: bytes) -> bool:
-    if len(a) != len(b):
-        return False
-    diff = 0
-    for x, y in zip(a, b):
-        diff |= x ^ y
-    return diff == 0
-
-
-
-def decode_v10_request(secret: str, frame: bytes) -> bytes | None:
-    if len(frame) < 32 or frame[0:4] != HANDSHAKE_MAGIC_V10:
+def decode_v11_request(secret: str, frame: bytes) -> bytes | None:
+    if len(frame) < 32 or frame[0:4] != HANDSHAKE_MAGIC_V11:
         return None
     nonce = frame[4:12]
-    expected = HANDSHAKE_MAGIC_V10 + nonce + compute_cluster_auth_token(secret, HANDSHAKE_CHALLENGE + nonce)[:20]
-    return nonce if constant_time_eq(frame[12:32], expected[12:32]) else None
+    mac = hmac.new(secret.encode("utf-8"), HANDSHAKE_CHALLENGE_V11 + nonce, hashlib.sha256).digest()
+    return nonce if hmac.compare_digest(frame[12:32], mac[:20]) else None
 
 
-def reply_mac_v10(secret: str, nonce: bytes, cap: int, cores: int, flags: int, status: int) -> bytes:
-    data = REPLY_CHALLENGE_V10 + nonce + struct.pack("<I", cap) + bytes([cores]) + struct.pack("<H", flags) + bytes([status])
-    token = compute_cluster_auth_token(secret, data)
-    return bytes(token[i + 8] ^ token[i + 24] for i in range(8))
+def reply_mac_v11(secret: str, nonce: bytes, cap: int, cores: int, flags: int, status: int) -> bytes:
+    data = (
+        REPLY_CHALLENGE_V11
+        + nonce
+        + struct.pack("<I", cap)
+        + bytes([cores])
+        + struct.pack("<H", flags)
+        + bytes([status])
+    )
+    return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).digest()[:8]
 
 
-def encode_v10_reply(secret: str, nonce: bytes, cap: int, cores: int, flags: int, status: int) -> bytes:
+def encode_v11_reply(secret: str, nonce: bytes, cap: int, cores: int, flags: int, status: int) -> bytes:
     packed = (status & 0xFF) | ((flags & 0xFFFF) << 8) | ((cores & 0xFF) << 24)
-    return b"GGUF" + struct.pack("<I", 10) + nonce + reply_mac_v10(secret, nonce, cap, cores, flags, status) + struct.pack("<II", cap, packed)
-
-
-def encode_handshake_frame(safe_cap_mb: int, big_cores: int, flags: int, status: int = 0) -> bytes:
     return (
         b"GGUF"
         + struct.pack("<I", RPC_PROTOCOL_VERSION)
-        + STOCK_VERSION_TAG
-        + struct.pack("<IIII", safe_cap_mb, big_cores, flags, status)
+        + nonce
+        + reply_mac_v11(secret, nonce, cap, cores, flags, status)
+        + struct.pack("<II", cap, packed)
     )
 
 
@@ -288,14 +252,14 @@ def main():
                 except OSError:
                     pass
                 received = recv_exact(conn, 32)
-                nonce = None if args.rogue or len(received) < 32 else decode_v10_request(args.secret, received[:32])
+                nonce = None if args.rogue else decode_v11_request(args.secret, received[:32])
                 if nonce is None:
                     conn.sendall(b"NOPE" + b"\x00" * 28)
                 else:
                     crit_c = 48.0 if is_android else 88.0
                     warn_c = 43.0 if is_android else 75.0
                     status = 2 if args.temp_c >= crit_c else (1 if args.temp_c >= warn_c else 0)
-                    conn.sendall(encode_v10_reply(args.secret, nonce, safe_cap_mb, args.big_cores, flags, status))
+                    conn.sendall(encode_v11_reply(args.secret, nonce, safe_cap_mb, args.big_cores, flags, status))
                     header = recv_exact(conn, 8)
                     if len(header) == 8 and header[0:4] == b"BWPR":
                         length = struct.unpack("<I", header[4:8])[0]

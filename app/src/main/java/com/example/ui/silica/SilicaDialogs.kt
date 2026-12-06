@@ -48,12 +48,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.ChatSessionEntity
+import com.example.service.RpcService
 import com.example.service.AutoFixAction
 import com.example.service.DiagnosticReport
 import com.example.service.DiagnosticSeverity
@@ -63,12 +65,14 @@ fun ModelAndEndpointDialog(
     uiState: SilicaUiState,
     onDismiss: () -> Unit,
     onSelectModel: (String) -> Unit,
-    onSaveEndpoint: (url: String, secret: String, temperature: Float, systemPrompt: String) -> Unit
+    onSaveEndpoint: (url: String, secret: String, apiToken: String, temperature: Float, systemPrompt: String) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val cfg = uiState.config
+    val context = LocalContext.current
     var urlInput by remember(cfg.masterBaseUrl) { mutableStateOf(cfg.masterBaseUrl) }
     var secretInput by remember(cfg.clusterSecret) { mutableStateOf(cfg.clusterSecret) }
+    var apiTokenInput by remember { mutableStateOf(RpcService.loadPairedApiToken(context)) }
     var tempSlider by remember(cfg.temperature) { mutableFloatStateOf(cfg.temperature) }
     var sysPromptInput by remember(cfg.systemPrompt) { mutableStateOf(cfg.systemPrompt) }
 
@@ -149,6 +153,16 @@ fun ModelAndEndpointDialog(
                         .fillMaxWidth()
                         .testTag("dialog_secret_input")
                 )
+                OutlinedTextField(
+                    value = apiTokenInput,
+                    onValueChange = { apiTokenInput = it },
+                    label = { Text(stringResource(R.string.cmd_paired_api_token_label)) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dialog_api_token_input")
+                )
 
                 Column {
                     Row(
@@ -181,7 +195,7 @@ fun ModelAndEndpointDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSaveEndpoint(urlInput, secretInput, tempSlider, sysPromptInput)
+                    onSaveEndpoint(urlInput, secretInput, apiTokenInput, tempSlider, sysPromptInput)
                     onDismiss()
                 },
                 colors = ButtonDefaults.buttonColors(

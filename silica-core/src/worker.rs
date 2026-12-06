@@ -775,6 +775,18 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         );
     };
 
+    let cluster_secret = std::env::var("CLUSTER_SECRET").unwrap_or_default();
+    let master_is_loopback = master_ip
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or_else(|_| master_ip.eq_ignore_ascii_case("localhost"));
+    if !master_is_loopback && crate::protocol::is_default_cluster_secret(&cluster_secret) {
+        return Err(
+            "Refusing to join a non-loopback Master with a default or empty CLUSTER_SECRET; set a strong CLUSTER_SECRET matching the Master."
+                .to_string(),
+        );
+    }
+
     let safe_cap_mb = ((hw.available_ram_mb * 0.80).min(hw.total_ram_mb * 0.72)).max(256.0) as u64;
     let mut rpc_child = spawn_rpc(&opts, hw.big_cores, safe_cap_mb);
     let mut paused = false;

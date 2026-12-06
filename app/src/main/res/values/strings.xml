@@ -28,6 +28,7 @@
     <string name="cmd_bridge_wifi">Wi-Fi LAN HMAC</string>
     <string name="cmd_master_url_label">Master API URL</string>
     <string name="cmd_cluster_secret_label">Cluster HMAC Secret</string>
+    <string name="cmd_paired_api_token_label">Paired API Token (CLUSTER_API_TOKEN)</string>
     <string name="cmd_ping_sync">Ping &amp; Sync</string>
     <string name="cmd_run_diagnostics">6-Check Diagnostics</string>
     <string name="cmd_clear_logs">Clear</string>
