@@ -48,6 +48,7 @@ ALLOWLIST_PATH = ROOT / "tests" / "fixtures" / "android_register_parity_allowlis
 RUST_SOURCE = ROOT / "silica-core" / "src" / "discovery.rs"
 WORKER_SCRIPT = ROOT / "tests" / "qemu" / "guest_rpc_worker.py"
 UNDOCUMENTED = "undocumented"
+PAYLOAD_ARTIFACT = "android-register-payload"
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -132,16 +133,48 @@ def wire_name(meta):
 
 
 def load_contract(path):
+    """Load the JVM-written payload artifact, failing clearly when it is absent.
+
+    CI produces this file in `android-verify` (`actions/upload-artifact` name
+    `android-register-payload`) and consumes it in `python-e2e` (downloaded to
+    `app/build/parity/`), so a missing file at this point means the Gradle test
+    never wrote it or the artifact download path drifted.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise RuntimeError(
+            f"missing payload artifact {path}\n"
+            "  locally: run `./gradlew :app:testDebugUnitTest` to write "
+            f"{PAYLOAD_PATH}\n"
+            f"  CI: `python-e2e` must download the `{PAYLOAD_ARTIFACT}` artifact "
+            f"from `android-verify` into {PAYLOAD_PATH.parent} (step "
+            "`Download Android register payload contract`)"
+        )
+    if not path.is_file():
+        raise RuntimeError(f"payload artifact {path} is not a file")
+    if path.stat().st_size == 0:
+        raise RuntimeError(f"payload artifact {path} is empty")
     try:
         raw = json.loads(path.read_text())
-    except FileNotFoundError:
-        raise RuntimeError(
-            f"missing {path}; run `./gradlew :app:testDebugUnitTest` first"
-        )
+    except json.JSONDecodeError as err:
+        raise RuntimeError(f"payload artifact {path} is not valid JSON: {err}")
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"payload artifact {path} must be a JSON object")
     variants = raw.get("variants") or {}
     reply_reads = raw.get("replyReads") or {}
-    if not variants or not reply_reads:
-        raise RuntimeError(f"{path} is missing variants/replyReads")
+    if not isinstance(variants, dict) or not variants:
+        raise RuntimeError(
+            f"{path} has no 'variants' object; was it written by "
+            "AndroidRegisterPayloadTest?"
+        )
+    if not isinstance(reply_reads, dict) or not reply_reads:
+        raise RuntimeError(
+            f"{path} has no 'replyReads' object; was it written by "
+            "AndroidRegisterPayloadTest?"
+        )
+    for name, payload in variants.items():
+        if not isinstance(payload, dict) or not payload:
+            raise RuntimeError(f"{path} variant {name!r} is not a non-empty object")
     return variants, reply_reads
 
 
@@ -365,7 +398,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=3213, help="clusterd port for the guard")
     parser.add_argument("--worker-port", type=int, default=51055)
-    parser.add_argument("--payload", type=Path, default=PAYLOAD_PATH)
+    parser.add_argument(
+        "--payload", type=Path, default=PAYLOAD_PATH,
+        help=f"JVM-written payload artifact (CI: the '{PAYLOAD_ARTIFACT}' artifact)",
+    )
     parser.add_argument("--update", action="store_true", help="rewrite the allowlist")
     args = parser.parse_args()
 

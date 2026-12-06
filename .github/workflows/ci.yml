@@ -148,6 +148,8 @@ jobs:
       - name: Run Android worker JVM unit tests
         run: ./gradlew :app:testDebugUnitTest
 
+      # `scripts/check_android_register_parity.py` reads this exact file in
+      # python-e2e; keep the artifact name and path in sync with that step.
       - name: Upload Android register payload contract
         uses: actions/upload-artifact@v4
         with:
@@ -193,7 +195,7 @@ jobs:
       - name: Android <-> silica-core register DTO parity
         env:
           CLUSTER_SECRET: clusterd-default-hmac-key
-        run: python3 scripts/check_android_register_parity.py
+        run: python3 scripts/check_android_register_parity.py --payload app/build/parity/android-register-payload.json
 
       - name: Prepare fake llama-server stub
         run: chmod +x scripts/fake_llama_server.py
