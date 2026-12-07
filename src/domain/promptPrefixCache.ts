@@ -93,10 +93,108 @@ export interface PrefillPlan {
 // ---------------------------------------------------------------------------
 const DEFAULT_MS_PER_TOKEN = 12;
 
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
 // ---------------------------------------------------------------------------
 // In-memory store (process-local; reset via resetPrefixCache)
 // ---------------------------------------------------------------------------
-const store = new Map<string, PrefixCacheEntry>();
+const STORAGE_KEY = 'silica.prefixCache.v2';
+const STORAGE_VERSION = 2;
+const MAX_PERSISTED_ENTRIES = 16;
+const MAX_PERSISTED_CHARS = 256_000;
+
+function storageAvailable(): boolean {
+  try {
+    return typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage !== null;
+  } catch {
+    return false;
+  }
+}
+
+function resolveStorage(storage?: StorageLike | null): StorageLike | null {
+  if (storage !== undefined) return storage;
+  return storageAvailable() ? (globalThis.localStorage as unknown as StorageLike) : null;
+}
+
+function entrySize(entry: PrefixCacheEntry): number {
+  return (entry.prefixText?.length ?? 0) + 64;
+}
+
+export function savePrefixCache(storage?: StorageLike | null): void {
+  const target = resolveStorage(storage);
+  if (!target) return;
+  const candidates = Array.from(store.values())
+    .filter((e) => entrySize(e) <= MAX_PERSISTED_CHARS)
+    .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
+  const selected: PrefixCacheEntry[] = [];
+  let chars = 0;
+  for (const entry of candidates) {
+    if (selected.length >= MAX_PERSISTED_ENTRIES) break;
+    const size = entrySize(entry);
+    if (selected.length > 0 && chars + size > MAX_PERSISTED_CHARS) break;
+    selected.push(entry);
+    chars += size;
+  }
+  try {
+    target.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ version: STORAGE_VERSION, entries: selected })
+    );
+  } catch {
+    // ignore quota/errors
+  }
+}
+
+export function loadPrefixCache(storage?: StorageLike | null): void {
+  const target = resolveStorage(storage);
+  if (!target) return;
+  try {
+    const raw = target.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.version !== STORAGE_VERSION || !Array.isArray(parsed.entries)) {
+      target.removeItem(STORAGE_KEY);
+      return;
+    }
+    Map.prototype.clear.call(store);
+    for (const e of parsed.entries) {
+      if (e && typeof e.key === 'string') {
+        Map.prototype.set.call(store, e.key, e as PrefixCacheEntry);
+      }
+    }
+  } catch {
+    try { target.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+  }
+}
+
+class PersistedPrefixCacheStore extends Map<string, PrefixCacheEntry> {
+  override set(key: string, value: PrefixCacheEntry): this {
+    const r = super.set(key, value);
+    savePrefixCache();
+    return r;
+  }
+  override delete(key: string): boolean {
+    const r = super.delete(key);
+    if (r) savePrefixCache();
+    return r;
+  }
+  override clear(): void {
+    super.clear();
+    const target = resolveStorage();
+    if (target) {
+      try { target.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+    }
+  }
+}
+
+const store = new PersistedPrefixCacheStore();
+
+// Hydrate on module load when storage is available.
+loadPrefixCache();
 
 // Aggregate telemetry
 let sessionHits = 0;
@@ -111,8 +209,12 @@ let ttftMeasurementCount = 0;
 const TTFT_SAMPLE_WINDOW = 5;
 const ttftSamples: number[] = [];
 
-export function resetPrefixCache(): void {
-  store.clear();
+export function resetPrefixCache(options?: { clearStorage?: boolean }): void {
+  if (options?.clearStorage === false) {
+    Map.prototype.clear.call(store);
+  } else {
+    store.clear();
+  }
   sessionHits = 0;
   sessionMisses = 0;
   sessionTokensAvoided = 0;

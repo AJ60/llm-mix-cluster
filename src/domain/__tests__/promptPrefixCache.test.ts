@@ -13,6 +13,8 @@ import {
   invalidatePrefixCacheForBackend,
   invalidatePrefixCacheForSlot,
   isPrefixCacheHonest,
+  loadPrefixCache,
+  StorageLike,
 } from '../promptPrefixCache';
 
 const baseConfig = {
@@ -311,5 +313,44 @@ describe('PromptPrefixCache: measured TTFT feedback', () => {
     recordMeasuredTtft(50, 5);
     resetPrefixCache();
     assert.equal(getCalibratedMsPerToken(), null);
+  });
+});
+
+
+function createMemoryStorage(): StorageLike {
+  const store = new Map<string, string>();
+  return {
+    getItem(key: string) { return store.get(key) ?? null; },
+    setItem(key: string, value: string) { store.set(key, value); },
+    removeItem(key: string) { store.delete(key); },
+  };
+}
+
+describe('PromptPrefixCache: selective persistence', () => {
+  test('persists and rehydrates entries with versioned payload', () => {
+    const storage = createMemoryStorage();
+    globalThis.localStorage = storage as any;
+    resetPrefixCache();
+    preparePrefixCache({ config: baseConfig, messages });
+    const raw = storage.getItem('silica.prefixCache.v2');
+    assert.ok(raw);
+    const parsed = JSON.parse(raw!);
+    assert.equal(parsed.version, 2);
+    assert.ok(Array.isArray(parsed.entries));
+    assert.ok(parsed.entries.length >= 1);
+
+    resetPrefixCache({ clearStorage: false });
+    loadPrefixCache(storage);
+    const hit = preparePrefixCache({ config: baseConfig, messages });
+    assert.equal(hit.cacheHit, true);
+    delete (globalThis as any).localStorage;
+  });
+
+  test('rejects corrupt or wrong-version payloads', () => {
+    const storage = createMemoryStorage();
+    storage.setItem('silica.prefixCache.v2', JSON.stringify({ version: 999, entries: [] }));
+    loadPrefixCache(storage);
+    assert.equal(storage.getItem('silica.prefixCache.v2'), null);
+    delete (globalThis as any).localStorage;
   });
 });
