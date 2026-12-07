@@ -791,16 +791,24 @@ export const ChatTab: React.FC<ChatTabProps> = ({
       ];
 
       // Memory-pressure degradation ladder: apply to actual inference.
+      // Moderate pressure only scales context/output (below); tools and thinking
+      // stay enabled unless pressure reaches 'high' or 'critical'.
       const signal = readMemorySignal();
       const memResult = evaluateMemoryPressure({
         availableRamMb: signal.availableRamMb,
         totalRamMb: signal.totalRamMb,
         trimLevel: 0,
         gpuAdvertised: false,
+        // Thresholds (MB of free RAM): moderate 768, high 512, critical 256.
+        // Justified for a ~1.5 GB browser heap budget: ~50% / 33% / 17%.
+        // Override via MemoryPressureInput.thresholds if a different device
+        // profile needs tuning.
+        thresholds: { moderateMb: 768, highMb: 512, criticalMb: 256, recoverModerateMb: 1024, recoverHighMb: 768 },
       });
       const degraded = memResult.level !== 'none';
-      const disableThinking = degraded || thinkingMode === 'off';
-      const disableTools = degraded || !agentToolsEnabled;
+      const heavyDegraded = memResult.level === 'high' || memResult.level === 'critical';
+      const disableThinking = heavyDegraded || thinkingMode === 'off';
+      const disableTools = heavyDegraded || !agentToolsEnabled;
 
       // Adaptive context scaling: scale few-shot prefix and output budget by pressure.
       const fewShotPairs =
