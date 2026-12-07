@@ -2826,6 +2826,15 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 )
                             }
                             restartAttempt = 0
+                            // Persist an "unstable" latch keyed by device signature so future
+                            // launches skip Vulkan entirely instead of re-probing (and re-crashing).
+                            runCatching {
+                                VulkanDriverStabilityStore.markDriverUnstable(
+                                    context = applicationContext,
+                                    fingerprint = VulkanDriverStabilityStore.currentDeviceFingerprint(),
+                                    reason = "runtime-fault ($failReason)"
+                                )
+                            }
                             continue
                         }
 
