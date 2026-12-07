@@ -75,3 +75,22 @@ export async function probeWebGpu(
     reason: 'WebGPU adapter available',
   };
 }
+
+export interface WebGpuHonestyBadge {
+  label: string;
+  tone: 'ok' | 'warn' | 'neutral';
+}
+
+/**
+ * UI-facing badge for WebGPU honesty. WebGPU is only advertised when an
+ * adapter is actually obtainable; otherwise the badge explains why it is not.
+ */
+export function webGpuHonestyBadge(result: WebGpuProbeResult): WebGpuHonestyBadge {
+  if (result.adapterAvailable) {
+    return { label: 'WebGPU advertised (adapter verified)', tone: 'ok' };
+  }
+  if (result.supported) {
+    return { label: 'WebGPU not advertised (no adapter)', tone: 'warn' };
+  }
+  return { label: 'WebGPU not supported', tone: 'neutral' };
+}

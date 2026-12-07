@@ -6,6 +6,7 @@ All notable changes to **ClusterLab** are documented in this file.
 
 ### Added
 - **Android Vulkan backend unblocked:** `app/src/main/cpp/CMakeLists.txt` now links the real ggml targets (`ggml` → `ggml-base`/`ggml-cpu`/`ggml-rpc`/`ggml-vulkan`) instead of broken imported shims; SPIRV-Headers fetched under a hyphen-free name with a config shim; host shader-gen toolchain (MSYS2 gcc/g++ + Ninja, static-linked `vulkan-shaders-gen`, `glslc` wrapper) so `-PsilicaWithVulkan=true` builds `librpc_server_exec.so` against `libggml-vulkan.so`.
+- **WebGPU honesty badge:** diagnostics now show a WebGPU capability badge that only advertises WebGPU when an adapter is actually obtainable.
 - **Web Settings page:** new `Settings` tab (`src/components/SettingsPage.tsx`, `src/domain/settings.ts`) with theme, update channel, engine defaults (GPU assist, context, agent tools), and session prefs; versioned `localStorage` with legacy theme-key migration + banner.
 - **Tauri desktop MVP:** `src-tauri/` shell that spawns `clusterd` as a loopback sidecar (`--port`, default 3000), health-checks it, and serves `dist/`; killed on app exit.
 - **Engine-side settings endpoint:** `GET/PUT /api/settings` (`silica-core/src/settings_store.rs`) persisting a JSON blob to `%APPDATA%\silica\settings.json` / `~/.config/silica/settings.json` (override `SILICA_SETTINGS_PATH`).

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isWebGpuSupported, probeWebGpu } from '../webGpuProbe';
+import { isWebGpuSupported, probeWebGpu, webGpuHonestyBadge } from '../webGpuProbe';
 
 describe('webGpuProbe', () => {
   it('reports unsupported when gpu is null', async () => {
@@ -42,5 +42,43 @@ describe('webGpuProbe', () => {
   it('isWebGpuSupported checks function presence', () => {
     assert.equal(isWebGpuSupported(undefined), false);
     assert.equal(isWebGpuSupported({ requestAdapter: () => Promise.resolve(null) }), true);
+  });
+});
+
+
+describe('webGpuHonestyBadge', () => {
+  it('marks adapter-available as advertised', () => {
+    const badge = webGpuHonestyBadge({
+      supported: true,
+      adapterAvailable: true,
+      info: null,
+      maxBufferSize: null,
+      reason: 'WebGPU adapter available',
+    });
+    assert.equal(badge.tone, 'ok');
+    assert.match(badge.label, /advertised/);
+  });
+
+  it('marks supported-but-unavailable as not advertised', () => {
+    const badge = webGpuHonestyBadge({
+      supported: true,
+      adapterAvailable: false,
+      info: null,
+      maxBufferSize: null,
+      reason: 'WebGPU supported but no adapter available',
+    });
+    assert.equal(badge.tone, 'warn');
+    assert.match(badge.label, /not advertised/);
+  });
+
+  it('marks unsupported as neutral', () => {
+    const badge = webGpuHonestyBadge({
+      supported: false,
+      adapterAvailable: false,
+      info: null,
+      maxBufferSize: null,
+      reason: 'WebGPU not supported in this browser',
+    });
+    assert.equal(badge.tone, 'neutral');
   });
 });

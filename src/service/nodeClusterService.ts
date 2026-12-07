@@ -7,7 +7,7 @@ import {
   DiagnosticSeverity,
 } from '../types/clustering';
 import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
-import { probeWebGpu } from '../domain/webGpuProbe';
+import { probeWebGpu, webGpuHonestyBadge } from '../domain/webGpuProbe';
 
 const HANDSHAKE_CHALLENGE = new TextEncoder().encode('GGUF_PROBE_V9');
 const MASK_64 = (1n << 64n) - 1n;
@@ -611,18 +611,22 @@ export async function runAutoDiagnosticsSuite(
   }
 
   // 5b. WebGPU honesty: only advertise if an adapter is actually obtainable.
+  const webgpuBadge = webGpuHonestyBadge({
+    supported: telemetry.webgpuSupported,
+    adapterAvailable: telemetry.webgpuAdapterAvailable,
+    info: telemetry.webgpuAdapterInfo ? { device: telemetry.webgpuAdapterInfo } : null,
+    maxBufferSize: null,
+    reason: telemetry.webgpuReason,
+  });
   checks.push({
     id: 'webgpu_honesty',
     title: 'WebGPU Capability',
-    statusText: telemetry.webgpuAdapterAvailable
-      ? 'Adapter available'
-      : telemetry.webgpuSupported
-        ? 'Supported but no adapter'
-        : 'Not supported',
-    plainEnglishTip: telemetry.webgpuAdapterAvailable
-      ? 'WebGPU adapter verified; safe to advertise.'
-      : 'WebGPU will not be advertised unless an adapter is actually obtainable.',
-    severity: telemetry.webgpuSupported && !telemetry.webgpuAdapterAvailable ? 'WARNING' : 'OK',
+    statusText: webgpuBadge.label,
+    plainEnglishTip:
+      telemetry.webgpuAdapterAvailable
+        ? 'WebGPU adapter verified; safe to advertise.'
+        : 'WebGPU will not be advertised unless an adapter is actually obtainable.',
+    severity: webgpuBadge.tone === 'warn' ? 'WARNING' : 'OK',
   });
 
   // 6. Memory Headroom (graceful degradation ladder)
