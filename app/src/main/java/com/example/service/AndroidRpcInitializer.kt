@@ -571,7 +571,10 @@ object VulkanComputeProber {
             )
         }
 
-        if (vulkanVersionCode in 1 until VULKAN_VERSION_1_2) {
+        // When the native bridge is available it is the sole source of truth for the Vulkan API
+        // version (see nativeApiCode below); the PackageManager-derived vulkanVersionCode is only
+        // a fallback fast-reject for devices without a native probe.
+        if (nativeProbeOutput.isNullOrBlank() && vulkanVersionCode in 1 until VULKAN_VERSION_1_2) {
             return reject(
                 reason = "Vulkan $versionLabel < 1.2 (Vulkan 1.2+ & VK_KHR_16bit_storage required) -> forced ARM NEON CPU path (${elapsedMs}ms)",
                 hasCompute = true,
@@ -644,9 +647,10 @@ object VulkanComputeProber {
                 armv80Fallback = true
             )
         }
+        // Native bridge is the sole source of truth: no fallback to the PackageManager-derived
+        // vulkanVersionCode, so an unconfirmed API version fails closed instead of being trusted.
         val effectiveApiCode = when {
             nativeApiCode != null && nativeApiCode > 0 -> nativeApiCode
-            vulkanVersionCode > 0 -> vulkanVersionCode
             else -> 0
         }
         if (requireExplicit16BitVerification && effectiveApiCode < VULKAN_VERSION_1_2) {

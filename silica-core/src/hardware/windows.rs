@@ -222,11 +222,13 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
         };
     // UMA/APU devices share system memory and often report 0 dedicated VRAM. Fall back to a
     // fraction of system RAM so the planner treats them as GPU workers.
-    let (gpu_name, vram_total_mb, vram_free_mb) = if gpu_name.is_some() && vram_total_mb <= 0.0 {
-        (gpu_name, total_ram_mb * 0.5, available_ram_mb * 0.5)
-    } else {
-        (gpu_name, vram_total_mb, vram_free_mb)
-    };
+    let (vram_total_mb, vram_free_mb) = super::apply_uma_vram_fallback(
+        gpu_name.as_deref(),
+        vram_total_mb,
+        vram_free_mb,
+        total_ram_mb,
+        available_ram_mb,
+    );
 
     HostHardwareSnapshot {
         os_name: "windows".to_string(),

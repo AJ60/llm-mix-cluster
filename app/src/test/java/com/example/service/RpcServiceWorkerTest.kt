@@ -214,7 +214,7 @@ class RpcServiceWorkerTest {
             vulkanVersionCode = 0x00403000, // Vulkan 1.3
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | fp16: 1 | 16bit_storage: 1",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api = 1.3 | fp16: 1 | 16bit_storage: 1",
             nativeProbeExitCode = 0,
             elapsedMs = 12L
         )
@@ -588,7 +588,7 @@ class RpcServiceWorkerTest {
             eglRenderer = "Adreno (TM) 740",
             eglVendor = "Qualcomm",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | fp16: 1 | 16bit_storage: 1",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api = 1.3 | fp16: 1 | 16bit_storage: 1",
             nativeProbeExitCode = 0
         )
         val vulkanPlan = RpcInitializer.buildInitializationPlan(

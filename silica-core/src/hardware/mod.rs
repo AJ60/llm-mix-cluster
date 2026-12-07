@@ -248,6 +248,24 @@ pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
     }
 }
 
+/// UMA/APU devices share system memory and often report 0 dedicated VRAM. Fall back to a
+/// fraction of system RAM so the planner treats them as GPU workers instead of silently
+/// degrading them to the CPU/NEON path. Dedicated GPUs (vram_total_mb > 0) are untouched,
+/// and CPU-only systems (no gpu_name) keep 0.
+pub fn apply_uma_vram_fallback(
+    gpu_name: Option<&str>,
+    vram_total_mb: f64,
+    vram_free_mb: f64,
+    total_ram_mb: f64,
+    available_ram_mb: f64,
+) -> (f64, f64) {
+    if gpu_name.is_some() && vram_total_mb <= 0.0 {
+        (total_ram_mb * 0.5, available_ram_mb * 0.5)
+    } else {
+        (vram_total_mb, vram_free_mb)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +292,26 @@ mod tests {
             "a binary that never answers --list-devices must be killed, not awaited (took {:?})",
             elapsed
         );
+    }
+
+    #[test]
+    fn uma_vram_fallback_uses_half_of_system_ram_for_apu() {
+        let (tot, free) = apply_uma_vram_fallback(Some("AMD Radeon 780M"), 0.0, 0.0, 16384.0, 8192.0);
+        assert!((tot - 8192.0).abs() < 1e-9);
+        assert!((free - 4096.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uma_vram_fallback_leaves_dedicated_gpu_untouched() {
+        let (tot, free) = apply_uma_vram_fallback(Some("NVIDIA RTX 3050"), 4096.0, 2048.0, 16384.0, 8192.0);
+        assert!((tot - 4096.0).abs() < 1e-9);
+        assert!((free - 2048.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uma_vram_fallback_keeps_zero_for_cpu_only() {
+        let (tot, free) = apply_uma_vram_fallback(None, 0.0, 0.0, 16384.0, 8192.0);
+        assert!((tot - 0.0).abs() < 1e-9);
+        assert!((free - 0.0).abs() < 1e-9);
     }
 }
