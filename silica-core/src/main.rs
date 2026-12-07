@@ -2359,6 +2359,19 @@ fn plan_to_ui(
         "tierAllocations": plan.tier_allocations,
         "cliArgs": plan.cli_args,
         "recommendedUbatchSize": plan.cli_args.windows(2).find(|pair| pair[0] == "-ub").and_then(|pair| pair[1].parse::<u32>().ok()).unwrap_or(256),
+        "planExplanation": format!(
+            "Selected {:.0} of {:.0} MB safe pool for {:.0} MB model (coverage {:.0}%); effective context {} tokens; fit verdict {}; overflow {:.0} MB; degraded fallback: {}; master-only coverage {:.0}% (solo fit: {}).",
+            plan.total_safe_pool_mb,
+            plan.total_safe_pool_mb,
+            plan.total_model_need_mb,
+            coverage,
+            plan.effective_context,
+            fit_verdict,
+            plan.overflow_mb,
+            plan.degraded_reason.as_deref().unwrap_or("none"),
+            master_only_coverage_pct,
+            master_can_fit_solo
+        ),
     })
 }
 

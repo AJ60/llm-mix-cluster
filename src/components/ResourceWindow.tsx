@@ -149,6 +149,11 @@ export const ResourceWindow: React.FC<ResourceWindowProps> = ({ hardware, plan }
 
       <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono-num">
         Effective context {(plan.effectiveContext ?? 0).toLocaleString()} tokens · handoff {(plan.estimatedHandoffMs ?? 0).toFixed(1)} ms · KV {formatMb(plan.kvCacheTotalMb)}
+        {plan.planExplanation && (
+          <div className="mt-1 text-[10px] text-slate-400 dark:text-slate-500">
+            Plan rationale: {plan.planExplanation}
+          </div>
+        )}
       </div>
     </div>
   );

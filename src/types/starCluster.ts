@@ -713,6 +713,7 @@ export interface StarClusterPlan {
   wifi24GhzRescueActive?: boolean;
   recommendedUbatchSize?: number;
   overallThermalState: ThermalState;
+  planExplanation?: string;
   estimatedClusterTokPerSec: number;
   activeParamsPerTokenB: number;
   totalParamsB: number;

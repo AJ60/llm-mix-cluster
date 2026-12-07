@@ -462,6 +462,8 @@ pub struct ClusterPlanOutput {
     pub invariant_errors: Vec<String>,
     pub nodes: Vec<PlannedNodeAllocation>,
     pub cli_args: Vec<String>,
+    #[serde(default, rename = "planExplanation")]
+    pub plan_explanation: String,
 }
 
 fn short_sha256_hex(input: &str) -> String {
@@ -2277,6 +2279,7 @@ pub fn compute_cluster_plan(
         invariant_errors: Vec::new(),
         nodes: allocations,
         cli_args,
+        plan_explanation: String::new(),
     };
     if let Err(errors) = validate_plan_invariants(&plan, card.block_count) {
         fits_safely = false;
@@ -2287,6 +2290,26 @@ pub fn compute_cluster_plan(
         plan.does_not_fit_reason = does_not_fit_reason;
         plan.invariant_errors = errors;
     }
+    let fit_verdict = if plan.degraded_fallback {
+        "Degraded Fallback"
+    } else if !plan.fits_safely || !plan.invariant_errors.is_empty() {
+        "Does Not Fit"
+    } else if plan.use_no_mmap {
+        "Fast"
+    } else if plan.total_safe_pool_mb >= plan.total_model_need_mb * 0.99 {
+        "Best Fit"
+    } else {
+        "Streaming"
+    };
+    plan.plan_explanation = format!(
+        "Safe pool {:.0} MB for {:.0} MB model need; effective context {} tokens; fit verdict {}; overflow {:.0} MB; degraded fallback: {}.",
+        plan.total_safe_pool_mb,
+        plan.total_model_need_mb,
+        plan.effective_context,
+        fit_verdict,
+        plan.overflow_mb,
+        plan.degraded_reason.as_deref().unwrap_or("none")
+    );
     plan
 }
 
@@ -3583,5 +3606,16 @@ mod tests {
             .iter()
             .any(|b| b.code == "TERNARY_FLASH_ATTN"));
         assert!(report.blockers.iter().any(|b| b.code == "MMPROJ_NOT_FOUND"));
+    }
+
+    #[test]
+    fn plan_explanation_is_populated_and_honest() {
+        let card = sample_card(20, 100.0, ModelArchMode::Dense, None);
+        let nodes = vec![master_node(16384.0, 8192.0)];
+        let cfg = ModelLoadConfig::default();
+        let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
+        assert!(!plan.plan_explanation.is_empty());
+        assert!(plan.plan_explanation.contains("Safe pool"));
+        assert!(plan.plan_explanation.contains("effective context"));
     }
 }

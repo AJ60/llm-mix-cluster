@@ -263,8 +263,10 @@ describe('clusterd canonical HTTP API', () => {
       assert.equal(typeof body.recommendedConfig.recommendedThreads, 'number');
       assert.equal(typeof body.recommendedConfig.adaptiveLoadFactor, 'number');
       assert.ok(
-        body.snapshot.plan === null || typeof body.snapshot.plan.effectiveContext === 'number',
-        'plan must be null without a model or carry effective context'
+        body.snapshot.plan === null ||
+          (typeof body.snapshot.plan.effectiveContext === 'number' &&
+            typeof body.snapshot.plan.planExplanation === 'string'),
+        'plan must be null without a model or carry effective context and explanation'
       );
       console.log('TEST handshake assertions done');
       const hw = await (await fetch(`${harness.baseUrl}/api/cluster/hardware`)).json();
@@ -967,6 +969,7 @@ describe('clusterd canonical HTTP API', () => {
       assert.equal(failBody.rolledBack, true);
       assert.equal(failBody.snapshot?.plan?.fitVerdict, 'Degraded Fallback');
       assert.equal(failBody.snapshot?.plan?.degradedFallback, true);
+      // debug removed
       assert.ok(
         workerA.log.unloadReasons.filter((r) => r === 'reload_rollback').length >= 2,
         `Expected >= 2 reload_rollback unloads on worker A, got A=${JSON.stringify(workerA.log)} B=${JSON.stringify(workerB.log)} verifyReason=${JSON.stringify(verifyFailBody.degradedReason)} loadReason=${JSON.stringify(failBody.degradedReason)}`
