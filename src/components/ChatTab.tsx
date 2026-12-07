@@ -20,8 +20,8 @@ import {
 } from 'lucide-react';
 import { EngineRuntimeStatus, GgufModelPreset, StarClusterPlan } from '../types/starCluster';
 import { splitReasoningContent } from '../domain/reasoningParser';
-import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
-import { preparePrefixCache, recordMeasuredTtft } from '../domain/promptPrefixCache';
+import { adaptContextScaleForTtft, evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
+import { getCalibratedMsPerToken, preparePrefixCache, recordMeasuredTtft } from '../domain/promptPrefixCache';
 import { createSseStreamParser, SseJsonEvent } from '../domain/sseParser';
 
 import {
@@ -811,8 +811,12 @@ export const ChatTab: React.FC<ChatTabProps> = ({
       const disableTools = heavyDegraded || !agentToolsEnabled;
 
       // Adaptive context scaling: scale few-shot prefix and output budget by pressure.
+      const contextScale = adaptContextScaleForTtft(
+        memResult.contextScale,
+        getCalibratedMsPerToken()
+      );
       const fewShotPairs =
-        memResult.contextScale >= 1 ? 2 : memResult.contextScale >= 0.75 ? 1 : 0;
+        contextScale >= 1 ? 2 : contextScale >= 0.75 ? 1 : 0;
 
       // Prompt/prefix cache: reuse cached KV state for the stable prefix (system +
       // few-shot) instead of recomputing prefill. Bookkeeping + telemetry; payload
@@ -857,7 +861,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               : {}),
           ...(disableTools ? {} : { tools: AGENT_TOOLS_SPEC, tool_choice: 'auto' }),
           ...(degraded
-            ? { max_tokens: Math.max(64, Math.round(1024 * memResult.contextScale)) }
+            ? { max_tokens: Math.max(64, Math.round(1024 * contextScale)) }
             : {}),
         }),
         signal: controller.signal,

@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateMemoryPressure, readMemorySignal } from '../memoryPressure';
+import { adaptContextScaleForTtft, evaluateMemoryPressure, readMemorySignal } from '../memoryPressure';
 
 describe('MemoryPressure: degradation ladder', () => {
   test('none when plenty of free RAM', () => {
@@ -102,5 +102,23 @@ describe('MemoryPressure: degradation ladder', () => {
     const none = evaluateMemoryPressure({ availableRamMb: 4096, totalRamMb: 8192 });
     const crit = evaluateMemoryPressure({ availableRamMb: 128, totalRamMb: 8192 });
     assert.ok(crit.concurrencyScale < none.concurrencyScale);
+  });
+});
+
+describe('MemoryPressure: TTFT-adaptive context scaling', () => {
+  test('leaves base scale unchanged when no calibration', () => {
+    assert.equal(adaptContextScaleForTtft(0.75, null), 0.75);
+  });
+
+  test('shrinks context when TTFT is slower than baseline', () => {
+    assert.equal(adaptContextScaleForTtft(1, 24), 0.5);
+  });
+
+  test('never inflates context beyond base scale when faster', () => {
+    assert.equal(adaptContextScaleForTtft(0.75, 6), 0.75);
+  });
+
+  test('clamps extreme slow values to 0.5', () => {
+    assert.equal(adaptContextScaleForTtft(1, 100), 0.5);
   });
 });

@@ -275,3 +275,25 @@ function bumpLevel(l: MemoryPressureLevel): MemoryPressureLevel {
   return 'critical';
 }
 
+
+/**
+ * Adaptive context scaling based on measured TTFT.
+ *
+ * Memory pressure alone (RAM) can miss a slow model: if the calibrated
+ * ms/token is far above the baseline heuristic, shrink the context window
+ * even when RAM is plentiful. A fast model never inflates context beyond the
+ * RAM-derived base scale.
+ */
+export function adaptContextScaleForTtft(
+  baseScale: number,
+  calibratedMsPerToken: number | null,
+  baselineMsPerToken: number = 12
+): number {
+  if (!Number.isFinite(baseScale) || baseScale <= 0) return baseScale;
+  if (calibratedMsPerToken === null || !Number.isFinite(calibratedMsPerToken) || calibratedMsPerToken <= 0) {
+    return baseScale;
+  }
+  const ratio = baselineMsPerToken / calibratedMsPerToken;
+  const ttftScale = Math.min(1, Math.max(0.5, ratio));
+  return Math.min(baseScale, ttftScale);
+}
