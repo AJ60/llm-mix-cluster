@@ -1,0 +1,50 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  authHeaders,
+  clearApiToken,
+  getApiToken,
+  initApiTokenFromUrl,
+  setApiToken,
+} from '../apiAuth.ts';
+
+function setupEnv(search = ''): Map<string, string> {
+  const store = new Map<string, string>();
+  (globalThis as any).sessionStorage = {
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+  };
+  (globalThis as any).window = {
+    location: { pathname: '/app', search },
+    history: { replaceState() {} },
+  };
+  return store;
+}
+
+test('set/get/clear token round-trips through sessionStorage', () => {
+  setupEnv();
+  setApiToken('  abc123  ');
+  assert.equal(getApiToken(), 'abc123');
+  assert.deepEqual(authHeaders(), { Authorization: 'Bearer abc123' });
+  clearApiToken();
+  assert.equal(getApiToken(), '');
+  assert.deepEqual(authHeaders(), {});
+});
+
+test('initApiTokenFromUrl stores token and strips it from the URL', () => {
+  const store = setupEnv('?apiToken=secret&keep=1');
+  let replaced = '';
+  (globalThis as any).window.history.replaceState = (_state: unknown, _title: string, url: string) => {
+    replaced = url;
+  };
+  initApiTokenFromUrl();
+  assert.equal(store.get('silica.api.token.v1'), 'secret');
+  assert.equal(replaced, '/app?keep=1');
+});

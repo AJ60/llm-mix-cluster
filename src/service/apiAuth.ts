@@ -8,6 +8,14 @@ export function setApiToken(token: string): void {
   }
 }
 
+export function clearApiToken(): void {
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // storage unavailable
+  }
+}
+
 export function getApiToken(): string {
   try {
     return sessionStorage.getItem(TOKEN_KEY) || '';
@@ -45,6 +53,7 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   for (const [key, value] of Object.entries(authHeaders())) headers.set(key, value);
   const response = await fetch(input, { ...init, headers });
   if (response.status === 401 && typeof window !== 'undefined') {
+    clearApiToken();
     window.dispatchEvent(new Event(API_UNAUTHORIZED_EVENT));
   }
   return response;
