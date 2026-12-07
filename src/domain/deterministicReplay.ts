@@ -62,8 +62,3 @@ export async function replayDeterministically<T extends ReplayRecord>(
 export function labelUnavailable(label: string, detail?: string): string {
   return detail ? `unavailable: ${label} (${detail})` : `unavailable: ${label}`;
 }
-
-// Backwards/alternative spellings for callers and tests.
-export const deterministicReplay = replayDeterministically;
-export const replayEvents = replayDeterministically;
-export const replayE2E = replayDeterministically;

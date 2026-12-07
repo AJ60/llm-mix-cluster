@@ -8,6 +8,7 @@ import {
 } from '../types/clustering';
 import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
 import { probeWebGpu, webGpuHonestyBadge } from '../domain/webGpuProbe';
+import { labelUnavailable } from '../domain/deterministicReplay';
 
 const HANDSHAKE_CHALLENGE = new TextEncoder().encode('GGUF_PROBE_V9');
 const MASK_64 = (1n << 64n) - 1n;
@@ -686,7 +687,7 @@ export async function runAutoDiagnosticsSuite(
   checks.push({
     id: 'deterministic_replay',
     title: 'Deterministic E2E Replay',
-    statusText: 'Unavailable — no deterministic replay trace recorded',
+    statusText: labelUnavailable('Deterministic E2E Replay', 'no deterministic replay trace recorded'),
     plainEnglishTip:
       'Replay data is not available for this run; live timings are used instead.',
     severity: 'WARNING',
