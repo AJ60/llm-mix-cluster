@@ -122,6 +122,24 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `startup probe log line reports the probe, not a served backend`() {
+        val vk = HardwareProbe.VulkanProbeResult(
+            supported = true,
+            reason = "Vulkan 1.1 Compute + VK_KHR_16bit_storage verified",
+            deviceName = "Mali-G78",
+            vulkanApiVersion = "1.1"
+        )
+        val passed = DeviceTelemetryState(vulkanProbePassed = true, hasVulkan16BitStorage = true)
+        val passedLine = RpcService.vulkanProbeLogLine(passed, vk)
+        assertTrue(passedLine.contains("Vulkan probe: passed"))
+        assertTrue(passedLine.contains("Mali-G78"))
+        assertFalse(passedLine.contains("NEON CPU"))
+
+        val failed = DeviceTelemetryState(vulkanProbePassed = false, hasVulkan16BitStorage = false)
+        assertTrue(RpcService.vulkanProbeLogLine(failed, vk).contains("Vulkan probe: not usable"))
+    }
+
+    @Test
     fun `computeClusterAuthToken is deterministic and verifies valid secrets`() {
         val secret = "silica-test-cluster-secret-2026"
         val tokenA = RpcService.computeClusterAuthToken(secret)

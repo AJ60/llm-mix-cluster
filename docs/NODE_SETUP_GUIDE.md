@@ -129,7 +129,7 @@ The repository contains a complete, production-ready **Jetpack Compose Android a
 
 #### Key Features of the Native Android App:
 - **Foreground Worker Service (`RpcService.kt`)**: Launches `librpc_server_exec.so` inside a `FOREGROUND_SERVICE_DATA_SYNC` lifecycle, holding a `PARTIAL_WAKE_LOCK` and Wi-Fi multicast lock so Android's OS never pauses execution while the screen is off or in background.
-- **Hardware Acceleration Support**: Supports Vulkan 1.3 Compute (`VK_KHR_16bit_storage`), `ARMv8.2-A + dotprod` (`i8mm`), and baseline NEON fallbacks.
+- **Hardware Acceleration Support**: Supports Vulkan 1.1+ Compute (`VK_KHR_16bit_storage`), `ARMv8.2-A + dotprod` (`i8mm`), and baseline NEON fallbacks.
 - **16 KB ELF Page Alignment**: Fully compatible with Android 15 & Android 16 (API 28..36).
 - **Built-in Camera QR Scanner**: Point the phone camera at the PC screen's 21×21 QR code for instantaneous pairing.
 - **LMK & Thermal Watchdog**: Auto-sheds layers if device temperature approaches $45^\circ\text{C}$ or if memory exceeds $50\%$ physical RAM.
@@ -141,6 +141,30 @@ The repository contains a complete, production-ready **Jetpack Compose Android a
 4. Connect your Android device or select an emulator.
 5. Click **Run 'app'** (`Shift + F10`) or **Build -> Build Bundle(s) / APK(s) -> Build APK(s)**.
 6. The compiled APK will be output to `app/build/outputs/apk/debug/app-debug.apk`.
+
+#### Confirming the Served Compute Device (ADB checklist)
+
+The Vulkan probe describes the phone's hardware; the device actually serving tensors is chosen when the ggml RPC backend starts. On a phone that `adb devices` lists as `device`:
+
+```bash
+# Install and start the worker (RpcService itself is not exported; the control activity is)
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb reverse tcp:3000 tcp:3000
+adb shell am start -n com.aistudio.clusterlab.kxmpzq/com.example.service.RpcControlActivity
+
+# 1. Device actually served: GPU = a Vulkan device was obtained, CPU = fallback
+adb logcat -s SilicaRpcService:D SilicaRpcNative:D | grep -m1 "ggml_rpc_device_type="
+
+# 2. Probe verdict, for comparison (it can pass while step 1 says CPU)
+adb logcat -s SilicaRpcService:D | grep -m1 "Vulkan probe:"
+
+# 3. What the worker advertises to the master: a CPU device must show a CPU backendType
+#    and vramTotalMb 0. Add -H "Authorization: Bearer $CLUSTER_API_TOKEN" if the master sets one.
+curl -s http://127.0.0.1:3000/api/cluster/state \
+  | python3 -c "import json,sys; [print(n['label'], n.get('backendType'), n.get('vramTotalMb')) for n in json.load(sys.stdin)['nodes'] if n.get('osType')=='android']"
+```
+
+`CPU` in step 1 means the GPU is deliberately unused: the probe rejected the driver, the APK was built without the Vulkan backend, or Vulkan device creation failed. The notification and the app's backend tiles show that same CPU backend.
 
 #### What the Termux Setup Does:
 - **16 KB ELF Page Alignment**: Compiles with `-Wl,-z,max-page-size=16384` for full compatibility with Android 15 and Android 16 (API 35/36).

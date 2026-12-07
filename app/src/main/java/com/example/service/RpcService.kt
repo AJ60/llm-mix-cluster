@@ -942,6 +942,22 @@ class RpcService : Service(), ComponentCallbacks2 {
                 vulkanFallbackActive = snap.vulkanFallbackActive
             )
 
+        /**
+         * Startup event-log line for the Vulkan probe. It reports the probe verdict only; the
+         * device actually serving tensors is reported separately by `ggml_rpc_device_type=`,
+         * so this line must not claim a backend.
+         */
+        internal fun vulkanProbeLogLine(
+            snap: DeviceTelemetryState,
+            vk: HardwareProbe.VulkanProbeResult
+        ): String = if (snap.vulkanProbePassed && snap.hasVulkan16BitStorage) {
+            "[rpc-init] Vulkan probe: passed — API ${vk.vulkanApiVersion} compute + VK_KHR_16bit_storage present " +
+                "(${vk.deviceName}, push=${vk.maxPushConstantsSize}B); the served device is reported when the ggml RPC backend starts."
+        } else {
+            "[rpc-init] Vulkan probe: not usable — API ${vk.vulkanApiVersion} / VK_KHR_16bit_storage unavailable or driver unstable " +
+                "(${vk.reason}); requesting the ARMv8.0-A NEON CPU path."
+        }
+
         internal fun advertiseVulkanGpu(
             probePassed: Boolean,
             has16BitStorage: Boolean,
@@ -1855,14 +1871,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             libDir = "$startupLibDir:$nativeDir",
             forceRefresh = true
         )
-        val snap = _telemetry.value
-        appendLog(
-            if (startupProbe.vulkanReady && snap.hasVulkan16BitStorage) {
-                "RpcService initialized on API ${Build.VERSION.SDK_INT} (${Build.MODEL}) — Vulkan 1.2+ & VK_KHR_16bit_storage verified (${snap.activeBackend.label})"
-            } else {
-                "RpcService initialized on API ${Build.VERSION.SDK_INT} (${Build.MODEL}) — Vulkan 1.2+ / VK_KHR_16bit_storage unavailable or unstable; forced ${snap.activeBackend.label}"
-            }
-        )
+        appendLog(vulkanProbeLogLine(_telemetry.value, startupProbe.vulkan))
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -2535,17 +2544,7 @@ class RpcService : Service(), ComponentCallbacks2 {
             }
 
             val probedSnap = _telemetry.value
-            if (probedSnap.vulkanProbePassed && probedSnap.hasVulkan16BitStorage) {
-                appendLog(
-                    "[rpc-init] Verified Vulkan ${probedSnap.vulkanApiVersion} (1.2+) compute + VK_KHR_16bit_storage " +
-                        "(${startupVk.deviceName}, push=${startupVk.maxPushConstantsSize}B) -> ${probedSnap.activeBackend.label}"
-                )
-            } else {
-                appendLog(
-                    "[rpc-init] Vulkan 1.2+ / VK_KHR_16bit_storage unavailable or driver unstable -> forcing NEON-optimized CPU backend " +
-                        "(${probedSnap.activeBackend.label}; reason: ${startupVk.reason})"
-                )
-            }
+            appendLog(vulkanProbeLogLine(probedSnap, startupVk))
 
             if (activeBin != null) {
 
