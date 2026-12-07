@@ -71,7 +71,7 @@ struct ReloadJob {
     pct: u8,
     phase: String,
     message: String,
-    started_at: u64,
+    seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +109,7 @@ struct AppState {
     reload_jobs: Arc<RwLock<std::collections::HashMap<String, ReloadJob>>>,
     reload_active_job: Arc<RwLock<Option<String>>>,
     reload_job_seq: Arc<AtomicU64>,
+    reload_event_seq: Arc<AtomicU64>,
     assignment_epoch: Arc<AtomicU64>,
     baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
     pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
@@ -850,15 +851,13 @@ async fn rollback_worker_allocations(
 }
 
 fn reload_event(state: &AppState, phase: &str, pct: u8, message: &str) {
+    let event_seq = state.reload_event_seq.fetch_add(1, Ordering::Relaxed);
     let event = serde_json::json!({
         "type": "reload",
         "phase": phase,
         "pct": pct,
         "message": message,
-        "ts": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
+        "seq": event_seq,
     });
     let _ = state.engine.events_tx.send(event.to_string());
 }
@@ -922,20 +921,14 @@ async fn reload_model_handler(
             .into_response();
     }
 
-    let id = format!(
-        "reload-{}",
-        state.reload_job_seq.fetch_add(1, Ordering::Relaxed)
-    );
-    let started_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let job_seq = state.reload_job_seq.fetch_add(1, Ordering::Relaxed);
+    let id = format!("reload-{}", job_seq);
     {
         let mut jobs = state.reload_jobs.write().await;
         if jobs.len() >= 64 {
             if let Some(oldest_key) = jobs
                 .iter()
-                .min_by_key(|(_, job)| job.started_at)
+                .min_by_key(|(_, job)| job.seq)
                 .map(|(k, _)| k.clone())
             {
                 jobs.remove(&oldest_key);
@@ -949,7 +942,7 @@ async fn reload_model_handler(
                 pct: 0,
                 phase: "accepted".to_string(),
                 message: "Reload request accepted".to_string(),
-                started_at,
+                seq: job_seq,
             },
         );
     }
@@ -4298,6 +4291,7 @@ async fn main() {
         reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
         reload_active_job: Arc::new(RwLock::new(None)),
         reload_job_seq: Arc::new(AtomicU64::new(1)),
+        reload_event_seq: Arc::new(AtomicU64::new(1)),
         assignment_epoch: Arc::new(AtomicU64::new(1)),
         baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
         pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -4570,6 +4564,7 @@ mod tests {
             reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
             reload_active_job: Arc::new(RwLock::new(None)),
             reload_job_seq: Arc::new(AtomicU64::new(1)),
+        reload_event_seq: Arc::new(AtomicU64::new(1)),
             assignment_epoch: Arc::new(AtomicU64::new(1)),
             baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),

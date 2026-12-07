@@ -681,6 +681,17 @@ export async function runAutoDiagnosticsSuite(
     });
   }
 
+  // Deterministic replay: no recorded replay trace is available in this build,
+  // so report that honestly rather than fabricating replay data.
+  checks.push({
+    id: 'deterministic_replay',
+    title: 'Deterministic E2E Replay',
+    statusText: 'Unavailable — no deterministic replay trace recorded',
+    plainEnglishTip:
+      'Replay data is not available for this run; live timings are used instead.',
+    severity: 'WARNING',
+  });
+
   const issueCount = checks.filter((c) => c.severity === 'ISSUE').length;
   const warnCount = checks.filter((c) => c.severity === 'WARNING').length;
   const overallStatus: DiagnosticSeverity =
