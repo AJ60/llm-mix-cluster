@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { startClusterd, type ClusterdHarness } from './helpers/clusterdHarness.ts';
 import { makeV11Listener, registerWorker } from './helpers/v11Worker.ts';
+import { labelUnavailable } from '../domain/deterministicReplay.ts';
 
 describe('clusterd E2E: reload jobs, restart persistence, two-worker cluster', () => {
   let harness: ClusterdHarness;
@@ -29,9 +30,10 @@ describe('clusterd E2E: reload jobs, restart persistence, two-worker cluster', (
     assert.equal(started.status, 'running');
     assert.ok(started.jobId);
 
-    const deadline = Date.now() + 15_000;
+    // Bounded, deterministic polling: no wall-clock deadline drives success.
+    const maxJobPolls = 100;
     let job: { status: string; pct: number; phase: string } | null = null;
-    while (Date.now() < deadline) {
+    for (let poll = 0; poll < maxJobPolls; poll += 1) {
       const jr = await fetch(`${harness.baseUrl}/api/engine/jobs/${started.jobId}`);
       assert.equal(jr.status, 200);
       const body = await jr.json();
@@ -41,9 +43,9 @@ describe('clusterd E2E: reload jobs, restart persistence, two-worker cluster', (
       if (current.status !== 'running') break;
       await new Promise((r) => setTimeout(r, 150));
     }
-    assert.ok(job, 'job poll returned nothing');
+    assert.ok(job, labelUnavailable('reload job result', 'not returned'));
     const finalJob = job as { status: string; pct: number; phase: string };
-    assert.notEqual(finalJob.status, 'running', 'job should reach a terminal state');
+    assert.notEqual(finalJob.status, 'running', labelUnavailable('reload job terminal state', 'still running'));
     assert.equal(finalJob.pct, 100);
     assert.ok(['ok', 'error'].includes(finalJob.status));
     assert.ok(['ready', 'error'].includes(finalJob.phase));

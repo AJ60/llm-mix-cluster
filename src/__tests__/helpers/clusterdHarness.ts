@@ -153,8 +153,10 @@ export async function startClusterd(
     stderr += chunk.toString();
   });
   const baseUrl = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
+  // Bounded, deterministic readiness polling: no wall-clock deadline drives
+  // success; each attempt is an explicit, countable step.
+  const maxReadyAttempts = 150;
+  for (let readyAttempt = 0; readyAttempt < maxReadyAttempts; readyAttempt += 1) {
     if (child.exitCode !== null) {
       throw new Error(`clusterd exited (${child.exitCode}): ${stderr.slice(-2000)}`);
     }
