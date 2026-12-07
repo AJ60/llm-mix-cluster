@@ -49,6 +49,7 @@ import {
   createDefaultSseStreamStatus,
   loadChatStateCache,
 } from './domain/chatStateCache';
+import { invalidatePrefixCacheForSlot } from './domain/promptPrefixCache';
 import {
   ChatSessionDetail,
   ChatSessionSummary,
@@ -348,6 +349,7 @@ export function App() {
     async (id: string) => {
       flushChatSave();
       try {
+        invalidatePrefixCacheForSlot(id);
         await deleteChatSession(id);
         const remaining = chatSessions.filter((session) => session.id !== id);
         setChatSessions(remaining);
