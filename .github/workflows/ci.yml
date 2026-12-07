@@ -166,6 +166,14 @@ jobs:
       - name: Build Vulkan probe native libraries
         run: ./gradlew :app:externalNativeBuildDebug --stacktrace
 
+      - name: Run native Vulkan probe unit tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror \
+            -I"${{ runner.temp }}/silica-vulkan-sdk/include" \
+            app/src/main/cpp/rpc_server_test.cpp \
+            -ldl -pthread -o /tmp/rpc_server_test
+          /tmp/rpc_server_test
+
       # Surface failing test names as check annotations: job logs need repo-admin
       # rights, annotations do not, and a red run otherwise says nothing.
       - name: Run Android worker JVM unit tests
