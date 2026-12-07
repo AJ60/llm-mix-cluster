@@ -906,6 +906,9 @@ inline std::string format_probe_report(const RpcBackendConfig& cfg) {
         << " | 16bit_storage: " << (cfg.vulkan_probe.storage_buffer_16bit_access ? 1 : 0)
         << " | maxPushConstantsSize=" << cfg.vulkan_probe.max_push_constants_size
         << "\n";
+    oss << "rpc_backend_device_name=" << cfg.vulkan_probe.device_name << "\n";
+    oss << "rpc_backend_api_version=" << format_vk_version(cfg.vulkan_probe.api_version) << "\n";
+    oss << "rpc_backend_max_push_constants=" << cfg.vulkan_probe.max_push_constants_size << "\n";
     oss << "rpc_backend_gpu_enabled=" << (cfg.gpu_backend_enabled ? 1 : 0) << "\n";
     oss << "rpc_backend_zero_fallback_cpu=" << ((!cfg.gpu_backend_enabled && cfg.mode == RpcBackendMode::ARMV8_0_NEON_CPU) ? 1 : 0) << "\n";
     oss << "rpc_backend_vk_12_plus=" << (vk_12_plus ? 1 : 0) << "\n";

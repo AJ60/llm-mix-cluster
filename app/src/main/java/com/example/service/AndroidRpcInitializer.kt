@@ -153,59 +153,50 @@ object VulkanComputeProber {
      * or JNI `NativeVulkanBridge`) or ggml-vulkan device listings for `maxPushConstantsSize` and
      * `VK_KHR_16bit_storage`.
      */
+    /**
+     * Pure parser for the strict `rpc_backend_*=value` probe contract emitted by the native
+     * RPC server. Only strict lines are consumed; freeform log lines are ignored on purpose
+     * so a malformed/translated log can never silently populate device properties.
+     */
     fun parsePhysicalDevicePropertiesOutput(output: String?): HardwareProbe.VulkanPhysicalDevicePropsParsed {
         if (output.isNullOrBlank()) return HardwareProbe.VulkanPhysicalDevicePropsParsed()
-        val pushMatch = Regex(
-            """(?:maxPushConstantsSize|max_push_constants_size)\s*[:=]\s*(\d+)""",
-            RegexOption.IGNORE_CASE
-        ).find(output)
-        val pushBytes = pushMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
-
-        val lower = output.lowercase()
-        val has16Bit = when {
-            lower.contains("vk_khr_16bit_storage=0") ||
-                lower.contains("vk_khr_16bit_storage: 0") ||
-                lower.contains("vk_khr_16bit_storage=false") ||
-                lower.contains("rpc_backend_vk_16bit_storage=0") ||
-                lower.contains("16bit_storage: 0") ||
-                lower.contains("16bit_storage=0") ||
-                lower.contains("storagebuffer16bitaccess=0") -> false
-            lower.contains("vk_khr_16bit_storage=1") ||
-                lower.contains("vk_khr_16bit_storage: 1") ||
-                lower.contains("vk_khr_16bit_storage=true") ||
-                lower.contains("rpc_backend_vk_16bit_storage=1") ||
-                lower.contains("16bit_storage: 1") ||
-                lower.contains("16bit_storage=1") ||
-                lower.contains("storagebuffer16bitaccess=1") -> true
+        val values = linkedMapOf<String, String>()
+        for (raw in output.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val key = line.substring(0, eq).trim()
+            if (!key.startsWith("rpc_backend_")) continue
+            val value = line.substring(eq + 1).trim()
+            values[key] = value
+        }
+        val pushBytes = values["rpc_backend_max_push_constants"]?.toIntOrNull()
+        val has16Bit = when (values["rpc_backend_vk_16bit_storage"]) {
+            "1", "true" -> true
+            "0", "false" -> false
             else -> null
         }
-        val gpuEnabled = when {
-            lower.contains("rpc_backend_gpu_enabled=0") ||
-                lower.contains("rpc_backend_device=cpu") -> false
-            lower.contains("rpc_backend_gpu_enabled=1") -> true
+        val gpuEnabled = when (values["rpc_backend_gpu_enabled"]) {
+            "1", "true" -> true
+            "0", "false" -> false
             else -> null
         }
-        val driverReliable = when {
-            lower.contains("rpc_backend_driver_reliable=0") -> false
-            lower.contains("rpc_backend_driver_reliable=1") -> true
+        val driverReliable = when (values["rpc_backend_driver_reliable"]) {
+            "1", "true" -> true
+            "0", "false" -> false
             else -> null
         }
-        val hasComputeQueue = when {
-            lower.contains("rpc_backend_vk_compute=0") ||
-                lower.contains("compute_queue=0") -> false
-            lower.contains("rpc_backend_vk_compute=1") ||
-                lower.contains("compute_queue=1") -> true
+        val hasComputeQueue = when (values["rpc_backend_vk_compute"]) {
+            "1", "true" -> true
+            "0", "false" -> false
             else -> null
         }
-        val apiMatch = Regex("""\bapi\s*=\s*(\d+)\.(\d+)""", RegexOption.IGNORE_CASE).find(output)
-        val parsedApiCode = apiMatch?.let { m ->
-            val major = m.groupValues[1].toIntOrNull()
-            val minor = m.groupValues[2].toIntOrNull()
-            if (major != null && minor != null) {
-                (major shl 22) or (minor shl 12)
-            } else {
-                null
-            }
+        val apiCode = values["rpc_backend_api_version"]?.let { v ->
+            val parts = v.split('.')
+            val major = parts.getOrNull(0)?.toIntOrNull()
+            val minor = parts.getOrNull(1)?.toIntOrNull()
+            if (major != null && minor != null) (major shl 22) or (minor shl 12) else null
         }
         return HardwareProbe.VulkanPhysicalDevicePropsParsed(
             maxPushConstantsSize = pushBytes,
@@ -213,7 +204,7 @@ object VulkanComputeProber {
             rpcBackendGpuEnabled = gpuEnabled,
             driverReliable = driverReliable,
             hasVulkanCompute = hasComputeQueue,
-            vulkanApiVersionCode = parsedApiCode
+            vulkanApiVersionCode = apiCode
         )
     }
 

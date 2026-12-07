@@ -214,7 +214,7 @@ class RpcServiceWorkerTest {
             vulkanVersionCode = 0x00403000, // Vulkan 1.3
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api = 1.3 | fp16: 1 | 16bit_storage: 1",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api = 1.3 | fp16: 1 | 16bit_storage: 1\nrpc_backend_api_version=1.3\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 740",
             nativeProbeExitCode = 0,
             elapsedMs = 12L
         )
@@ -268,7 +268,7 @@ class RpcServiceWorkerTest {
             vulkanVersionCode = 0x00403000,
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
-            nativeProbeOutput = "ggml_vulkan: device lacks VK_KHR_16bit_storage (storageBuffer16BitAccess=0)",
+            nativeProbeOutput = "ggml_vulkan: device lacks VK_KHR_16bit_storage (storageBuffer16BitAccess=0)\nrpc_backend_vk_16bit_storage=0",
             nativeProbeExitCode = 0
         )
         assertFalse(probeRejected.supported)
@@ -588,7 +588,7 @@ class RpcServiceWorkerTest {
             eglRenderer = "Adreno (TM) 740",
             eglVendor = "Qualcomm",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api = 1.3 | fp16: 1 | 16bit_storage: 1",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api = 1.3 | fp16: 1 | 16bit_storage: 1\nrpc_backend_api_version=1.3\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 740",
             nativeProbeExitCode = 0
         )
         val vulkanPlan = RpcInitializer.buildInitializationPlan(
@@ -630,7 +630,7 @@ class RpcServiceWorkerTest {
         )
 
         // 1. Parse rpc_server.cpp probe output with low maxPushConstantsSize (128 < 256)
-        val lowPushOutput = "ggml_vulkan: 0 = Mali-G76 | api=1.2 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=128"
+        val lowPushOutput = "rpc_backend_device_name=Mali-G76\nrpc_backend_api_version=1.2\nrpc_backend_max_push_constants=128\nrpc_backend_vk_16bit_storage=1"
         val parsed = HardwareProbe.parsePhysicalDevicePropertiesOutput(lowPushOutput)
         assertEquals(128, parsed.maxPushConstantsSize)
         assertEquals(true, parsed.hasVkKhr16BitStorage)
@@ -1074,7 +1074,7 @@ class RpcServiceWorkerTest {
             eglRenderer = "Adreno (TM) 740",
             eglVendor = "Qualcomm",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api=1.3 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_vk_16bit_storage=1",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api=1.3 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_api_version=1.3\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 740",
             nativeProbeExitCode = 0
         )
         val verifiedExec = RpcInitializer.executeStartupSequence(
@@ -1178,7 +1178,7 @@ class RpcServiceWorkerTest {
             vulkanVersionCode = 0x00403000,
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = SwiftShader Device | api=1.3 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
+            nativeProbeOutput = "ggml_vulkan: 0 = SwiftShader Device | api=1.3 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_api_version=1.3\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=SwiftShader Device",
             nativeProbeExitCode = 0
         )
         assertFalse(swiftShaderProbe.supported)
@@ -1192,14 +1192,14 @@ class RpcServiceWorkerTest {
             vulkanVersionCode = 0x00403000,
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api=1.3 | VK_KHR_16bit_storage=1 | storageBuffer16BitAccess=0 | maxPushConstantsSize=256",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | api=1.3 | VK_KHR_16bit_storage=1 | storageBuffer16BitAccess=0 | maxPushConstantsSize=256\nrpc_backend_api_version=1.3\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=0\nrpc_backend_device_name=Adreno (TM) 740",
             nativeProbeExitCode = 0
         )
         assertFalse(partial16Bit.supported)
         assertFalse(partial16Bit.has16BitStorage)
 
         // 4. Device with VK_KHR_16bit_storage but lacking VK_QUEUE_COMPUTE_BIT -> seamless ARM NEON CPU fallback
-        val noComputeQueueOutput = "ggml_vulkan: 0 = Display-Only GPU | api=1.3 | compute_queue=0 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_vk_compute=0"
+        val noComputeQueueOutput = "ggml_vulkan: 0 = Display-Only GPU | api=1.3 | compute_queue=0 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_api_version=1.3\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_vk_compute=0\nrpc_backend_device_name=Display-Only GPU"
         val parsedNoCompute = HardwareProbe.parsePhysicalDevicePropertiesOutput(noComputeQueueOutput)
         assertEquals(false, parsedNoCompute.hasVulkanCompute)
 
@@ -1236,7 +1236,7 @@ class RpcServiceWorkerTest {
             vulkanDeqpLevel = 0x07E70301,
             eglRenderer = "Adreno (TM) 650",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.2 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.2 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_api_version=1.2\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 650",
             nativeProbeExitCode = 0
         )
         assertTrue(vk12Accepted.supported)
@@ -1256,7 +1256,7 @@ class RpcServiceWorkerTest {
             vulkanDeqpLevel = 0x07E70301,
             eglRenderer = "Adreno (TM) 650",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.1 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.1 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_api_version=1.1\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 650",
             nativeProbeExitCode = 0
         )
         assertFalse(vk11Rejected.supported)
@@ -1277,7 +1277,7 @@ class RpcServiceWorkerTest {
             vulkanDeqpLevel = 0x07E70301,
             eglRenderer = "Adreno (TM) 650",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.0 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_gpu_enabled=0",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.0 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_api_version=1.0\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 650",
             nativeProbeExitCode = 0
         )
         assertFalse(vk11NativeRejected.supported)
@@ -1312,7 +1312,7 @@ class RpcServiceWorkerTest {
             vulkanDeqpLevel = 0x07E70301,
             eglRenderer = "Adreno (TM) 740",
             hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 740 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256\nrpc_backend_max_push_constants=256\nrpc_backend_vk_16bit_storage=1\nrpc_backend_device_name=Adreno (TM) 740",
             nativeProbeExitCode = 0
         )
         assertFalse(unconfirmedVersionVk.supported)
