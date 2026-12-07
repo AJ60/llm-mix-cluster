@@ -380,7 +380,9 @@ jobs:
         run: |
           echo "sdk.dir=${ANDROID_HOME}" > local.properties
           chmod +x ./gradlew
-          ./gradlew :app:assembleDebug --stacktrace
+          # Nightly-only: compile the Vulkan/ggml backend (SILICA_WITH_VULKAN) so the
+          # code path stays buildable even though runtime enablement is deferred.
+          ./gradlew :app:assembleDebug --stacktrace -PsilicaWithVulkan=true
 
       - name: Upload nightly artifacts
         uses: actions/upload-artifact@v4
