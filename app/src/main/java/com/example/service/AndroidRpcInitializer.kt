@@ -1327,14 +1327,22 @@ object RpcInitializer {
             }
             processEnv["SILICA_CPU_EXEC_PATH"] = cpuExecProfile
             processEnv["OMP_PROC_BIND"] = "close"
-            processEnv["OMP_PLACES"] = "cores"
+            processEnv["OMP_PLACES"] = CpuScheduler.ompPlaces(cpu.bigCoreIndices)
+            if (cpu.bigCoreIndices.isNotEmpty()) {
+                processEnv["GOMP_CPU_AFFINITY"] = CpuScheduler.gompAffinity(cpu.bigCoreIndices)
+            }
             processEnv["SILICA_ARM_NEON_FASTPATH"] = "1"
             processEnv["SILICA_NEON_THREADS"] = threads.toString()
+        }
+        // big.LITTLE-aware affinity: pin worker threads to big cores when topology is known.
+        if (cpu.bigCoreIndices.isNotEmpty()) {
+            processEnv["OMP_PLACES"] = CpuScheduler.ompPlaces(cpu.bigCoreIndices)
+            processEnv["GOMP_CPU_AFFINITY"] = CpuScheduler.gompAffinity(cpu.bigCoreIndices)
         }
 
         val argsStr = cliFlags.joinToString(" ")
         val vkExports = if (forceNeonCpu) {
-            "export GGML_VK_VISIBLE_DEVICES=; export GGML_VK_DISABLE_F16=1; export GGML_VK_FORCE_MAX_ALLOCATION_SIZE=0; export SILICA_GPU_BACKEND_DISABLED=1; export SILICA_ZERO_FALLBACK_CPU=1; ${if (!cpu.hasDotProd && !cpu.hasI8mm) "export GGML_ARM_DISABLE_DOTPROD=1; export GGML_ARM_DISABLE_I8MM=1; " else ""}export SILICA_CPU_EXEC_PATH=\"$cpuExecProfile\"; export OMP_PROC_BIND=close; export OMP_PLACES=cores; export SILICA_ARM_NEON_FASTPATH=1; export SILICA_NEON_THREADS=$threads; "
+            "export GGML_VK_VISIBLE_DEVICES=; export GGML_VK_DISABLE_F16=1; export GGML_VK_FORCE_MAX_ALLOCATION_SIZE=0; export SILICA_GPU_BACKEND_DISABLED=1; export SILICA_ZERO_FALLBACK_CPU=1; ${if (!cpu.hasDotProd && !cpu.hasI8mm) "export GGML_ARM_DISABLE_DOTPROD=1; export GGML_ARM_DISABLE_I8MM=1; " else ""}export SILICA_CPU_EXEC_PATH=\"$cpuExecProfile\"; export OMP_PROC_BIND=close; export OMP_PLACES=${CpuScheduler.ompPlaces(cpu.bigCoreIndices)}; ${if (cpu.bigCoreIndices.isNotEmpty()) "export GOMP_CPU_AFFINITY=\"${CpuScheduler.gompAffinity(cpu.bigCoreIndices)}\"; " else ""}export SILICA_ARM_NEON_FASTPATH=1; export SILICA_NEON_THREADS=$threads; "
         } else {
             ""
         }

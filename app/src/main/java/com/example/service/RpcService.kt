@@ -4174,7 +4174,8 @@ object HardwareProbe {
         val totalCoreCount: Int,
         val hasDotProd: Boolean,
         val hasI8mm: Boolean,
-        val featuresSummary: String
+        val featuresSummary: String,
+        val bigCoreIndices: List<Int> = emptyList()
     )
 
     data class VulkanProbeResult(
@@ -4413,6 +4414,14 @@ object HardwareProbe {
             max(1, totalCores / 2)
         }
 
+        // big.LITTLE-aware affinity: classify which physical cores are "big" so the
+        // worker can be pinned to them (falls back to all cores on uniform/unknown).
+        val bigIndices = if (maxFreqs.size >= 2) {
+            CpuScheduler.classifyBigCoreIndices(maxFreqs)
+        } else {
+            (0 until totalCores).toList()
+        }
+
         val summary = buildList {
             add("ARMv8-A NEON")
             if (hasDotProd) add("ASIMDDP (DotProd)")
@@ -4424,7 +4433,8 @@ object HardwareProbe {
             totalCoreCount = totalCores,
             hasDotProd = hasDotProd,
             hasI8mm = hasI8mm,
-            featuresSummary = summary
+            featuresSummary = summary,
+            bigCoreIndices = bigIndices
         )
     }
 
