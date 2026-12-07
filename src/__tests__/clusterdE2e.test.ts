@@ -30,7 +30,7 @@ describe('clusterd E2E: reload jobs, restart persistence, two-worker cluster', (
     assert.equal(started.status, 'running');
     assert.ok(started.jobId);
 
-    // Bounded, deterministic polling: no wall-clock deadline drives success.
+    // Bounded polling with a fixed retry cap; no replay-driven timing claim.
     const maxJobPolls = 100;
     let job: { status: string; pct: number; phase: string } | null = null;
     for (let poll = 0; poll < maxJobPolls; poll += 1) {
