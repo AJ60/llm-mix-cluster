@@ -349,7 +349,7 @@ export async function probeWebHardware(): Promise<{
 export async function runCalibrationBenchmark(
   batteryPercent: number,
   isPluggedIn: boolean,
-  temperatureCelsius: number
+  temperatureCelsius: number | null
 ): Promise<{ profile: CalibrationProfile; hardware: Awaited<ReturnType<typeof probeWebHardware>> }> {
   const hardware = await probeWebHardware();
 
@@ -382,7 +382,7 @@ export async function runCalibrationBenchmark(
     Math.min(100, Math.round(throughputPts + ramPts + corePts + accelBonus + checksumAdj))
   );
 
-  const isWarmOrLowBattery = temperatureCelsius >= 39 || (!isPluggedIn && batteryPercent < 30);
+  const isWarmOrLowBattery = (temperatureCelsius !== null && temperatureCelsius >= 39) || (!isPluggedIn && batteryPercent < 30);
   const tunedThreads = hardware.legacyHardware
     ? Math.min(Math.max(1, hardware.bigCores), 2)
     : isWarmOrLowBattery
@@ -591,12 +591,14 @@ export async function runAutoDiagnosticsSuite(
 
   // 5. Battery & Thermal
   const lowUnplugged = !telemetry.isPluggedIn && telemetry.batteryPercent < 20;
-  const tooHot = telemetry.temperatureCelsius >= 41;
+  const tooHot = telemetry.temperatureCelsius !== null && telemetry.temperatureCelsius >= 41;
   if (lowUnplugged || tooHot) {
     checks.push({
       id: 'battery_thermal',
       title: 'Battery & Temperature',
-      statusText: `${telemetry.batteryPercent}% • ${telemetry.temperatureCelsius.toFixed(1)}°C`,
+      statusText: telemetry.temperatureCelsius === null
+        ? `${telemetry.batteryPercent}% • Temperature unavailable`
+        : `${telemetry.batteryPercent}% • ${telemetry.temperatureCelsius.toFixed(1)}°C`,
       plainEnglishTip: 'Plug in a charger or let the device cool slightly for maximum speed.',
       severity: 'WARNING',
     });
@@ -604,7 +606,9 @@ export async function runAutoDiagnosticsSuite(
     checks.push({
       id: 'battery_thermal',
       title: 'Battery & Temperature',
-      statusText: `${telemetry.batteryPercent}%${telemetry.isPluggedIn ? ' (Charging/AC)' : ''} • ${telemetry.temperatureCelsius.toFixed(1)}°C`,
+      statusText: telemetry.temperatureCelsius === null
+        ? `${telemetry.batteryPercent}%${telemetry.isPluggedIn ? ' (Charging/AC)' : ''} • Temperature unavailable`
+        : `${telemetry.batteryPercent}%${telemetry.isPluggedIn ? ' (Charging/AC)' : ''} • ${telemetry.temperatureCelsius.toFixed(1)}°C`,
       plainEnglishTip: 'Battery and temperature are in the ideal comfort zone.',
       severity: 'OK',
     });
@@ -635,13 +639,15 @@ export async function runAutoDiagnosticsSuite(
     totalRamMb: telemetry.totalRamMb,
     trimLevel: telemetry.lastTrimLevel,
     thermalState:
-      telemetry.temperatureCelsius >= 48
-        ? 'EMERGENCY_OFFLOAD'
-        : telemetry.temperatureCelsius >= 45
-          ? 'SHED_25'
-          : telemetry.temperatureCelsius >= 41
-            ? 'WARN'
-            : 'COOL',
+      telemetry.temperatureCelsius === null
+        ? undefined
+        : telemetry.temperatureCelsius >= 48
+          ? 'EMERGENCY_OFFLOAD'
+          : telemetry.temperatureCelsius >= 45
+            ? 'SHED_25'
+            : telemetry.temperatureCelsius >= 41
+              ? 'WARN'
+              : 'COOL',
     gpuAdvertised: telemetry.activeBackend === 'WEBGL_FP16',
   });
   if (memPressure.level === 'none') {
@@ -726,8 +732,8 @@ export async function createInitialTelemetryState(developerModeEnabled: boolean)
     activeBackend: hw.activeBackend,
     batteryPercent: 100,
     isPluggedIn: true,
-    temperatureCelsius: 31.0,
-    thermalStatusLabel: 'THERMAL_STATUS_NONE',
+    temperatureCelsius: null,
+    thermalStatusLabel: 'THERMAL_UNAVAILABLE',
     workerState: 'STOPPED',
     usbLoopbackOnly: true,
     bindAddress: '127.0.0.1:50052',

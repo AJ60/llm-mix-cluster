@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { adaptContextScaleForTtft, evaluateMemoryPressure, readMemorySignal } from '../memoryPressure';
+import { adaptContextScaleForTtft, evaluateMemoryPressure, readMemorySignal, readThermalSignal } from '../memoryPressure';
 
 describe('MemoryPressure: degradation ladder', () => {
   test('none when plenty of free RAM', () => {
@@ -120,5 +120,14 @@ describe('MemoryPressure: TTFT-adaptive context scaling', () => {
 
   test('clamps extreme slow values to 0.5', () => {
     assert.equal(adaptContextScaleForTtft(1, 100), 0.5);
+  });
+});
+
+describe('MemoryPressure: honest thermal telemetry', () => {
+  test('readThermalSignal reports unavailable instead of fabricating a temperature', () => {
+    const signal = readThermalSignal();
+    assert.equal(signal.available, false);
+    assert.equal(signal.temperatureCelsius, null);
+    assert.equal(signal.source, 'unsupported');
   });
 });

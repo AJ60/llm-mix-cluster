@@ -70,7 +70,7 @@ export interface DeviceTelemetryState {
   activeBackend: ComputeBackend;
   batteryPercent: number;
   isPluggedIn: boolean;
-  temperatureCelsius: number;
+  temperatureCelsius: number | null;
   thermalStatusLabel: string;
   workerState: WorkerRunState;
   usbLoopbackOnly: boolean;

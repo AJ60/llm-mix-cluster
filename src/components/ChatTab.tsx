@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { EngineRuntimeStatus, GgufModelPreset, StarClusterPlan } from '../types/starCluster';
 import { splitReasoningContent } from '../domain/reasoningParser';
-import { adaptContextScaleForTtft, evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
+import { adaptContextScaleForTtft, evaluateMemoryPressure, readMemorySignal, readThermalSignal } from '../domain/memoryPressure';
 import { getCalibratedMsPerToken, preparePrefixCache, recordMeasuredTtft } from '../domain/promptPrefixCache';
 import { createSseStreamParser, SseJsonEvent } from '../domain/sseParser';
 
@@ -794,10 +794,20 @@ export const ChatTab: React.FC<ChatTabProps> = ({
       // Moderate pressure only scales context/output (below); tools and thinking
       // stay enabled unless pressure reaches 'high' or 'critical'.
       const signal = readMemorySignal();
+      const thermalSignal = readThermalSignal();
       const memResult = evaluateMemoryPressure({
         availableRamMb: signal.availableRamMb,
         totalRamMb: signal.totalRamMb,
         trimLevel: 0,
+        thermalState: thermalSignal.available && thermalSignal.temperatureCelsius !== null
+          ? thermalSignal.temperatureCelsius >= 48
+            ? 'EMERGENCY_OFFLOAD'
+            : thermalSignal.temperatureCelsius >= 45
+              ? 'SHED_25'
+              : thermalSignal.temperatureCelsius >= 41
+                ? 'WARN'
+                : 'COOL'
+          : undefined,
         gpuAdvertised: false,
         // Thresholds (MB of free RAM): moderate 768, high 512, critical 256.
         // Justified for a ~1.5 GB browser heap budget: ~50% / 33% / 17%.

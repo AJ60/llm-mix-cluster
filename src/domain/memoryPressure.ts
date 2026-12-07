@@ -284,6 +284,27 @@ function bumpLevel(l: MemoryPressureLevel): MemoryPressureLevel {
  * even when RAM is plentiful. A fast model never inflates context beyond the
  * RAM-derived base scale.
  */
+export interface ThermalSignal {
+  /** Whether a real thermal sensor/API is available in this browser. */
+  available: boolean;
+  /** Temperature in Celsius when available; null otherwise. */
+  temperatureCelsius: number | null;
+  /** Where the value came from. */
+  source: 'unsupported';
+}
+
+/**
+ * Read a real thermal signal from the current runtime.
+ *
+ * Browsers do not expose a standard CPU/GPU temperature API, so this returns
+ * an honest "unavailable" result instead of fabricating a temperature. Callers
+ * must treat `available === false` as "no thermal data" rather than 0°C.
+ */
+export function readThermalSignal(): ThermalSignal {
+  return { available: false, temperatureCelsius: null, source: 'unsupported' };
+}
+
+
 export function adaptContextScaleForTtft(
   baseScale: number,
   calibratedMsPerToken: number | null,
