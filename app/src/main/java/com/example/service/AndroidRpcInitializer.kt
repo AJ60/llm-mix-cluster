@@ -855,7 +855,9 @@ object VulkanComputeProber {
                 return@probe cacheAndReturn(cacheKey, nowMs, fastReject)
             }
 
-            // Stage 3: Mandatory runtime Vulkan VK_KHR_16bit_storage + VkPhysicalDeviceProperties probe
+            // Stage 3: Mandatory runtime Vulkan VK_KHR_16bit_storage + VkPhysicalDeviceProperties probe.
+            // NativeVulkanBridge (JNI into librpc_server_probe) is the single source of truth for
+            // device properties; the CLI fallback below only runs when the bridge is unavailable.
             var probeOutput: String? = NativeVulkanBridge.probePhysicalDevicePropertiesOrNull()
             var probeExit: Int? = if (!probeOutput.isNullOrBlank()) 0 else null
 

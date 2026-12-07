@@ -209,6 +209,14 @@ pub fn probe_linux_hardware() -> HostHardwareSnapshot {
                 None => (None, 0.0, 0.0, 0.0, 0.0),
             },
         };
+    // UMA/APU devices (e.g. AMD Radeon 780M) share system memory and often report 0 dedicated
+    // VRAM. Fall back to a fraction of system RAM so the planner treats them as GPU workers
+    // instead of silently degrading them to the CPU/NEON path.
+    let (vram_total_mb, vram_free_mb) = if gpu_name.is_some() && vram_total_mb <= 0.0 {
+        (total_ram_mb * 0.5, available_ram_mb * 0.5)
+    } else {
+        (vram_total_mb, vram_free_mb)
+    };
 
     HostHardwareSnapshot {
         os_name: "linux".to_string(),

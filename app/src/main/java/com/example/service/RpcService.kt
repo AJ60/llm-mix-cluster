@@ -2687,7 +2687,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                         if (useGpu &&
                             currentSnap.dualGpuCpuEnabled &&
                             BuildConfig.SILICA_GGML_RPC &&
-                            BuildConfig.SILICA_VULKAN_RPC &&
+                            // Gate on the live device decision (useGpu) rather than the compile
+                            // flag: useGpu already implies a served Vulkan GPU via advertiseVulkanGpu.
                             effectiveTotalPool >= 5000L &&
                             currentSnap.totalCoreCount >= 6 &&
                             liveThermal.tempCelsius < 40.0f
