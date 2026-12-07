@@ -7,6 +7,7 @@ import {
   DiagnosticSeverity,
 } from '../types/clustering';
 import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
+import { probeWebGpu } from '../domain/webGpuProbe';
 
 const HANDSHAKE_CHALLENGE = new TextEncoder().encode('GGUF_PROBE_V9');
 const MASK_64 = (1n << 64n) - 1n;
@@ -257,7 +258,7 @@ export const ClusterQrCodec = {
   },
 };
 
-export function probeWebHardware(): {
+export async function probeWebHardware(): Promise<{
   totalRamMb: number;
   availableRamMb: number;
   safeCapMb: number;
@@ -265,12 +266,16 @@ export function probeWebHardware(): {
   bigCores: number;
   webglSupported: boolean;
   webglRenderer: string;
+  webgpuSupported: boolean;
+  webgpuAdapterAvailable: boolean;
+  webgpuAdapterInfo: string | null;
+  webgpuReason: string;
   activeBackend: ComputeBackend;
   deviceModel: string;
   platformLabel: string;
   legacyHardware: boolean;
   legacyGraphics: boolean;
-} {
+}> {
   const nav = navigator as Navigator & { deviceMemory?: number };
   const totalCores = Math.max(2, nav.hardwareConcurrency || 4);
   const bigCores = Math.max(1, Math.min(totalCores, Math.ceil(totalCores / 2)));
@@ -296,6 +301,8 @@ export function probeWebHardware(): {
   } catch {
     webglSupported = false;
   }
+
+  const webgpuProbe = await probeWebGpu((navigator as any)?.gpu);
 
   const ratio = totalRamMb <= 2048 ? 0.4 : 0.5;
   const reserve = totalRamMb <= 2048 ? 256 : 512;
@@ -325,6 +332,10 @@ export function probeWebHardware(): {
     bigCores,
     webglSupported,
     webglRenderer,
+    webgpuSupported: webgpuProbe.supported,
+    webgpuAdapterAvailable: webgpuProbe.adapterAvailable,
+    webgpuAdapterInfo: webgpuProbe.info?.device || webgpuProbe.info?.description || null,
+    webgpuReason: webgpuProbe.reason,
     activeBackend,
     deviceModel: `${navigator.platform || 'Web Browser'}`,
     platformLabel: navigator.userAgent.includes('Android')
@@ -335,12 +346,12 @@ export function probeWebHardware(): {
   };
 }
 
-export function runCalibrationBenchmark(
+export async function runCalibrationBenchmark(
   batteryPercent: number,
   isPluggedIn: boolean,
   temperatureCelsius: number
-): { profile: CalibrationProfile; hardware: ReturnType<typeof probeWebHardware> } {
-  const hardware = probeWebHardware();
+): Promise<{ profile: CalibrationProfile; hardware: Awaited<ReturnType<typeof probeWebHardware>> }> {
+  const hardware = await probeWebHardware();
 
   // Deterministic float dot-product micro-benchmark
   const t0 = performance.now();
@@ -599,6 +610,21 @@ export async function runAutoDiagnosticsSuite(
     });
   }
 
+  // 5b. WebGPU honesty: only advertise if an adapter is actually obtainable.
+  checks.push({
+    id: 'webgpu_honesty',
+    title: 'WebGPU Capability',
+    statusText: telemetry.webgpuAdapterAvailable
+      ? 'Adapter available'
+      : telemetry.webgpuSupported
+        ? 'Supported but no adapter'
+        : 'Not supported',
+    plainEnglishTip: telemetry.webgpuAdapterAvailable
+      ? 'WebGPU adapter verified; safe to advertise.'
+      : 'WebGPU will not be advertised unless an adapter is actually obtainable.',
+    severity: telemetry.webgpuSupported && !telemetry.webgpuAdapterAvailable ? 'WARNING' : 'OK',
+  });
+
   // 6. Memory Headroom (graceful degradation ladder)
   const memPressure = evaluateMemoryPressure({
     availableRamMb: telemetry.availableRamMb,
@@ -673,8 +699,8 @@ export async function runAutoDiagnosticsSuite(
   };
 }
 
-export function createInitialTelemetryState(developerModeEnabled: boolean): DeviceTelemetryState {
-  const hw = probeWebHardware();
+export async function createInitialTelemetryState(developerModeEnabled: boolean): Promise<DeviceTelemetryState> {
+  const hw = await probeWebHardware();
   const secret = 'clusterd-default-hmac-key';
   return {
     deviceModel: hw.deviceModel,
@@ -684,9 +710,15 @@ export function createInitialTelemetryState(developerModeEnabled: boolean): Devi
     safeCapMb: hw.safeCapMb,
     bigCoreCount: hw.bigCores,
     totalCoreCount: hw.totalCores,
-    cpuFeatures: hw.webglSupported ? 'webgl-fp16, wasm-simd' : 'wasm-simd, js-f32',
+    cpuFeatures: hw.webglSupported
+      ? 'webgl-fp16, wasm-simd' + (hw.webgpuAdapterAvailable ? ', webgpu' : '')
+      : 'wasm-simd, js-f32' + (hw.webgpuAdapterAvailable ? ', webgpu' : ''),
     webglProbePassed: hw.webglSupported,
     webglRendererName: hw.webglRenderer,
+    webgpuSupported: hw.webgpuSupported,
+    webgpuAdapterAvailable: hw.webgpuAdapterAvailable,
+    webgpuAdapterInfo: hw.webgpuAdapterInfo,
+    webgpuReason: hw.webgpuReason,
     activeBackend: hw.activeBackend,
     batteryPercent: 100,
     isPluggedIn: true,

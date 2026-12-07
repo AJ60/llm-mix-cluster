@@ -17,7 +17,6 @@ import { parseLocalGgufModel } from '../data/localModelsScanner.ts';
 describe('Data-Driven Auto-Planner Hard Mathematical Invariants', () => {
   const smallModel = GGUF_MODEL_PRESETS.find((m) => m.id === 'small-1.5b')!;
   const moeModel = GGUF_MODEL_PRESETS.find((m) => m.id === 'moe-30b')!;
-  const baseTelemetry = createInitialTelemetryState(false);
 
   const master4Gb: StarClusterNode = {
     nodeId: 'master-win',
@@ -144,7 +143,8 @@ describe('Data-Driven Auto-Planner Hard Mathematical Invariants', () => {
     assert.ok(!plan.cliArgs.includes('-lm'));
   });
 
-  it('NEVER displays offline or unverified workers in LIVE_CLUSTER mode', () => {
+  it('NEVER displays offline or unverified workers in LIVE_CLUSTER mode', async () => {
+    const baseTelemetry = await createInitialTelemetryState(false);
     const liveNodes = buildStarClusterNodes(baseTelemetry, 'LIVE_CLUSTER', 0, undefined, {
       platform: 'linux',
       osLabel: 'Linux',

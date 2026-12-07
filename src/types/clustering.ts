@@ -63,6 +63,10 @@ export interface DeviceTelemetryState {
   cpuFeatures: string;
   webglProbePassed: boolean;
   webglRendererName: string;
+  webgpuSupported: boolean;
+  webgpuAdapterAvailable: boolean;
+  webgpuAdapterInfo: string | null;
+  webgpuReason: string;
   activeBackend: ComputeBackend;
   batteryPercent: number;
   isPluggedIn: boolean;

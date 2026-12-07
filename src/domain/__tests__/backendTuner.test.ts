@@ -41,8 +41,8 @@ describe('backendTuner', () => {
     assert.ok(kvQ4 >= 64, 'minimum KV cache floor must be respected');
   });
 
-  it('generates hardened Windows PowerShell launcher with safety reserves and firewall rules', () => {
-    const telemetry = createInitialTelemetryState(false);
+  it('generates hardened Windows PowerShell launcher with safety reserves and firewall rules', async () => {
+    const telemetry = await createInitialTelemetryState(false);
     const config = createDefaultBackendTuningConfig(moeModel);
     const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
     const plan = planStarCluster(nodes, moeModel, undefined, config);
@@ -57,8 +57,8 @@ describe('backendTuner', () => {
     assert.ok(profile.cliFlags.some((f) => f.includes('-ot ".ffn_.*_exps.=CPU"')), 'Must offload MoE experts when enabled');
   });
 
-  it('generates hardened Linux Bash launcher with kernel NUMA and memory safeguards', () => {
-    const telemetry = createInitialTelemetryState(false);
+  it('generates hardened Linux Bash launcher with kernel NUMA and memory safeguards', async () => {
+    const telemetry = await createInitialTelemetryState(false);
     const config = createDefaultBackendTuningConfig(moeModel);
     const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
     const plan = planStarCluster(nodes, moeModel, undefined, config);

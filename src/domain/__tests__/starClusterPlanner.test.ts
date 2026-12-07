@@ -39,8 +39,8 @@ describe('starClusterPlanner', () => {
     assert.equal(vram16Gb, 16384 - Math.floor(16384 * 0.08));
   });
 
-  it('calculates comparative node throughput scores', () => {
-    const telemetry = createInitialTelemetryState(false);
+  it('calculates comparative node throughput scores', async () => {
+    const telemetry = await createInitialTelemetryState(false);
     const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
     const master = nodes.find((n) => n.role === 'Master')!;
     const worker = nodes.find((n) => n.platform === 'Android')!;
@@ -53,8 +53,8 @@ describe('starClusterPlanner', () => {
     assert.ok(masterScore > workerScore, 'Master desktop node should outscore phone node');
   });
 
-  it('evaluates thermal states and triggers progressive load shedding', () => {
-    const telemetry = createInitialTelemetryState(false);
+  it('evaluates thermal states and triggers progressive load shedding', async () => {
+    const telemetry = await createInitialTelemetryState(false);
     const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
     const worker = nodes.find((n) => n.platform === 'Android')!;
 
@@ -79,8 +79,8 @@ describe('starClusterPlanner', () => {
     assert.equal(critStatus.capacityScale, 0);
   });
 
-  it('plans star cluster with contiguous layer spans and valid pool allocation', () => {
-    const telemetry = createInitialTelemetryState(false);
+  it('plans star cluster with contiguous layer spans and valid pool allocation', async () => {
+    const telemetry = await createInitialTelemetryState(false);
     const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
     const plan = planStarCluster(nodes, model, undefined, config);
 
