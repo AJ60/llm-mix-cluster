@@ -17,6 +17,7 @@ class VulkanProbeParserTest {
             rpc_backend_gpu_enabled=1
             rpc_backend_driver_reliable=1
             rpc_backend_vk_compute=1
+            rpc_backend_pipeline_cache_uuid=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
         """.trimIndent()
         val p = HardwareProbe.parsePhysicalDevicePropertiesOutput(out)
         assertEquals(256, p.maxPushConstantsSize)
@@ -25,6 +26,7 @@ class VulkanProbeParserTest {
         assertEquals(true, p.driverReliable)
         assertEquals(true, p.hasVulkanCompute)
         assertEquals(0x00403000, p.vulkanApiVersionCode)
+        assertEquals("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", p.pipelineCacheUuid)
     }
 
     @Test

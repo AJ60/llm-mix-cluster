@@ -4190,7 +4190,8 @@ object HardwareProbe {
         val vulkanDeqpLevel: Int = 0,
         val eglRenderer: String = "",
         val maxPushConstantsSize: Int = if (supported) MIN_VULKAN_PUSH_CONSTANTS_SIZE else 0,
-        val fallbackToArmv80Neon: Boolean = false
+        val fallbackToArmv80Neon: Boolean = false,
+        val pipelineCacheUuid: String? = null
     )
 
     data class VulkanPhysicalDevicePropsParsed(
@@ -4199,7 +4200,8 @@ object HardwareProbe {
         val rpcBackendGpuEnabled: Boolean? = null,
         val driverReliable: Boolean? = null,
         val hasVulkanCompute: Boolean? = null,
-        val vulkanApiVersionCode: Int? = null
+        val vulkanApiVersionCode: Int? = null,
+        val pipelineCacheUuid: String? = null
     )
 
     data class NativeAndroidGpuApis(

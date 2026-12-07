@@ -19,6 +19,7 @@
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#include <iomanip>
 #include <string>
 #include <thread>
 #include <vector>
@@ -343,6 +344,7 @@ struct VulkanPhysicalDeviceProbe {
     uint32_t vendor_id = 0;
     uint32_t device_id = 0;
     uint32_t device_type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    std::string pipeline_cache_uuid;
     uint32_t max_push_constants_size = 0;
     uint32_t max_compute_work_group_invocations = 0;
     uint32_t compute_queue_family_index = 0;
@@ -695,6 +697,14 @@ inline VulkanPhysicalDeviceProbe probe_vulkan_physical_device_properties() {
                 cand.vendor_id = props.vendorID;
                 cand.device_id = props.deviceID;
                 cand.device_type = props.deviceType;
+                // Persist the Vulkan pipeline cache UUID so the app can invalidate
+                // stale on-disk pipeline/shader caches when the device or driver changes.
+                std::ostringstream uuid_ss;
+                for (uint32_t u = 0; u < VK_UUID_SIZE; ++u) {
+                    uuid_ss << std::hex << std::setw(2) << std::setfill('0')
+                            << static_cast<int>(props.pipelineCacheUUID[u]);
+                }
+                cand.pipeline_cache_uuid = uuid_ss.str();
                 cand.max_push_constants_size = props.limits.maxPushConstantsSize;
                 cand.max_compute_work_group_invocations = props.limits.maxComputeWorkGroupInvocations;
 
@@ -909,6 +919,7 @@ inline std::string format_probe_report(const RpcBackendConfig& cfg) {
     oss << "rpc_backend_device_name=" << cfg.vulkan_probe.device_name << "\n";
     oss << "rpc_backend_api_version=" << format_vk_version(cfg.vulkan_probe.api_version) << "\n";
     oss << "rpc_backend_max_push_constants=" << cfg.vulkan_probe.max_push_constants_size << "\n";
+    oss << "rpc_backend_pipeline_cache_uuid=" << cfg.vulkan_probe.pipeline_cache_uuid << "\n";
     oss << "rpc_backend_gpu_enabled=" << (cfg.gpu_backend_enabled ? 1 : 0) << "\n";
     oss << "rpc_backend_zero_fallback_cpu=" << ((!cfg.gpu_backend_enabled && cfg.mode == RpcBackendMode::ARMV8_0_NEON_CPU) ? 1 : 0) << "\n";
     oss << "rpc_backend_vk_12_plus=" << (vk_12_plus ? 1 : 0) << "\n";

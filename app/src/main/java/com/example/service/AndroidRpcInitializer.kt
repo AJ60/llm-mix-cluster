@@ -204,7 +204,8 @@ object VulkanComputeProber {
             rpcBackendGpuEnabled = gpuEnabled,
             driverReliable = driverReliable,
             hasVulkanCompute = hasComputeQueue,
-            vulkanApiVersionCode = apiCode
+            vulkanApiVersionCode = apiCode,
+            pipelineCacheUuid = values["rpc_backend_pipeline_cache_uuid"]?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -735,7 +736,8 @@ object VulkanComputeProber {
             vulkanDeqpLevel = vulkanDeqpLevel,
             eglRenderer = resolvedEglName,
             maxPushConstantsSize = verifiedPushBytes,
-            fallbackToArmv80Neon = false
+            fallbackToArmv80Neon = false,
+            pipelineCacheUuid = parsedProps.pipelineCacheUuid
         )
     }
 
