@@ -51,7 +51,9 @@ android {
   }
   packaging {
     jniLibs {
-      useLegacyPackaging = true
+      // Compress native libs inside the APK instead of storing them uncompressed.
+      // Reduces APK size; libs are extracted/mmap'd at install time as needed.
+      useLegacyPackaging = false
     }
   }
 
@@ -75,8 +77,9 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
