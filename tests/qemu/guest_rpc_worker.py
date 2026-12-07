@@ -170,7 +170,7 @@ def main():
     if args.flags >= 0:
         flags = args.flags
     else:
-        vk_ok = args.vulkan_supported == 1 or (args.vulkan_supported == -1 and "vulkan 1.3" in args.backend_driver.lower())
+        vk_ok = args.vulkan_supported == 1 or (args.vulkan_supported == -1 and ("vulkan 1.2" in args.backend_driver.lower() or "vulkan 1.3" in args.backend_driver.lower()))
         flags = ((1 << 6) | (1 << 1) | ((1 << 0) if vk_ok else 0)) if is_android else ((1 << 5) | ((1 << 0) if args.vram_mb > 0 else 0))
 
     stop_event = threading.Event()

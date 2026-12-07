@@ -125,7 +125,7 @@ class RpcServiceWorkerTest {
     fun `startup probe log line reports the probe, not a served backend`() {
         val vk = HardwareProbe.VulkanProbeResult(
             supported = true,
-            reason = "Vulkan 1.1 Compute + VK_KHR_16bit_storage verified",
+            reason = "Vulkan 1.2 Compute + VK_KHR_16bit_storage verified",
             deviceName = "Mali-G78",
             vulkanApiVersion = "1.1"
         )
@@ -478,7 +478,7 @@ class RpcServiceWorkerTest {
             sdkInt = 33,
             hardwareSignature = "qcom",
             vulkanLibExists = true,
-            vulkanVersionCode = 0x00401000,
+            vulkanVersionCode = 0x00402000,
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
             vulkanHardwareLevel = 1,
@@ -493,7 +493,7 @@ class RpcServiceWorkerTest {
             sdkInt = 33,
             hardwareSignature = "mt6895",
             vulkanLibExists = true,
-            vulkanVersionCode = 0x00401000,
+            vulkanVersionCode = 0x00402000,
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
             vulkanHardwareLevel = 0,
@@ -539,7 +539,7 @@ class RpcServiceWorkerTest {
             sdkInt = 34,
             hardwareSignature = "qcom",
             vulkanLibExists = true,
-            vulkanVersionCode = 0x00401000,
+            vulkanVersionCode = 0x00402000,
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
             eglRenderer = "Adreno (TM) 619"
@@ -1224,12 +1224,32 @@ class RpcServiceWorkerTest {
         assertTrue(HardwareProbe.isVulkanDriverUnreliableLine("failed to create compute pipeline (SPIRV error)"))
         assertTrue(HardwareProbe.isVulkanDriverUnreliableLine("rpc_backend_driver_reliable=0"))
 
-        // 6. Vulkan 1.1 with VK_KHR_16bit_storage is supported, while Vulkan 1.0 (< 1.1) forces ARM NEON fallback
-        val vk11Accepted = HardwareProbe.evaluateVulkanComputeSupport(
+        // 6. Vulkan 1.2 with VK_KHR_16bit_storage is supported, while Vulkan 1.1 (< 1.2) forces ARM NEON fallback
+        val vk12Accepted = HardwareProbe.evaluateVulkanComputeSupport(
             sdkInt = 34,
             hardwareSignature = "qcom sm8250",
             vulkanLibExists = true,
-            vulkanVersionCode = 0x00401000, // Vulkan 1.1
+            vulkanVersionCode = 0x00402000, // Vulkan 1.2
+            hasVulkanComputeFeature = true,
+            hasHardwareIcd = true,
+            vulkanHardwareLevel = 1,
+            vulkanDeqpLevel = 0x07E70301,
+            eglRenderer = "Adreno (TM) 650",
+            hasFp16GlExtension = true,
+            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.2 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
+            nativeProbeExitCode = 0
+        )
+        assertTrue(vk12Accepted.supported)
+        assertEquals(
+            ComputeBackend.VULKAN_FP16,
+            HardwareProbe.selectOptimalComputeBackend(vk12Accepted, modernCpu, legacyHardwareMode = false)
+        )
+
+        val vk11Rejected = HardwareProbe.evaluateVulkanComputeSupport(
+            sdkInt = 34,
+            hardwareSignature = "qcom sm8250",
+            vulkanLibExists = true,
+            vulkanVersionCode = 0x00401000, // Vulkan 1.1 < 1.2
             hasVulkanComputeFeature = true,
             hasHardwareIcd = true,
             vulkanHardwareLevel = 1,
@@ -1239,31 +1259,11 @@ class RpcServiceWorkerTest {
             nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.1 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
             nativeProbeExitCode = 0
         )
-        assertTrue(vk11Accepted.supported)
-        assertEquals(
-            ComputeBackend.VULKAN_FP16,
-            HardwareProbe.selectOptimalComputeBackend(vk11Accepted, modernCpu, legacyHardwareMode = false)
-        )
-
-        val vk10Rejected = HardwareProbe.evaluateVulkanComputeSupport(
-            sdkInt = 34,
-            hardwareSignature = "qcom sm8250",
-            vulkanLibExists = true,
-            vulkanVersionCode = 0x00400000, // Vulkan 1.0 < 1.1
-            hasVulkanComputeFeature = true,
-            hasHardwareIcd = true,
-            vulkanHardwareLevel = 1,
-            vulkanDeqpLevel = 0x07E70301,
-            eglRenderer = "Adreno (TM) 650",
-            hasFp16GlExtension = true,
-            nativeProbeOutput = "ggml_vulkan: 0 = Adreno (TM) 650 | api=1.0 | VK_KHR_16bit_storage=1 | 16bit_storage: 1 | maxPushConstantsSize=256",
-            nativeProbeExitCode = 0
-        )
-        assertFalse(vk10Rejected.supported)
-        assertTrue(vk10Rejected.fallbackToArmv80Neon)
+        assertFalse(vk11Rejected.supported)
+        assertTrue(vk11Rejected.fallbackToArmv80Neon)
         assertEquals(
             ComputeBackend.ARM_V8_0_NEON,
-            HardwareProbe.selectOptimalComputeBackend(vk10Rejected, modernCpu, legacyHardwareMode = false)
+            HardwareProbe.selectOptimalComputeBackend(vk11Rejected, modernCpu, legacyHardwareMode = false)
         )
 
         val vk11NativeRejected = HardwareProbe.evaluateVulkanComputeSupport(
@@ -1282,7 +1282,7 @@ class RpcServiceWorkerTest {
         )
         assertFalse(vk11NativeRejected.supported)
         assertTrue(vk11NativeRejected.fallbackToArmv80Neon)
-        assertTrue(vk11NativeRejected.reason.contains("< 1.1"))
+        assertTrue(vk11NativeRejected.reason.contains("< 1.2"))
 
         val vk11Exec = RpcInitializer.executeStartupSequence(
             cpu = modernCpu,

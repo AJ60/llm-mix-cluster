@@ -571,9 +571,9 @@ object VulkanComputeProber {
             )
         }
 
-        if (vulkanVersionCode in 1 until VULKAN_VERSION_1_1) {
+        if (vulkanVersionCode in 1 until VULKAN_VERSION_1_2) {
             return reject(
-                reason = "Vulkan $versionLabel < 1.1 (Vulkan 1.1+ & VK_KHR_16bit_storage required) -> forced ARM NEON CPU path (${elapsedMs}ms)",
+                reason = "Vulkan $versionLabel < 1.2 (Vulkan 1.2+ & VK_KHR_16bit_storage required) -> forced ARM NEON CPU path (${elapsedMs}ms)",
                 hasCompute = true,
                 deviceName = "Vulkan $versionLabel (< 1.1)"
             )
@@ -632,12 +632,12 @@ object VulkanComputeProber {
             }
         }
 
-        // PhysicalDeviceProperties gate 0: explicit Vulkan 1.1+ and compute queue support (VK_QUEUE_COMPUTE_BIT)
+        // PhysicalDeviceProperties gate 0: explicit Vulkan 1.2+ and compute queue support (VK_QUEUE_COMPUTE_BIT)
         val nativeApiCode = parsedProps.vulkanApiVersionCode
-        if (nativeApiCode != null && nativeApiCode in 1 until VULKAN_VERSION_1_1) {
+        if (nativeApiCode != null && nativeApiCode in 1 until VULKAN_VERSION_1_2) {
             val nativeApiLabel = formatVulkanVersion(nativeApiCode)
             return reject(
-                reason = "Native Vulkan probe reported API $nativeApiLabel < 1.1 on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
+                reason = "Native Vulkan probe reported API $nativeApiLabel < 1.2 on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
                 hasCompute = true,
                 deviceName = "$detectedDeviceName (Vulkan $nativeApiLabel < 1.1)",
                 apiVersion = nativeApiLabel,
@@ -649,9 +649,9 @@ object VulkanComputeProber {
             vulkanVersionCode > 0 -> vulkanVersionCode
             else -> 0
         }
-        if (requireExplicit16BitVerification && effectiveApiCode < VULKAN_VERSION_1_1) {
+        if (requireExplicit16BitVerification && effectiveApiCode < VULKAN_VERSION_1_2) {
             return reject(
-                reason = "Vulkan 1.1+ API version not explicitly confirmed on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
+                reason = "Vulkan 1.2+ API version not explicitly confirmed on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
                 hasCompute = true,
                 deviceName = "$detectedDeviceName (Vulkan Version Unverified)",
                 apiVersion = if (effectiveApiCode > 0) formatVulkanVersion(effectiveApiCode) else "Unknown",
