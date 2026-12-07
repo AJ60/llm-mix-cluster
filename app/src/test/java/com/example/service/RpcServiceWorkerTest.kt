@@ -127,7 +127,7 @@ class RpcServiceWorkerTest {
             supported = true,
             reason = "Vulkan 1.2 Compute + VK_KHR_16bit_storage verified",
             deviceName = "Mali-G78",
-            vulkanApiVersion = "1.1"
+            vulkanApiVersion = "1.2"
         )
         val passed = DeviceTelemetryState(vulkanProbePassed = true, hasVulkan16BitStorage = true)
         val passedLine = RpcService.vulkanProbeLogLine(passed, vk)

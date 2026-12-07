@@ -575,7 +575,7 @@ object VulkanComputeProber {
             return reject(
                 reason = "Vulkan $versionLabel < 1.2 (Vulkan 1.2+ & VK_KHR_16bit_storage required) -> forced ARM NEON CPU path (${elapsedMs}ms)",
                 hasCompute = true,
-                deviceName = "Vulkan $versionLabel (< 1.1)"
+                deviceName = "Vulkan $versionLabel (< 1.2)"
             )
         }
 
@@ -639,7 +639,7 @@ object VulkanComputeProber {
             return reject(
                 reason = "Native Vulkan probe reported API $nativeApiLabel < 1.2 on $detectedDeviceName -> hard switch to ARMv8.0-A NEON CPU (${elapsedMs}ms)",
                 hasCompute = true,
-                deviceName = "$detectedDeviceName (Vulkan $nativeApiLabel < 1.1)",
+                deviceName = "$detectedDeviceName (Vulkan $nativeApiLabel < 1.2)",
                 apiVersion = nativeApiLabel,
                 armv80Fallback = true
             )

@@ -129,7 +129,7 @@ The repository contains a complete, production-ready **Jetpack Compose Android a
 
 #### Key Features of the Native Android App:
 - **Foreground Worker Service (`RpcService.kt`)**: Launches `librpc_server_exec.so` inside a `FOREGROUND_SERVICE_DATA_SYNC` lifecycle, holding a `PARTIAL_WAKE_LOCK` and Wi-Fi multicast lock so Android's OS never pauses execution while the screen is off or in background.
-- **Hardware Acceleration Support**: Supports Vulkan 1.1+ Compute (`VK_KHR_16bit_storage`), `ARMv8.2-A + dotprod` (`i8mm`), and baseline NEON fallbacks.
+- **Hardware Acceleration Support**: Supports Vulkan 1.2+ Compute (`VK_KHR_16bit_storage`), `ARMv8.2-A + dotprod` (`i8mm`), and baseline NEON fallbacks.
 - **16 KB ELF Page Alignment**: Fully compatible with Android 15 & Android 16 (API 28..36).
 - **Built-in Camera QR Scanner**: Point the phone camera at the PC screen's 21×21 QR code for instantaneous pairing.
 - **LMK & Thermal Watchdog**: Auto-sheds layers if device temperature approaches $45^\circ\text{C}$ or if memory exceeds $50\%$ physical RAM.
