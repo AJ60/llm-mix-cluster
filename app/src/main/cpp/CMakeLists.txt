@@ -35,7 +35,7 @@ if(SILICA_WITH_GGML)
         FetchContent_Declare(
             spirv_headers
             GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Headers
-            GIT_TAG main
+            GIT_TAG vulkan-sdk-1.4.357.0
             GIT_SHALLOW TRUE
         )
         FetchContent_Populate(spirv_headers)
@@ -216,6 +216,15 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
                 "device->vulkan_memory_model = vk12_features.vulkanMemoryModel;"
                 "device->vulkan_memory_model = vk12_features.vulkanMemoryModel && (device->properties.apiVersion >= VK_API_VERSION_1_2);"
                 _ggml_vk_src "${_ggml_vk_src}")
+            # Assert the ggml-vulkan patches actually landed (upstream may have changed).
+            string(FIND "${_ggml_vk_src}" "if (api_version < VK_API_VERSION_1_1)" _patched_api_idx)
+            if(_patched_api_idx EQUAL -1)
+                message(FATAL_ERROR "Vulkan spike patch did not land: ggml-vulkan api_version 1.2->1.1 replacement missed (upstream changed)")
+            endif()
+            string(FIND "${_ggml_vk_src}" "VkPhysicalDeviceVulkan11Features vk11_features{};" _zero_init_idx)
+            if(_zero_init_idx EQUAL -1)
+                message(FATAL_ERROR "Vulkan spike patch did not land: vk11_features zero-init replacement missed (upstream changed)")
+            endif()
             file(WRITE "${_ggml_vk_cpp}" "${_ggml_vk_src}")
         endif()
 
@@ -227,6 +236,10 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
                 "    if (device->buffer_device_address) {"
                 "    if (device->buffer_device_address && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress != nullptr) {"
                 _ggml_vk_buf_src "${_ggml_vk_buf_src}")
+            string(FIND "${_ggml_vk_buf_src}" "device->buffer_device_address && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress != nullptr" _buf_guard_idx)
+            if(_buf_guard_idx EQUAL -1)
+                message(FATAL_ERROR "Vulkan spike patch did not land: buffer_device_address guard replacement missed (upstream changed)")
+            endif()
             file(WRITE "${_ggml_vk_buf_cpp}" "${_ggml_vk_buf_src}")
         endif()
     endif()
@@ -254,7 +267,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
             FetchContent_Declare(
                 vulkan_headers
                 GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers
-                GIT_TAG main
+                GIT_TAG vulkan-sdk-1.4.357.0
                 GIT_SHALLOW TRUE
             )
             FetchContent_Populate(vulkan_headers)
