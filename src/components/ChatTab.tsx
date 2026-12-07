@@ -823,6 +823,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           backend: 'cpu',
           kvQuant: 'f16',
           gpuAdvertised: false,
+          // Slot-scoped reuse: keep each chat session's prefix cache isolated.
+          slotId: activeSessionId || undefined,
         },
         messages: payloadMessages.map((m: any) => ({
           role: String(m.role),
