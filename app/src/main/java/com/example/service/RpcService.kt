@@ -943,6 +943,24 @@ class RpcService : Service(), ComponentCallbacks2 {
             )
 
         /**
+         * Whether a single native log line indicates a mid-inference Vulkan fault
+         * (16-bit storage failure or device loss). Used by the worker's stdout/stderr
+         * guard to trigger a NEON fallback instead of crashing.
+         */
+        fun isVulkanRuntimeFaultLine(line: String): Boolean =
+            VulkanComputeProber.isVulkan16BitStorageFailureLine(line)
+
+        /**
+         * Whether the guard should fire and restart the worker on NEON.
+         */
+        fun shouldTriggerNeonFallback(
+            useGpu: Boolean,
+            runtimeFailureDetected: Boolean,
+            fatalCrashSignal: Boolean,
+            fastVulkanCrash: Boolean
+        ): Boolean = useGpu && (runtimeFailureDetected || fatalCrashSignal || fastVulkanCrash)
+
+        /**
          * Startup event-log line for the Vulkan probe. It reports the probe verdict only; the
          * device actually serving tensors is reported separately by `ggml_rpc_device_type=`,
          * so this line must not claim a backend.
