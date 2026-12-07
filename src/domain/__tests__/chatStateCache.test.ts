@@ -155,6 +155,15 @@ test('formats SSE stream status badges cleanly', () => {
     formatSseStreamBadge({
       ...createDefaultSseStreamStatus(),
       phase: 'completed',
+      prefixCacheHit: true,
+      prefixTokensAvoided: 42,
+    }),
+    { label: 'Completed · cache hit · 42 tok saved', tone: 'ok' }
+  );
+  assert.deepEqual(
+    formatSseStreamBadge({
+      ...createDefaultSseStreamStatus(),
+      phase: 'completed',
       completionKind: 'length',
     }),
     { label: 'Truncated', tone: 'warn' }

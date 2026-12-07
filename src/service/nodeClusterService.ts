@@ -6,6 +6,7 @@ import {
   DiagnosticReport,
   DiagnosticSeverity,
 } from '../types/clustering';
+import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
 
 const HANDSHAKE_CHALLENGE = new TextEncoder().encode('GGUF_PROBE_V9');
 const MASK_64 = (1n << 64n) - 1n;
@@ -298,7 +299,12 @@ export function probeWebHardware(): {
 
   const ratio = totalRamMb <= 2048 ? 0.4 : 0.5;
   const reserve = totalRamMb <= 2048 ? 256 : 512;
-  const availableRamMb = Math.round(totalRamMb * 0.68);
+  // Prefer a real memory signal over the previous 0.68 heuristic when available.
+  const signal = readMemorySignal();
+  const availableRamMb =
+    signal.source === 'estimate'
+      ? Math.round(totalRamMb * 0.68)
+      : Math.min(totalRamMb, Math.max(64, signal.availableRamMb));
   const safeCapMb = Math.min(
     Math.round(totalRamMb * ratio),
     Math.max(256, availableRamMb - reserve)
@@ -593,13 +599,35 @@ export async function runAutoDiagnosticsSuite(
     });
   }
 
-  // 6. Memory Headroom
-  if (telemetry.availableRamMb < 768) {
+  // 6. Memory Headroom (graceful degradation ladder)
+  const memPressure = evaluateMemoryPressure({
+    availableRamMb: telemetry.availableRamMb,
+    totalRamMb: telemetry.totalRamMb,
+    trimLevel: telemetry.lastTrimLevel,
+    thermalState:
+      telemetry.temperatureCelsius >= 48
+        ? 'EMERGENCY_OFFLOAD'
+        : telemetry.temperatureCelsius >= 45
+          ? 'SHED_25'
+          : telemetry.temperatureCelsius >= 41
+            ? 'WARN'
+            : 'COOL',
+    gpuAdvertised: telemetry.activeBackend === 'WEBGL_FP16',
+  });
+  if (memPressure.level === 'none') {
     checks.push({
       id: 'memory_headroom',
       title: 'Free Device Memory',
-      statusText: `Low free RAM (${telemetry.availableRamMb} MB)`,
-      plainEnglishTip: 'Close unused browser tabs or apps so this node can share memory smoothly.',
+      statusText: `${telemetry.safeCapMb} MB safely reserved (${telemetry.availableRamMb} MB free)`,
+      plainEnglishTip: 'Plenty of free memory available. ClusterLab always stays <= 50% physical RAM.',
+      severity: 'OK',
+    });
+  } else if (memPressure.level === 'moderate') {
+    checks.push({
+      id: 'memory_headroom',
+      title: 'Free Device Memory',
+      statusText: `Moderate pressure (${telemetry.availableRamMb} MB free) — context reduced`,
+      plainEnglishTip: 'Memory is getting tight; context window reduced to protect stability.',
       severity: 'WARNING',
       fixAction: 'RECALIBRATE_DEVICE',
     });
@@ -607,9 +635,13 @@ export async function runAutoDiagnosticsSuite(
     checks.push({
       id: 'memory_headroom',
       title: 'Free Device Memory',
-      statusText: `${telemetry.safeCapMb} MB safely reserved (${telemetry.availableRamMb} MB free)`,
-      plainEnglishTip: 'Plenty of free memory available. ClusterLab always stays <= 50% physical RAM.',
-      severity: 'OK',
+      statusText: `Low free RAM (${telemetry.availableRamMb} MB) — ${memPressure.action}`,
+      plainEnglishTip:
+        memPressure.unloadModel
+          ? 'Critically low memory; model unloaded to avoid OOM. Free memory then re-tune.'
+          : 'Close unused browser tabs or apps so this node can share memory smoothly.',
+      severity: 'ISSUE',
+      fixAction: 'FREE_MEMORY_AND_RESTART',
     });
   }
 

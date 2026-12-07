@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { EngineRuntimeStatus, GgufModelPreset, StarClusterPlan } from '../types/starCluster';
 import { splitReasoningContent } from '../domain/reasoningParser';
+import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
+import { preparePrefixCache, recordMeasuredTtft } from '../domain/promptPrefixCache';
 import { createSseStreamParser, SseJsonEvent } from '../domain/sseParser';
 
 import {
@@ -788,6 +790,47 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         },
       ];
 
+      // Memory-pressure degradation ladder: apply to actual inference.
+      const signal = readMemorySignal();
+      const memResult = evaluateMemoryPressure({
+        availableRamMb: signal.availableRamMb,
+        totalRamMb: signal.totalRamMb,
+        trimLevel: 0,
+        gpuAdvertised: false,
+      });
+      const degraded = memResult.level !== 'none';
+      const disableThinking = degraded || thinkingMode === 'off';
+      const disableTools = degraded || !agentToolsEnabled;
+
+      // Adaptive context scaling: scale few-shot prefix and output budget by pressure.
+      const fewShotPairs =
+        memResult.contextScale >= 1 ? 2 : memResult.contextScale >= 0.75 ? 1 : 0;
+
+      // Prompt/prefix cache: reuse cached KV state for the stable prefix (system +
+      // few-shot) instead of recomputing prefill. Bookkeeping + telemetry; payload
+      // unchanged (cache_prompt hints the upstream engine to skip cached tokens).
+      const prefixPlan = preparePrefixCache({
+        config: {
+          modelId: activeModel.id || activeModel.name || 'default',
+          backend: 'cpu',
+          kvQuant: 'f16',
+          gpuAdvertised: false,
+        },
+        messages: payloadMessages.map((m: any) => ({
+          role: String(m.role),
+          content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+        })),
+        options: {
+          tools: agentToolsEnabled ? (AGENT_TOOLS_SPEC as any) : undefined,
+          fewShotPairs,
+        },
+      });
+      setStreamStatus((prev) => ({
+        ...prev,
+        prefixCacheHit: prefixPlan.cacheHit,
+        prefixTokensAvoided: prefixPlan.prefillTokensAvoided,
+      }));
+
       const res = await apiFetch('/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -796,12 +839,16 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           messages: payloadMessages,
           stream: true,
           temperature: 0.2,
-          ...(thinkingMode === 'off'
+          cache_prompt: true,
+          ...(disableThinking
             ? { chat_template_kwargs: { enable_thinking: false }, reasoning_budget: 0 }
             : thinkingMode === 'on'
               ? { chat_template_kwargs: { enable_thinking: true } }
               : {}),
-          ...(agentToolsEnabled ? { tools: AGENT_TOOLS_SPEC, tool_choice: 'auto' } : {}),
+          ...(disableTools ? {} : { tools: AGENT_TOOLS_SPEC, tool_choice: 'auto' }),
+          ...(degraded
+            ? { max_tokens: Math.max(64, Math.round(1024 * memResult.contextScale)) }
+            : {}),
         }),
         signal: controller.signal,
       });
@@ -952,6 +999,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               firstTokenTime = performance.now();
               const ttft = Math.round(firstTokenTime - requestStart);
               setLiveMetrics((prev) => ({ ...prev, ttftMs: ttft }));
+              recordMeasuredTtft(ttft, prefixPlan.totalTokens);
             }
             if (typeof usageTokens === 'number' && usageTokens > 0) {
               tokenCount = usageTokens;

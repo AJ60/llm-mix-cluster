@@ -41,6 +41,8 @@ export interface SseStreamStatus {
   ttftMs: number;
   tokPerSec: number;
   totalTokens: number;
+  prefixCacheHit?: boolean;
+  prefixTokensAvoided?: number;
   startedAt: number | null;
   updatedAt: number;
   errorMessage: string | null;
@@ -258,6 +260,13 @@ export function formatSseStreamBadge(status: SseStreamStatus): {
     case 'completed':
       if (status.completionKind === 'length') return { label: 'Truncated', tone: 'warn' };
       if (status.completionKind === 'upstream_eof') return { label: 'Interrupted', tone: 'warn' };
+      if (status.prefixCacheHit) {
+        const saved = status.prefixTokensAvoided ?? 0;
+        return {
+          label: saved > 0 ? `Completed · cache hit · ${saved} tok saved` : 'Completed · cache hit',
+          tone: 'ok',
+        };
+      }
       return { label: 'Completed', tone: 'ok' };
     case 'aborted':
       return { label: 'Stopped', tone: 'warn' };
