@@ -4,7 +4,7 @@
 .DESCRIPTION
     1. Verifies ADB connection and detects 1..10 connected Android devices
     2. Disables Android's Phantom Process Killer (Android 12/13/14/15/16+)
-    3. Forwards both v10 control port (50055+i) and ggml tensor RPC port (51055+i) over USB
+    3. Forwards v10 control (50055+i), ggml tensor RPC (51055+i) and HTTP worker-control (52055+i) ports over USB
     4. Sets adb reverse tcp:3000 tcp:3000 for Master registration
 #>
 
@@ -14,7 +14,7 @@ param(
 )
 
 Write-Host "==================================================================" -ForegroundColor Cyan
-Write-Host " Silica Cluster — Android Worker Setup & Dual-Port USB ADB Tunnel" -ForegroundColor Cyan
+Write-Host " Silica Cluster — Android Worker Setup & Triple-Port USB ADB Tunnel" -ForegroundColor Cyan
 Write-Host "==================================================================" -ForegroundColor Cyan
 
 # 1. Verify ADB presence
@@ -51,13 +51,15 @@ for ($i = 0; $i -lt $serials.Count; $i++) {
     $serial = $serials[$i]
     $controlPort = $BaseRpcPort + $i
     $ggmlPort = $controlPort + 1000
+    $httpControlPort = $controlPort + 2000
     try {
         & $adbCmd -s $serial shell "/system/bin/settings put global settings_enable_monitor_phantom_procs false" 2>&1 | Out-Null
     } catch {}
     & $adbCmd -s $serial reverse "tcp:$MasterPort" "tcp:$MasterPort" | Out-Null
     & $adbCmd -s $serial forward "tcp:$controlPort" "tcp:$controlPort" | Out-Null
     & $adbCmd -s $serial forward "tcp:$ggmlPort" "tcp:$ggmlPort" | Out-Null
-    Write-Host "      Device $serial -> reverse :$MasterPort, forward v10 :$controlPort & ggml :$ggmlPort" -ForegroundColor Green
+    & $adbCmd -s $serial forward "tcp:$httpControlPort" "tcp:$httpControlPort" | Out-Null
+    Write-Host "      Device $serial -> reverse :$MasterPort, forward v10 :$controlPort, ggml :$ggmlPort, http :$httpControlPort" -ForegroundColor Green
 }
 
 # 4. Summary

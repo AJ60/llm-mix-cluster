@@ -36,6 +36,13 @@ fn adb_tunnel_ports(base_port: u16, index: usize) -> (u16, u16) {
     (control_port, control_port.saturating_add(1000))
 }
 
+/// The Android app serves its HTTP worker-control API (`/worker/prepare`, `/worker/load`, ...)
+/// on `rpcPort + 2000`. The USB tunnel must forward that third port or distributed reloads
+/// fail with "prepare unreachable" and silently fall back to master-only inference.
+fn adb_http_control_port(control_port: u16) -> u16 {
+    control_port.saturating_add(2000)
+}
+
 fn is_loopback(ip: &str) -> bool {
     ip.parse::<IpAddr>()
         .map(|addr| addr.is_loopback())
@@ -750,6 +757,7 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         }
         ensure_forward(&existing, serial, control_port);
         ensure_forward(&existing, serial, rpc_port);
+        ensure_forward(&existing, serial, adb_http_control_port(control_port));
         mappings.push(AdbTunnelMapping {
             serial: serial.clone(),
             control_port,
@@ -908,6 +916,8 @@ mod tests {
     fn adb_tunnel_ports_include_ggml_rpc_offset() {
         assert_eq!(adb_tunnel_ports(50055, 0), (50055, 51055));
         assert_eq!(adb_tunnel_ports(50055, 1), (50056, 51056));
+        assert_eq!(adb_http_control_port(50055), 52055);
+        assert_eq!(adb_http_control_port(50056), 52056);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ import os
 import pathlib
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,53 @@ def wait_health(base_url: str, timeout: float = 15.0) -> None:
     raise RuntimeError(f"master at {base_url} not healthy")
 
 
+def build_synthetic_gguf(arch: str = "qwen2", blocks: int = 28) -> bytes:
+    """Minimal valid GGUF card so the planner has an active model on a clean master."""
+    parts = [b"GGUF", struct.pack("<I", 3), struct.pack("<Q", 0), struct.pack("<Q", 5)]
+
+    def push_str(value: str) -> None:
+        encoded = value.encode("utf-8")
+        parts.append(struct.pack("<Q", len(encoded)))
+        parts.append(encoded)
+
+    push_str("general.architecture")
+    parts.append(struct.pack("<I", 8))
+    push_str(arch)
+    push_str("general.name")
+    parts.append(struct.pack("<I", 8))
+    push_str("silica-two-node-synthetic")
+    push_str(f"{arch}.block_count")
+    parts.append(struct.pack("<I", 4))
+    parts.append(struct.pack("<I", blocks))
+    push_str(f"{arch}.context_length")
+    parts.append(struct.pack("<I", 4))
+    parts.append(struct.pack("<I", 32768))
+    push_str("tokenizer.chat_template")
+    parts.append(struct.pack("<I", 8))
+    push_str("{% for m in messages %}{{ m.content }}{% endfor %}")
+    return b"".join(parts)
+
+
+def ensure_active_model(base_url: str, api_token: str | None = None) -> str | None:
+    """Fault test 5 needs a plan; activate a synthetic card when the master has no model."""
+    status, state = api_json(f"{base_url}/api/cluster/state", api_token=api_token)
+    if status == 200 and state.get("activeModel"):
+        return None
+    fd, path = tempfile.mkstemp(prefix="silica-two-node-", suffix=".gguf")
+    os.close(fd)
+    with open(path, "wb") as handle:
+        handle.write(build_synthetic_gguf())
+    code, body = api_json(
+        f"{base_url}/api/models/activate",
+        method="POST",
+        payload={"model": path, "filePath": path, "path": path},
+        api_token=api_token,
+    )
+    if code >= 400:
+        raise RuntimeError(f"failed to activate synthetic model: HTTP {code} {body}")
+    return path
+
+
 def wait_tcp_port(port: int, timeout: float = 15.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -127,6 +175,40 @@ def wait_workers(
     raise RuntimeError(f"only {len(last.get('verifiedWorkers', []))} workers verified: {last}")
 
 
+def wait_native_ready(
+    base_url: str, expected: int, timeout: float = 60.0, api_token: str | None = None
+) -> dict:
+    """Wait for the workers' heartbeats to report native RPC readiness.
+
+    The v11 handshake is answered by the embedded responder as soon as the
+    service starts, but the native server is launched asynchronously and the
+    worker's heartbeat reports `native_rpc_ready` a few seconds later.
+    """
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        try:
+            status, parsed = api_json(
+                f"{base_url}/api/cluster/hardware", api_token=api_token, timeout=2.0
+            )
+            if status == 200:
+                last = parsed
+                workers = [
+                    worker
+                    for worker in last.get("verifiedWorkers", [])
+                    if not (worker.get("is_master") or worker.get("isMaster"))
+                ]
+                if len(workers) >= expected and all(
+                    worker.get("native_rpc_ready") or worker.get("nativeRpcReady")
+                    for worker in workers
+                ):
+                    return last
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return last
+
+
 def wait_handshake_ok(host_port: int, secret: str, timeout: float = 60.0) -> tuple[dict, float]:
     wait_tcp_port(host_port)
     deadline = time.time() + timeout
@@ -155,6 +237,8 @@ def launch_android_worker(
 ) -> None:
     adb(serial, "reverse", f"tcp:{master_port}", f"tcp:{master_port}")
     adb(serial, "forward", f"tcp:{host_port}", f"tcp:{host_port}")
+    # HTTP worker-control API (/worker/prepare, /worker/load) lives at rpcPort + 2000.
+    adb(serial, "forward", f"tcp:{host_port + 2000}", f"tcp:{host_port + 2000}")
     if native_rpc:
         ggml_port = host_port + 1000
         adb(serial, "forward", f"tcp:{ggml_port}", f"tcp:{ggml_port}")
@@ -257,6 +341,7 @@ def run_fault_tests(
     # 3. ADB port reassignment recovery on device 0
     reassigned_port = port_base + 10
     adb(serials[0], "forward", "--remove", f"tcp:{port_base}", check=False)
+    adb(serials[0], "forward", "--remove", f"tcp:{port_base + 2000}", check=False)
     if native_rpc:
         adb(serials[0], "forward", "--remove", f"tcp:{port_base + 1000}", check=False)
     launch_android_worker(serials[0], reassigned_port, native_rpc)
@@ -275,6 +360,10 @@ def run_fault_tests(
     )
 
     # 5. Planned vs. loaded backend & handshake parity check
+    if native_rpc:
+        recovered_hw = wait_native_ready(
+            base_url, len(serials), api_token=api_token
+        )
     state_status, cluster_state = api_json(f"{base_url}/api/cluster/state", api_token=api_token)
     if state_status != 200:
         raise RuntimeError(f"fault-test 5 failed: /api/cluster/state returned HTTP {state_status}")
@@ -355,6 +444,8 @@ def main() -> int:
         cwd = tempfile.mkdtemp(prefix="silica-two-node-")
         env = os.environ.copy()
         env["CLUSTER_SECRET"] = SECRET
+        # Fault test 3 rebinds a worker port; the auto-connect loop would relaunch it on 50055.
+        env["SILICA_DISABLE_ADB_AUTO_CONNECT"] = "1"
         master_proc = subprocess.Popen(
             [str(binary), "--port", str(MASTER_PORT), "--bind", "127.0.0.1"],
             cwd=cwd,
@@ -364,11 +455,15 @@ def main() -> int:
         )
         time.sleep(1.0)
     wait_health(args.master_url)
+    active_model_tmp = None
 
     try:
+        active_model_tmp = ensure_active_model(args.master_url, api_token=api_token)
         for index, serial in enumerate(serials):
             host_port = port_base + index
-            print(f"[{serial}] reverse :{MASTER_PORT}, forward {host_port} -> {host_port}")
+            print(
+                f"[{serial}] reverse :{MASTER_PORT}, forward {host_port}/{host_port + 1000}/{host_port + 2000}"
+            )
             if args.install:
                 adb(serial, "install", "-r", args.apk)
             launch_android_worker(serial, host_port, args.native_rpc)
@@ -400,9 +495,15 @@ def main() -> int:
             adb(serial, "shell", "am", "force-stop", PACKAGE, check=False)
             for p in (port_base + index, port_base + 10):
                 adb(serial, "forward", "--remove", f"tcp:{p}", check=False)
+                adb(serial, "forward", "--remove", f"tcp:{p + 2000}", check=False)
                 if args.native_rpc:
                     adb(serial, "forward", "--remove", f"tcp:{p + 1000}", check=False)
             adb(serial, "reverse", "--remove", f"tcp:{MASTER_PORT}", check=False)
+        if active_model_tmp and os.path.exists(active_model_tmp):
+            try:
+                os.remove(active_model_tmp)
+            except OSError:
+                pass
         if master_proc is not None:
             master_proc.terminate()
             try:

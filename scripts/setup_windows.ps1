@@ -38,8 +38,12 @@ Write-Host "[2/3] Checking ADB for Android phone tunneling..." -ForegroundColor 
 $adb = Get-Command adb -ErrorAction SilentlyContinue
 if ($adb) {
     Write-Host "      adb detected at $($adb.Source)" -ForegroundColor Green
+    $ggmlRpcPort = $RpcPort + 1000
+    $httpControlPort = $RpcPort + 2000
     & $adb forward tcp:$RpcPort tcp:$RpcPort 2>&1 | Out-Null
-    Write-Host "      Forwarded USB port $RpcPort -> Android port $RpcPort." -ForegroundColor Green
+    & $adb forward tcp:$ggmlRpcPort tcp:$ggmlRpcPort 2>&1 | Out-Null
+    & $adb forward tcp:$httpControlPort tcp:$httpControlPort 2>&1 | Out-Null
+    Write-Host "      Forwarded USB ports $RpcPort (v10), $ggmlRpcPort (ggml), $httpControlPort (HTTP control)." -ForegroundColor Green
 } else {
     Write-Host "      adb not found. Android nodes can still join over Wi-Fi." -ForegroundColor DarkGray
 }

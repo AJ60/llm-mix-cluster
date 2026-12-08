@@ -296,14 +296,16 @@ mod tests {
 
     #[test]
     fn uma_vram_fallback_uses_half_of_system_ram_for_apu() {
-        let (tot, free) = apply_uma_vram_fallback(Some("AMD Radeon 780M"), 0.0, 0.0, 16384.0, 8192.0);
+        let (tot, free) =
+            apply_uma_vram_fallback(Some("AMD Radeon 780M"), 0.0, 0.0, 16384.0, 8192.0);
         assert!((tot - 8192.0).abs() < 1e-9);
         assert!((free - 4096.0).abs() < 1e-9);
     }
 
     #[test]
     fn uma_vram_fallback_leaves_dedicated_gpu_untouched() {
-        let (tot, free) = apply_uma_vram_fallback(Some("NVIDIA RTX 3050"), 4096.0, 2048.0, 16384.0, 8192.0);
+        let (tot, free) =
+            apply_uma_vram_fallback(Some("NVIDIA RTX 3050"), 4096.0, 2048.0, 16384.0, 8192.0);
         assert!((tot - 4096.0).abs() < 1e-9);
         assert!((free - 2048.0).abs() < 1e-9);
     }

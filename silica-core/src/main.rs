@@ -4564,7 +4564,7 @@ mod tests {
             reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
             reload_active_job: Arc::new(RwLock::new(None)),
             reload_job_seq: Arc::new(AtomicU64::new(1)),
-        reload_event_seq: Arc::new(AtomicU64::new(1)),
+            reload_event_seq: Arc::new(AtomicU64::new(1)),
             assignment_epoch: Arc::new(AtomicU64::new(1)),
             baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),

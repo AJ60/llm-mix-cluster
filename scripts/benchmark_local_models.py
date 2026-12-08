@@ -154,6 +154,8 @@ def start_workers(handshake_only=False):
         adb(serial, "reverse", f"tcp:{MASTER_PORT}", f"tcp:{MASTER_PORT}")
         adb(serial, "forward", f"tcp:{control_port}", f"tcp:{control_port}")
         adb(serial, "forward", f"tcp:{ggml_rpc_port}", f"tcp:{ggml_rpc_port}")
+        # HTTP worker-control API (/worker/prepare, /worker/load) lives at rpcPort + 2000.
+        adb(serial, "forward", f"tcp:{control_port + 2000}", f"tcp:{control_port + 2000}")
         adb(serial, "shell", "am", "force-stop", PACKAGE)
         if handshake_only:
             adb(
@@ -654,7 +656,7 @@ def markdown_report(report):
             lines.append("")
     lines.append("## Notes")
     lines.append("")
-    lines.append("- Android workers forward both the v10 control port (`50055+i`) and the ggml tensor RPC port (`51055+i`) and launch in native RPC mode (`extra_native_rpc=true`) by default.")
+    lines.append("- Android workers forward the v10 control port (`50055+i`), the ggml tensor RPC port (`51055+i`), and the HTTP worker-control port (`52055+i`) and launch in native RPC mode (`extra_native_rpc=true`) by default.")
     lines.append("- Context is not split into independent windows. Stock llama.cpp keeps one KV context; KV cache is resident on the node owning each layer and the planner sizes `-c` from the safe memory pool.")
     lines.append("- Tokens/s is measured from two identical low-temperature prompts per config after one warmup; TTFT comes from a separate streaming run.")
     lines.append("")

@@ -6,7 +6,7 @@
     2. Builds embedded React 19 Web UI (npm run build:client) and runs TypeScript lint gate
     3. Verifies Rust formatting (cargo fmt --check) and compiles release clusterd.exe
     4. Provisions Windows Defender Firewall rules for TCP 3000,8080,50052-50069,51055-51064 & UDP 50050
-    5. Auto-connects any attached USB Android phones (dual-port 50055+i / 51055+i) and launches clusterd.exe
+    5. Auto-connects any attached USB Android phones (triple-port 50055+i / 51055+i / 52055+i) and launches clusterd.exe
 #>
 
 param(

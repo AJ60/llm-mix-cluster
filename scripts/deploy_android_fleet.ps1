@@ -6,7 +6,7 @@
     2. Compiles :app:assembleDebug (automatically disables Vulkan shader build if glslc is absent)
     3. Detects 1..10 connected Android phones via ADB
     4. Disables Android 12+ Phantom Process Killer on each phone
-    5. Installs APK, provisions adb reverse tcp:3000 + dual-port adb forward (50055+i and 51055+i),
+    5. Installs APK, provisions adb reverse tcp:3000 + triple-port adb forward (50055+i, 51055+i, 52055+i),
        and starts RpcControlActivity in native ggml RPC mode
 #>
 
@@ -97,7 +97,8 @@ try {
         $serial = $serials[$i]
         $controlPort = $BaseRpcPort + $i
         $ggmlRpcPort = $controlPort + 1000
-        Write-Host "  -> [$($i + 1)/$($serials.Count)] Device $serial (v10 :$controlPort, ggml-rpc :$ggmlRpcPort)" -ForegroundColor Cyan
+        $httpControlPort = $controlPort + 2000
+        Write-Host "  -> [$($i + 1)/$($serials.Count)] Device $serial (v10 :$controlPort, ggml-rpc :$ggmlRpcPort, http :$httpControlPort)" -ForegroundColor Cyan
 
         # Disable Android 12+ Phantom Process Killer
         & $adbCmd -s $serial shell "/system/bin/settings put global settings_enable_monitor_phantom_procs false" 2>&1 | Out-Null
@@ -105,10 +106,11 @@ try {
         # Install APK
         & $adbCmd -s $serial install -r $apkPath | Out-Null
 
-        # Configure reverse tunnel for Master API and dual forward tunnels for v10 + ggml RPC
+        # Configure reverse tunnel for Master API and forward tunnels for v10 + ggml RPC + HTTP control
         & $adbCmd -s $serial reverse "tcp:$MasterPort" "tcp:$MasterPort" | Out-Null
         & $adbCmd -s $serial forward "tcp:$controlPort" "tcp:$controlPort" | Out-Null
         & $adbCmd -s $serial forward "tcp:$ggmlRpcPort" "tcp:$ggmlRpcPort" | Out-Null
+        & $adbCmd -s $serial forward "tcp:$httpControlPort" "tcp:$httpControlPort" | Out-Null
 
         # Launch RpcControlActivity
         & $adbCmd -s $serial shell am force-stop $pkg | Out-Null
