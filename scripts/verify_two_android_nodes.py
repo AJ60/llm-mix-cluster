@@ -19,6 +19,23 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from cluster_test_lib import probe_tcp_rpc_handshake  # noqa: E402
 
+def _find_adb() -> str:
+    found = shutil.which("adb")
+    if found:
+        return found
+    candidates = [
+        os.path.join(os.environ.get("ANDROID_HOME", ""), "platform-tools", "adb"),
+        os.path.join(os.environ.get("ANDROID_SDK_ROOT", ""), "platform-tools", "adb"),
+        os.path.expanduser("~/silica-toolchain/android-sdk/platform-tools/adb"),
+        "/workspace/homes/98320a68de36a7db92a23ed3/silica-toolchain/android-sdk/platform-tools/adb",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return "adb"
+
+ADB_BIN = _find_adb()
+
 PACKAGE = "com.aistudio.clusterlab.kxmpzq"
 ACTIVITY = f"{PACKAGE}/com.example.service.RpcControlActivity"
 SECRET = os.environ.get("CLUSTER_SECRET", "clusterd-default-hmac-key")
@@ -28,7 +45,7 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def adb(serial: str, *args: str, check: bool = True) -> str:
-    cmd = [shutil.which("adb") or "adb", "-s", serial, *args]
+    cmd = [ADB_BIN, "-s", serial, *args]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if check and result.returncode != 0:
         raise RuntimeError(f"adb {' '.join(args)} failed on {serial}: {result.stderr.strip()}")
@@ -37,7 +54,7 @@ def adb(serial: str, *args: str, check: bool = True) -> str:
 
 def devices() -> list[str]:
     out = subprocess.run(
-        [shutil.which("adb") or "adb", "devices"], capture_output=True, text=True, check=True
+        [ADB_BIN, "devices"], capture_output=True, text=True, check=True
     ).stdout
     return [
         line.split()[0]
@@ -298,6 +315,165 @@ def run_fault_tests(
     )
 
 
+def discover_model() -> str | None:
+    """Find a GGUF model to activate for the inference smoke test."""
+    env_model = os.environ.get("SILICA_TEST_MODEL")
+    if env_model and pathlib.Path(env_model).is_file():
+        return env_model
+    # Common locations
+    candidates = []
+    for root in (ROOT, pathlib.Path.home(), pathlib.Path("/opt"), pathlib.Path("/models")):
+        if root.exists():
+            for p in root.rglob("*.gguf"):
+                if "vocab" not in p.name.lower():
+                    candidates.append(str(p))
+    return candidates[0] if candidates else None
+
+
+def ensure_model_loaded(base_url: str, model_path: str, api_token: str | None = None) -> None:
+    """Activate a GGUF model on the master so /v1/chat/completions is live."""
+    if not model_path or not pathlib.Path(model_path).is_file():
+        raise RuntimeError(
+            "No GGUF model available for inference smoke test. "
+            "Provide --model <path> or set SILICA_TEST_MODEL."
+        )
+    status, body = api_json(
+        f"{base_url}/api/models/activate",
+        method="POST",
+        payload={"model": model_path, "filePath": model_path, "path": model_path},
+        api_token=api_token,
+        timeout=120.0,
+    )
+    if status >= 400:
+        raise RuntimeError(f"model activation failed (HTTP {status}): {body}")
+    # Wait for engine to become live
+    deadline = time.time() + 60.0
+    while time.time() < deadline:
+        try:
+            status, state = api_json(f"{base_url}/api/cluster/state", api_token=api_token, timeout=5.0)
+            if status == 200 and state.get("activeModel"):
+                return
+        except Exception:
+            pass
+        time.sleep(1.0)
+    raise RuntimeError("engine did not become live after model activation")
+
+
+def stream_chat_completion(
+    base_url: str,
+    prompt: str,
+    max_tokens: int = 32,
+    api_token: str | None = None,
+    timeout: float = 180.0,
+) -> tuple[str, int]:
+    """POST /v1/chat/completions (stream) and return (accumulated_text, token_count)."""
+    payload = {
+        "model": "local",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "stream": True,
+    }
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if api_token:
+        headers["Authorization"] = f"Bearer {api_token}"
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    text_parts: list[str] = []
+    token_count = 0
+    with LOCAL_OPENER.open(req, timeout=timeout) as response:
+        if response.status != 200:
+            raise RuntimeError(f"chat completion returned HTTP {response.status}")
+        for raw_line in response:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content") or delta.get("reasoning_content")
+                if content:
+                    text_parts.append(content)
+                    token_count += 1
+            usage = chunk.get("usage") or {}
+            if usage.get("completion_tokens"):
+                token_count = max(token_count, int(usage["completion_tokens"]))
+    return "".join(text_parts), token_count
+
+
+def worker_pids(serial: str) -> set[str]:
+    """Return set of PIDs for the app process on a device (empty if none)."""
+    out = adb(serial, "shell", "pidof", PACKAGE, check=False)
+    return set(out.split())
+
+
+def run_inference_smoke(
+    base_url: str,
+    serials: list[str],
+    port_base: int,
+    model_path: str | None,
+    prompt: str,
+    max_tokens: int,
+    api_token: str | None = None,
+) -> None:
+    print("\nRunning two-Android inference smoke test (star topology)...")
+    if not model_path:
+        model_path = discover_model()
+    if not model_path:
+        raise RuntimeError(
+            "inference smoke test blocked: no GGUF model found. "
+            "Pass --model <path> or set SILICA_TEST_MODEL."
+        )
+    print(f"  activating model: {model_path}")
+    ensure_model_loaded(base_url, model_path, api_token=api_token)
+
+    # Baseline: workers present and alive before inference
+    before_pids = {s: worker_pids(s) for s in serials}
+    before_state = None
+    _, before_state = api_json(f"{base_url}/api/cluster/hardware", api_token=api_token)
+    before_count = len((before_state or {}).get("verifiedWorkers", []))
+    if before_count < len(serials):
+        raise RuntimeError(
+            f"inference smoke test blocked: only {before_count}/{len(serials)} workers verified"
+        )
+
+    print(f"  sending chat completion (prompt={prompt!r}, max_tokens={max_tokens})")
+    text, tokens = stream_chat_completion(
+        base_url, prompt, max_tokens=max_tokens, api_token=api_token
+    )
+    print(f"  received {tokens} tokens, {len(text)} chars")
+    if not text.strip() and tokens == 0:
+        raise RuntimeError("inference smoke test failed: no streamed tokens received")
+    if not text.strip():
+        # Some models emit only reasoning; still require non-empty aggregate.
+        raise RuntimeError("inference smoke test failed: streamed content was empty")
+
+    # Post-inference: workers still verified and alive (no crash)
+    after_state = None
+    _, after_state = api_json(f"{base_url}/api/cluster/hardware", api_token=api_token)
+    after_count = len((after_state or {}).get("verifiedWorkers", []))
+    if after_count < before_count:
+        raise RuntimeError(
+            f"inference smoke test failed: worker count dropped {before_count} -> {after_count} (crash?)"
+        )
+    for s in serials:
+        after = worker_pids(s)
+        if before_pids[s] and not after:
+            raise RuntimeError(f"inference smoke test failed: worker process died on {s}")
+    print("  [PASS] inference smoke: non-empty tokens + no worker crash")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--install", action="store_true", help="install debug APK on both devices")
@@ -314,6 +490,14 @@ def main() -> int:
         action="store_true",
         help="run duplicate, stale-port, ADB reassignment, reconnect, and parity fault checks",
     )
+    parser.add_argument(
+        "--inference-smoke",
+        action="store_true",
+        help="drive a real chat completion across both workers and assert tokens + no crash",
+    )
+    parser.add_argument("--model", default=None, help="path to a GGUF model to activate for inference")
+    parser.add_argument("--prompt", default="Say hello in one short sentence.", help="prompt for inference smoke test")
+    parser.add_argument("--max-tokens", type=int, default=32, help="max tokens for inference smoke test")
     args = parser.parse_args()
     port_base = args.port_base
     api_token = os.environ.get("CLUSTER_API_TOKEN")
@@ -392,6 +576,18 @@ def main() -> int:
                 args.native_rpc,
                 SECRET,
                 state,
+                api_token=api_token,
+            )
+
+        model_path = args.model or os.environ.get("SILICA_TEST_MODEL")
+        if args.inference_smoke or model_path:
+            run_inference_smoke(
+                args.master_url,
+                serials,
+                port_base,
+                model_path,
+                args.prompt,
+                args.max_tokens,
                 api_token=api_token,
             )
         return 0
