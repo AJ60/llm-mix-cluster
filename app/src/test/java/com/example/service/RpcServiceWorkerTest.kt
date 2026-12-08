@@ -189,11 +189,12 @@ class RpcServiceWorkerTest {
         )
 
         val state = RpcService.telemetry.value
-        assertEquals(90, state.safeRamPercentOverride)
+        // 90% is clamped to the shared 25..50 ceiling, not accepted and trimmed at spawn time.
+        assertEquals(50, state.safeRamPercentOverride)
         val effectiveTotal = if (state.totalRamMb > 0L) state.totalRamMb else 4096L
         assertTrue(
-            "safeCapMb (${state.safeCapMb}) must never exceed physical RAM ($effectiveTotal)",
-            state.safeCapMb <= effectiveTotal
+            "safeCapMb (${state.safeCapMb}) must never exceed half of physical RAM ($effectiveTotal)",
+            state.safeCapMb <= effectiveTotal * 50L / 100L
         )
     }
 
@@ -751,10 +752,78 @@ class RpcServiceWorkerTest {
     fun `tierAwareOsReserveMb tracks the load balancer RAM pressure boundaries`() {
         assertEquals(400L, DynamicLoadBalancer.tierAwareOsReserveMb(3072L))
         assertEquals(400L, DynamicLoadBalancer.tierAwareOsReserveMb(4096L))
-        assertEquals(900L, DynamicLoadBalancer.tierAwareOsReserveMb(4097L))
+        // 6-8 GB class ramps 400 -> 900 MB instead of jumping to a flat 900 MB at 4097 MB.
+        assertEquals(400L, DynamicLoadBalancer.tierAwareOsReserveMb(4097L))
+        assertEquals(462L, DynamicLoadBalancer.tierAwareOsReserveMb(4608L))
+        assertEquals(571L, DynamicLoadBalancer.tierAwareOsReserveMb(5500L))
+        assertEquals(791L, DynamicLoadBalancer.tierAwareOsReserveMb(7300L))
         assertEquals(900L, DynamicLoadBalancer.tierAwareOsReserveMb(8192L))
         assertEquals(1000L, DynamicLoadBalancer.tierAwareOsReserveMb(8193L))
         assertEquals(1000L, DynamicLoadBalancer.tierAwareOsReserveMb(16384L))
+
+        // Every 6-8 GB-class MemTotal keeps a 10-11% floor clear, like the 4 GB class (400 of 3700).
+        for (memTotalMb in listOf(4608L, 5500L, 7300L, 8192L)) {
+            val floor = DynamicLoadBalancer.tierAwareOsReserveMb(memTotalMb)
+            assertTrue(
+                "reserve ${floor}MB must stay within 10-11% of ${memTotalMb}MB physical RAM",
+                floor * 100 in (memTotalMb * 10)..(memTotalMb * 11)
+            )
+        }
+    }
+
+    @Test
+    fun `safe ram percent helpers keep the shared 25 to 50 band with a 45 percent default`() {
+        assertEquals(25, DynamicLoadBalancer.clampSafeRamPercent(5))
+        assertEquals(25, DynamicLoadBalancer.clampSafeRamPercent(25))
+        assertEquals(45, DynamicLoadBalancer.clampSafeRamPercent(45))
+        assertEquals(50, DynamicLoadBalancer.clampSafeRamPercent(50))
+        assertEquals(50, DynamicLoadBalancer.clampSafeRamPercent(90))
+
+        // An unset (0) or out-of-band override resolves to the shared 45% default.
+        assertEquals(45, DynamicLoadBalancer.effectiveSafeRamPercent(0))
+        assertEquals(45, DynamicLoadBalancer.effectiveSafeRamPercent(5))
+        assertEquals(45, DynamicLoadBalancer.effectiveSafeRamPercent(90))
+        assertEquals(25, DynamicLoadBalancer.effectiveSafeRamPercent(25))
+        assertEquals(50, DynamicLoadBalancer.effectiveSafeRamPercent(50))
+    }
+
+    @Test
+    fun `DynamicLoadBalancer evaluate never reports a RAM cap percent above 50`() {
+        fun percentFor(override: Int): Int = DynamicLoadBalancer.evaluate(
+            LoadBalanceInput(
+                internalHeatC = 34.0f,
+                batteryTempC = 32.5f,
+                availableRamMb = 5200L,
+                totalRamMb = 8192L,
+                totalCores = 8,
+                bigCores = 4,
+                safeRamPercentOverride = override
+            )
+        ).safeRamCapPercent
+
+        assertEquals(45, percentFor(45))
+        assertEquals(25, percentFor(25))
+        // Out-of-band overrides are ignored rather than widening the physical ceiling.
+        assertEquals(50, percentFor(0))
+        assertEquals(50, percentFor(90))
+        assertTrue(percentFor(100) <= 50)
+        assertTrue(percentFor(-20) <= 50)
+    }
+
+    @Test
+    fun `androidSpawnSafeCapMb applies pct of physical RAM and the 80 percent available rule`() {
+        // 50% of 8192 = 4096 MB binds before 80% of 5800 - 256 = 4384 MB.
+        assertEquals(4096L, DynamicLoadBalancer.androidSpawnSafeCapMb(8192L, 5800L, 9999L, 50))
+        // Shared default: 45% of a 7.3 GB-class MemTotal.
+        assertEquals(3285L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 6000L, 9999L, 45))
+        // Out-of-band percentages are clamped to 25..50, never trusted.
+        assertEquals(4096L, DynamicLoadBalancer.androidSpawnSafeCapMb(8192L, 5800L, 9999L, 90))
+        assertEquals(2048L, DynamicLoadBalancer.androidSpawnSafeCapMb(8192L, 5800L, 9999L, 5))
+        // Low availability binds: 80% of 2000 - 256 = 1344 MB.
+        assertEquals(1344L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 2000L, 9999L, 45))
+        // A smaller requested cap wins; the floor stays 256 MB.
+        assertEquals(600L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 6000L, 600L, 45))
+        assertEquals(256L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 6000L, 100L, 45))
     }
 
     @Test

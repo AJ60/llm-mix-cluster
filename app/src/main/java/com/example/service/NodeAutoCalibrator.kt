@@ -129,9 +129,11 @@ object NodeAutoCalibrator {
             else -> max(cpu.bigCoreCount, min(6, max(2, cpu.totalCoreCount - 2))).coerceIn(2, cpu.totalCoreCount)
         }
 
-        // <= 40% physical RAM on <= 2 GB / low-RAM legacy devices; strictly <= 50% on all devices
-        // reserving at least 1.0 GB for Android OS and background services (512MB on <= 2GB)
-        val physicalCapRatio = if (mem.totalMb <= 2048L || legacy.isLowRamDevice) 0.40 else 0.50
+        // <= 40% physical RAM on <= 2 GB / low-RAM legacy devices; otherwise the shared 45%
+        // default (clamped 25..50), reserving at least 1.0 GB for Android OS/background services
+        // (512 MB on <= 2 GB) so the recommendation matches the SILICA_SAFE_CAP_MB spawn gate.
+        val physicalCapRatio = if (mem.totalMb <= 2048L || legacy.isLowRamDevice) 0.40
+        else DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT / 100.0
         val minOsReserveMb = if (mem.totalMb <= 2048L) 512L else 1024L
         val maxPhysicalCeiling = max(256L, mem.totalMb - minOsReserveMb)
         val physicalCapMb = (mem.totalMb * physicalCapRatio).toLong()

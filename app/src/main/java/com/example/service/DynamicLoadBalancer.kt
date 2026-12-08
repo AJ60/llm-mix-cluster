@@ -85,15 +85,62 @@ object DynamicLoadBalancer {
     const val RAM_4GB_CLASS_MB = 4096L
     const val RAM_8GB_CLASS_MB = 8192L
 
+    /** Shared physical-RAM ceiling bounds; mirrors silica-core's SAFE_RAM_PERCENT_* constants. */
+    const val SAFE_RAM_PERCENT_MIN = 25
+    const val SAFE_RAM_PERCENT_MAX = 50
+    const val SAFE_RAM_PERCENT_DEFAULT = 45
+
+    /** The one clamp for a physical-RAM ceiling percent: 25..50 inclusive. */
+    fun clampSafeRamPercent(percent: Int): Int =
+        percent.coerceIn(SAFE_RAM_PERCENT_MIN, SAFE_RAM_PERCENT_MAX)
+
     /**
-     * Tier-aware OS reserve floor. Reserving at least the RAM-pressure boundary for the
-     * device class means a resident worker shard can never sit permanently inside a shed
-     * tier: 4 GB-class devices keep 400 MB clear, 6-8 GB-class 900 MB, larger 1000 MB.
+     * Resolves a stored/telemetry override: an in-band value wins, otherwise the shared
+     * 45% default. Used by register, worker-control and master-reconcile fallbacks.
+     */
+    fun effectiveSafeRamPercent(override: Int): Int =
+        if (override in SAFE_RAM_PERCENT_MIN..SAFE_RAM_PERCENT_MAX) override
+        else SAFE_RAM_PERCENT_DEFAULT
+
+    /**
+     * Tier-aware OS reserve floor, ramped across the 6-8 GB class instead of a flat 900 MB.
+     *
+     * A flat 900 MB was ~16.4% of a 5.5 GB MemTotal, only ~12.3% of a 7.3 GB 8 GB-class one and
+     * ~10.8% of a 3.7 GB 4 GB-class device: the lower half of the band lost up to ~330 MB of
+     * usable cap for a reserve ratio no other class pays. Measured on an 8 GB-class device
+     * (MemTotal ~7.3 GB, 1700 MB available) the flat floor advertises 640 MB instead of 1040 MB,
+     * yet the shard still lands in a shed tier because those tiers trigger on availability
+     * ratios (0.14 / 0.24 of MemTotal = ~1.0-1.75 GB here), which a sub-1.8 GB reserve cannot
+     * clear. The ramp holds the floor at ~10-11% of physical RAM (the 4 GB class already runs at
+     * 10.8%: 400 MB of ~3.7 GB) from 400 MB up to 900 MB, and removes the 400 -> 900 MB jump a
+     * 4097 MB probe used to cause. Larger devices keep the 1000 MB recovery floor.
      */
     fun tierAwareOsReserveMb(totalRamMb: Long): Long = when {
         totalRamMb <= RAM_4GB_CLASS_MB -> RAM_CRITICAL_TIER_MB
-        totalRamMb <= RAM_8GB_CLASS_MB -> RAM_TIGHT_TIER_MB
+        totalRamMb <= RAM_8GB_CLASS_MB -> {
+            val span = RAM_8GB_CLASS_MB - RAM_4GB_CLASS_MB
+            val ramp = (totalRamMb - RAM_4GB_CLASS_MB) *
+                (RAM_TIGHT_TIER_MB - RAM_CRITICAL_TIER_MB) / span
+            RAM_CRITICAL_TIER_MB + ramp
+        }
         else -> RAM_RECOVERY_TIER_MB
+    }
+
+    /**
+     * Android physical-RAM spawn gate for `SILICA_SAFE_CAP_MB`, mirroring silica-core's
+     * `android_safe_ram_cap_mb`: <= pct% of physical MemTotal (25..50, default 45) and
+     * <= 80% MemAvailable minus a 256 MB OS reserve. zram/RAM-Boost never participates.
+     */
+    fun androidSpawnSafeCapMb(
+        totalRamMb: Long,
+        availableRamMb: Long,
+        requestedMb: Long,
+        safeRamPercent: Int
+    ): Long {
+        val pct = clampSafeRamPercent(safeRamPercent)
+        val totalCap = (totalRamMb.coerceAtLeast(1024L) * pct) / 100L
+        val availCap = max(256L, (availableRamMb.coerceAtLeast(256L) * 80L) / 100L - 256L)
+        return minOf(requestedMb, totalCap, availCap).coerceAtLeast(256L)
     }
 
     fun parseThermalStatusSeverity(label: String): Int {
@@ -314,10 +361,10 @@ object DynamicLoadBalancer {
         }
 
         var boundedRamPct = min(thermalRamPct, ramRamPct)
-        if (input.safeRamPercentOverride in 25..95) {
+        if (input.safeRamPercentOverride in SAFE_RAM_PERCENT_MIN..SAFE_RAM_PERCENT_MAX) {
             boundedRamPct = min(boundedRamPct, input.safeRamPercentOverride)
         }
-        boundedRamPct = boundedRamPct.coerceIn(25, 95)
+        boundedRamPct = clampSafeRamPercent(boundedRamPct)
 
         val maxPhysicalCapMb = max(256L, safeTotalRamMb - osReserveMb)
         val scaledAvailMb = if (finalLoadScale <= 0.0f) {

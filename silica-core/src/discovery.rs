@@ -130,6 +130,9 @@ pub struct WorkerRegisterRequest {
     pub control_port: Option<u16>,
     #[serde(alias = "loadState", default)]
     pub load_state: Option<WorkerLoadState>,
+    /// Android physical-RAM ceiling percent chosen on the device; clamped to 25..=50 here.
+    #[serde(alias = "safeRamPercentOverride", default)]
+    pub safe_ram_percent_override: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +462,9 @@ impl WorkerRegistry {
             ),
             control_port: req.control_port.filter(|&p| p > 0),
             load_state: req.load_state.clone(),
+            safe_ram_percent_override: req
+                .safe_ram_percent_override
+                .map(crate::planner::clamp_safe_ram_percent),
         };
 
         let worker_id = req.id.trim();

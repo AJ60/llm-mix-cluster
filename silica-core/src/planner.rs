@@ -145,6 +145,9 @@ pub struct LiveNodeInput {
     pub control_port: Option<u16>,
     #[serde(default)]
     pub load_state: Option<WorkerLoadState>,
+    /// Worker-reported Android physical-RAM ceiling percent (clamped 25..=50 by the registry).
+    #[serde(default)]
+    pub safe_ram_percent_override: Option<u32>,
 }
 
 fn serialize_manual_tensor_split<S>(
@@ -573,9 +576,79 @@ pub fn validate_plan_invariants(
     }
 }
 
+/// Physical-RAM policy bounds shared by the planner, the Rust worker spawn gate and the
+/// Android worker's `SILICA_SAFE_CAP_MB` spawn gate (`DynamicLoadBalancer.androidSpawnSafeCapMb`).
+pub const SAFE_RAM_PERCENT_MIN: u32 = 25;
+pub const SAFE_RAM_PERCENT_MAX: u32 = 50;
+pub const SAFE_RAM_PERCENT_DEFAULT: u32 = 45;
+
+pub fn clamp_safe_ram_percent(percent: u32) -> u32 {
+    percent.clamp(SAFE_RAM_PERCENT_MIN, SAFE_RAM_PERCENT_MAX)
+}
+
+/// Android: (<= pct% of physical MemTotal) AND (<= 80% MemAvailable minus a small OS reserve).
+/// zram/RAM-Boost is deliberately excluded: a resident shard must fit in physical RAM.
+pub fn android_safe_ram_cap_mb(
+    total_ram_mb: f64,
+    available_ram_mb: f64,
+    safe_ram_percent: u32,
+) -> f64 {
+    let pct = clamp_safe_ram_percent(safe_ram_percent) as f64;
+    let reserve = 256.0_f64.min(available_ram_mb * 0.15);
+    let avail_cap = (available_ram_mb * 0.80 - reserve).max(0.0);
+    let total_cap = (total_ram_mb * pct / 100.0).max(0.0);
+    avail_cap.min(total_cap)
+}
+
+/// Desktop/edge: OS headroom (85% of available or total minus an 18% / 768 MB reserve).
+pub fn desktop_safe_ram_cap_mb(os: NodeOs, total_ram_mb: f64, available_ram_mb: f64) -> f64 {
+    match os {
+        NodeOs::Windows => {
+            let reserve = (total_ram_mb * 0.22).max(2048.0);
+            (available_ram_mb - reserve * 0.35)
+                .min((total_ram_mb - reserve).max(0.0))
+                .max(0.0)
+        }
+        _ => {
+            let reserve = (total_ram_mb * 0.18).max(768.0);
+            (available_ram_mb * 0.85)
+                .min((total_ram_mb - reserve).max(0.0))
+                .max(0.0)
+        }
+    }
+}
+
+/// NodeOs-branched safe physical RAM cap: the single policy every spawn gate uses.
+pub fn safe_ram_cap_mb_for_os(
+    os: NodeOs,
+    total_ram_mb: f64,
+    available_ram_mb: f64,
+    safe_ram_percent: u32,
+) -> f64 {
+    match os {
+        NodeOs::Android => android_safe_ram_cap_mb(total_ram_mb, available_ram_mb, safe_ram_percent),
+        _ => desktop_safe_ram_cap_mb(os, total_ram_mb, available_ram_mb),
+    }
+}
+
+/// Maps a host probe (`os_name`/`arch`) to the `NodeOs` branch used for the RAM policy.
+pub fn node_os_from_host(os_name: &str, arch: &str) -> NodeOs {
+    match os_name.to_ascii_lowercase().as_str() {
+        "android" => NodeOs::Android,
+        "windows" => NodeOs::Windows,
+        "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
+        "webgpu" => NodeOs::WebGPU,
+        // The Linux probe reports `os_name = "linux"` on Android too; trust the target.
+        _ if cfg!(target_os = "android") => NodeOs::Android,
+        _ if arch == "aarch64" || arch == "arm" => NodeOs::EdgeArm,
+        _ => NodeOs::Linux,
+    }
+}
+
 /// Evaluates non-root safe physical memory cap:
-/// - Android: strictly <= 50% of physical MemTotal AND <= 80% MemAvailable (ignoring zram).
-/// - Windows/Linux/EdgeARM: respects OS headroom (75% of available or 70% of total minus reserve).
+/// - Android: <= `safe_ram_percent_override` (clamped 25..=50, default 45) of physical MemTotal
+///   AND <= 80% MemAvailable (ignoring zram).
+/// - Windows/Linux/EdgeARM: respects OS headroom (85% of available, total minus reserve).
 pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
     let (thermal_state, scale) = match node.os {
         NodeOs::Android => {
@@ -604,10 +677,12 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
 
     let (raw_ram_cap, raw_vram_cap) = match node.os {
         NodeOs::Android => {
-            let reserve = 256.0_f64.min(node.available_ram_mb * 0.15);
-            let avail_cap = (node.available_ram_mb * 0.80 - reserve).max(0.0);
-            let total_cap = (node.total_ram_mb * 0.50).max(0.0);
-            let phys_cap = avail_cap.min(total_cap);
+            let phys_cap = android_safe_ram_cap_mb(
+                node.total_ram_mb,
+                node.available_ram_mb,
+                node.safe_ram_percent_override
+                    .unwrap_or(SAFE_RAM_PERCENT_DEFAULT),
+            );
             // RAM-Boost/zram is telemetry only: a resident worker shard must fit in
             // physical RAM, otherwise the Android process is LMK-killed mid-load.
             let vram_cap = if node.vram_free_mb > 0.0 {
@@ -620,10 +695,8 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Windows => {
-            let reserve = (node.total_ram_mb * 0.22).max(2048.0);
-            let ram_cap = (node.available_ram_mb - reserve * 0.35)
-                .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0);
+            let ram_cap =
+                desktop_safe_ram_cap_mb(NodeOs::Windows, node.total_ram_mb, node.available_ram_mb);
             // Windows WDDM VRAM cliff protection: reserve 12% or 512MB minimum on Windows GPUs.
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.12).max(512.0);
@@ -634,10 +707,7 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Linux | NodeOs::EdgeArm | NodeOs::WebGPU => {
-            let reserve = (node.total_ram_mb * 0.18).max(768.0);
-            let ram_cap = (node.available_ram_mb * 0.85)
-                .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0);
+            let ram_cap = desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, node.available_ram_mb);
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
                 (node.vram_free_mb - vram_reserve).max(0.0)
@@ -3518,7 +3588,16 @@ mod tests {
         let mut high_avail = android_worker("high-avail", 6000.0, LinkTransport::UsbC, 2.0, 30.0);
         high_avail.available_ram_mb = 5800.0;
         let (ram_cap2, _, _) = compute_safe_caps(&high_avail);
-        assert!((ram_cap2 - 3000.0).abs() < 1e-6);
+        // Default ceiling is 45% of physical MemTotal.
+        assert!((ram_cap2 - 2700.0).abs() < 1e-6);
+
+        // The worker-reported override is clamped to 25..=50, never trusted raw.
+        high_avail.safe_ram_percent_override = Some(50);
+        assert!((compute_safe_caps(&high_avail).0 - 3000.0).abs() < 1e-6);
+        high_avail.safe_ram_percent_override = Some(95);
+        assert!((compute_safe_caps(&high_avail).0 - 3000.0).abs() < 1e-6);
+        high_avail.safe_ram_percent_override = Some(20);
+        assert!((compute_safe_caps(&high_avail).0 - 1500.0).abs() < 1e-6);
     }
 
     #[test]

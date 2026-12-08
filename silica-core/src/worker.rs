@@ -7,7 +7,10 @@
 
 use crate::discovery::{discover_master_udp, WorkerRegisterRequest};
 use crate::hardware::probe_real_host_hardware;
-use crate::planner::{WorkerLoadPhase, WorkerLoadState};
+use crate::planner::{
+    node_os_from_host, safe_ram_cap_mb_for_os, NodeOs, WorkerLoadPhase, WorkerLoadState,
+    SAFE_RAM_PERCENT_DEFAULT,
+};
 use axum::{
     extract::{Request, State},
     http::{header, StatusCode},
@@ -729,6 +732,9 @@ fn calibrate_compute_tflops(big_cores: u32) -> (f64, u32) {
 
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let hw = probe_real_host_hardware();
+    // Single NodeOs-branched RAM policy: the same one the planner and the Kotlin
+    // `SILICA_SAFE_CAP_MB` spawn gate use.
+    let worker_os = node_os_from_host(&hw.os_name, &hw.arch);
     let id_file = std::env::temp_dir().join("silica-rust-worker-id.txt");
     let suffix = match std::fs::read_to_string(&id_file) {
         Ok(existing) if existing.trim().len() >= 8 => existing.trim().to_string(),
@@ -787,7 +793,13 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         );
     }
 
-    let safe_cap_mb = ((hw.available_ram_mb * 0.80).min(hw.total_ram_mb * 0.72)).max(256.0) as u64;
+    let safe_cap_mb = safe_ram_cap_mb_for_os(
+        worker_os,
+        hw.total_ram_mb,
+        hw.available_ram_mb,
+        SAFE_RAM_PERCENT_DEFAULT,
+    )
+    .max(256.0) as u64;
     let mut rpc_child = spawn_rpc(&opts, hw.big_cores, safe_cap_mb);
     let mut paused = false;
     let (mut measured_tflops, mut calibration_score) = calibrate_compute_tflops(hw.big_cores);
@@ -951,7 +963,13 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     .map(|c| matches!(c.try_wait(), Ok(None)))
                     .unwrap_or(false);
                 native_rpc_state.store(live_child, Ordering::Relaxed);
-                let fresh_cap = ((snap.available_ram_mb * 0.80).min(snap.total_ram_mb * 0.72)).max(256.0);
+                let fresh_cap = safe_ram_cap_mb_for_os(
+                    worker_os,
+                    snap.total_ram_mb,
+                    snap.available_ram_mb,
+                    SAFE_RAM_PERCENT_DEFAULT,
+                )
+                .max(256.0);
                 *safe_cap_state.write().await = fresh_cap;
                 let current_load_state = load_state.read().await.clone();
 
@@ -986,6 +1004,10 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     worker_kind: None,
                     rtt_ms: None,
                     safe_cap_mb: Some(safe_cap_mb as f64),
+                    safe_ram_percent_override: match worker_os {
+                        NodeOs::Android => Some(SAFE_RAM_PERCENT_DEFAULT),
+                        _ => None,
+                    },
                     native_rpc_ready: Some(live_child),
                     ggml_rpc_opcode_ready: Some(live_child),
                     ggml_rpc_port: None,

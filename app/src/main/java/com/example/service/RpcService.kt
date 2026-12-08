@@ -1196,7 +1196,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
 
         fun applyEngineOverrides(threads: Int, safeRamPercent: Int, restartWorkerIfRunning: Boolean = true) {
-            val pct = safeRamPercent.coerceIn(25, 95)
+            val pct = DynamicLoadBalancer.clampSafeRamPercent(safeRamPercent)
             _telemetry.update { state ->
                 val boundedThreads = if (threads > 0) {
                     threads.coerceIn(1, max(1, state.totalCoreCount))
@@ -1207,7 +1207,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val avail = if (state.availableRamMb > 0L) state.availableRamMb else total
                 val osReserve = DynamicLoadBalancer.tierAwareOsReserveMb(total)
                 val maxFree = max(256L, avail - osReserve)
-                val boundedRam = min(maxFree, max(256L, (total * pct) / 100L))
+                val boundedRam = DynamicLoadBalancer.androidSpawnSafeCapMb(total, avail, maxFree, pct)
                 val layers = (boundedRam / 110L).toInt().coerceIn(2, 28)
                 state.copy(
                     threadOverride = if (threads > 0) boundedThreads else 0,
@@ -1245,7 +1245,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         targetThreads = if (state.thermalThrottleThreads > 0) state.thermalThrottleThreads else state.bigCoreCount,
                         contextWindowTokens = state.targetContextTokens,
                         loadAllocationScale = state.loadAllocationScale,
-                        safeRamCapPercent = state.safeRamPercentOverride.takeIf { it in 25..50 } ?: 35,
+                        safeRamCapPercent = DynamicLoadBalancer.effectiveSafeRamPercent(state.safeRamPercentOverride),
                         threadNicePriority = state.threadNicePriority,
                         shouldShedLayers = true,
                         allowGpuOffload = false,
@@ -2681,7 +2681,23 @@ class RpcService : Service(), ComponentCallbacks2 {
                         env.remove("OMP_PLACES")
                         env.remove("SILICA_ARM_NEON_FASTPATH")
                         env["SILICA_CLUSTER_SECRET"] = currentSnap.clusterSecret
-                        env["SILICA_SAFE_CAP_MB"] = loadDecision.safeRamCapMb.toString()
+                        // Same NodeOs-branched policy silica-core uses: pct% of physical RAM
+                        // (25..50, default 45) and <= 80% MemAvailable minus 256 MB.
+                        val spawnSafeRamPct =
+                            if (currentSnap.safeRamPercentOverride in
+                                DynamicLoadBalancer.SAFE_RAM_PERCENT_MIN..DynamicLoadBalancer.SAFE_RAM_PERCENT_MAX
+                            ) {
+                                currentSnap.safeRamPercentOverride
+                            } else {
+                                DynamicLoadBalancer.clampSafeRamPercent(loadDecision.safeRamCapPercent)
+                            }
+                        val spawnSafeCapMb = DynamicLoadBalancer.androidSpawnSafeCapMb(
+                            liveMem.totalMb,
+                            liveMem.availableMb,
+                            loadDecision.safeRamCapMb,
+                            spawnSafeRamPct
+                        )
+                        env["SILICA_SAFE_CAP_MB"] = spawnSafeCapMb.toString()
                         env.remove("SILICA_NEON_THREADS")
                         env.putAll(initPlan.processEnv)
 
@@ -2719,7 +2735,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             if (cpuCtrlPort != null) {
                                 val cpuGgmlPort = cpuCtrlPort + 1000
                                 val cpuThreads = min(4, max(2, currentSnap.bigCoreCount / 2 + 1))
-                                val cpuCapMb = (loadDecision.safeRamCapMb * 35L) / 100L
+                                val cpuCapMb = (spawnSafeCapMb * 35L) / 100L
                                 val cpuCmd = "export LD_LIBRARY_PATH=\"${activeBin.parentFile?.absolutePath ?: nativeDir}:$nativeDir\"; " +
                                     "export XDG_CACHE_HOME=\"${cacheDir.absolutePath}\"; export HOME=\"${cacheDir.absolutePath}\"; " +
                                     "export OMP_NUM_THREADS=$cpuThreads; export GGML_NUM_THREADS=$cpuThreads; " +
@@ -2747,7 +2763,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 activeBackend = initPlan.selectedBackend,
                                 totalRamMb = liveMem.totalMb,
                                 availableRamMb = liveMem.availableMb,
-                                safeCapMb = loadDecision.safeRamCapMb,
+                                safeCapMb = spawnSafeCapMb,
                                 swapTotalMb = liveMem.swapTotalMb,
                                 swapFreeMb = liveMem.swapFreeMb,
                                 ramBoostTier = liveMem.ramBoostTier,
@@ -3769,6 +3785,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         totalRamMb = curTel.totalRamMb,
                         availableRamMb = curTel.availableRamMb,
                         safeCapMb = curTel.safeCapMb,
+                        safeRamPercentOverride = DynamicLoadBalancer.effectiveSafeRamPercent(curTel.safeRamPercentOverride),
                         bigCores = curTel.bigCoreCount,
                         targetThreads = if (curTel.thermalThrottleThreads > 0) curTel.thermalThrottleThreads else curTel.bigCoreCount,
                         tempC = max(curTel.temperatureCelsius, curTel.internalHeatCelsius).toDouble(),
@@ -3901,7 +3918,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                             val adaptiveLoadFactor = recCfg.optDouble(AndroidRegisterReplyContract.ADAPTIVE_LOAD_FACTOR, 1.0).toFloat().coerceIn(0.0f, 1.0f)
                                             val thermalPolicy = recCfg.optString(AndroidRegisterReplyContract.THERMAL_POLICY, "performance")
                                             val curState = _telemetry.value
-                                            val safePct = if (recRamPct in 25..50) recRamPct else (curState.safeRamPercentOverride.takeIf { it in 25..50 } ?: 50)
+                                            val safePct = if (recRamPct in DynamicLoadBalancer.SAFE_RAM_PERCENT_MIN..DynamicLoadBalancer.SAFE_RAM_PERCENT_MAX) recRamPct else DynamicLoadBalancer.effectiveSafeRamPercent(curState.safeRamPercentOverride)
                                             val masterCapThreads = when {
                                                 concurrencyCapped && concurrencyCap in 1..max(1, curState.totalCoreCount) -> concurrencyCap
                                                 thermalPolicy == "cooldown" -> 2
@@ -4273,12 +4290,16 @@ object HardwareProbe {
 
         val totalMb = (memTotalKb / 1024L).coerceAtLeast(1024L)
         val availMb = (memAvailKb / 1024L).coerceAtLeast(256L)
-        // Reserve the tier-aware OS floor (400/900/1000 MB) so the advertised cap never
-        // parks a resident shard inside a load-balancer RAM-pressure shed tier.
+        // Reserve the tier-aware OS floor (400 MB ramping to 900 MB across the 6-8 GB class,
+        // 1000 MB above) so the advertised cap keeps the load balancer's OS headroom.
         val osReserveMb = DynamicLoadBalancer.tierAwareOsReserveMb(totalMb)
         val maxPhysicalCeiling = max(256L, totalMb - osReserveMb)
         val availCeiling = max(256L, availMb - osReserveMb)
-        val safeCapMb = min(maxPhysicalCeiling, availCeiling)
+        // Advertised cap also honors the shared physical ceiling (25..50, default 45) so the
+        // register DTO never publishes a cap the planner would clamp anyway.
+        val percentCeiling =
+            max(256L, (totalMb * DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT) / 100L)
+        val safeCapMb = min(min(maxPhysicalCeiling, availCeiling), percentCeiling)
 
         val swapTotalMb = (swapTotalKb / 1024L).coerceAtLeast(0L)
         val swapFreeMb = (swapFreeKb / 1024L).coerceAtLeast(0L)

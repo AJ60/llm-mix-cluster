@@ -189,6 +189,7 @@ class AndroidRegisterPayloadTest {
         assertEquals(16, map["cachedLayerStart"])
         assertEquals(27, map["cachedLayerEnd"])
         assertEquals(true, map["cachedLayersAllPresent"])
+        assertEquals(45, map["safeRamPercentOverride"])
         assertTrue(map["loadState"] is Map<*, *>)
         assertTrue("no register field may be null on the wire", map.values.none { it == null })
     }
@@ -205,6 +206,17 @@ class AndroidRegisterPayloadTest {
         assertFalse(map.containsKey("cachedLayerEnd"))
         assertFalse(map.containsKey("cachedLayersAllPresent"))
         assertEquals("manifest_only", map["cacheCapability"])
+    }
+
+    @Test
+    fun `register payload carries the physical RAM ceiling percent silica-core reads`() {
+        // silica-core's WorkerRegisterRequest.safeRamPercentOverride (clamped 25..=50 there).
+        assertEquals(45, flagship.toMap()["safeRamPercentOverride"])
+        assertEquals(45, legacyCpuOnly.toMap()["safeRamPercentOverride"])
+
+        val atCeiling = flagship.copy(safeRamPercentOverride = 50).toMap()
+        assertEquals(50, atCeiling["safeRamPercentOverride"])
+        assertTrue("no register field may be null on the wire", atCeiling.values.none { it == null })
     }
 
     @Test

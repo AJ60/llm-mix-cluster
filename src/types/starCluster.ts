@@ -1179,6 +1179,7 @@ export interface WorkerRegisterRequest {
   totalRamMb?: number;
   availableRamMb?: number;
   safeCapMb?: number;
+  safeRamPercentOverride?: number;
   vramMb?: number;
   vramTotalMb?: number;
   vramFreeMb?: number;
