@@ -566,6 +566,41 @@ int main() {
         assert(!rpc_opcode_dispatchable(static_cast<RpcOpcode>(999)));
     }
 
+    // 100. Minimal in-memory RPC inference path (buffer store)
+    {
+        using namespace silica::rpc_inference;
+        RpcBufferStore store;
+        const uint64_t b1 = store.alloc(64);
+        assert(b1 > 0);
+        assert(store.size(b1) == 64);
+        assert(store.count() == 1);
+
+        uint8_t payload[4] = {1, 2, 3, 4};
+        assert(store.set_tensor(b1, payload, 4, 0));
+        uint8_t out[4] = {0};
+        assert(store.get_tensor(b1, out, 4, 0));
+        assert(out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4);
+
+        // out-of-range set/get rejected
+        assert(!store.set_tensor(b1, payload, 4, 62));
+        assert(!store.get_tensor(b1, out, 4, 62));
+
+        // free
+        assert(store.free(b1));
+        assert(store.count() == 0);
+        assert(store.size(b1) == 0);
+        assert(!store.free(b1)); // double free
+        assert(!store.set_tensor(b1, payload, 4, 0));
+
+        // multiple buffers get distinct ids
+        const uint64_t a = store.alloc(16);
+        const uint64_t c = store.alloc(16);
+        assert(a != c);
+        assert(store.count() == 2);
+        store.reset();
+        assert(store.count() == 0);
+    }
+
     std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10/v11 handshake & BWPR socket tests passed!" << std::endl;
     return 0;
 }
