@@ -3472,6 +3472,14 @@ class RpcService : Service(), ComponentCallbacks2 {
     }
 
     private fun pauseNativeCompute() {
+        // Phase 2.6c: track the native process's anonymous memory regions before
+        // destroying, so madvise (best-effort) can be targeted at the regions
+        // the worker actually owned.
+        val pid = nativeProcessPid
+        val trackedRegionsMb = if (pid > 0) HardwareProbe.readChildMemoryRegionsMb(pid) else 0L
+        if (trackedRegionsMb > 0L) {
+            appendLog("pauseNativeCompute: tracked $trackedRegionsMb MB anonymous regions for pid=$pid")
+        }
         runCatching { nativeProcess?.destroy() }
         nativeProcess = null
         // Phase 2.6c: advise the kernel that freed native memory can be reclaimed.
@@ -4773,6 +4781,46 @@ object HardwareProbe {
         } catch (_: Exception) {
             0L to 0L
         }
+    }
+
+    /**
+     * Read the total size (in MB) of anonymous (heap) memory regions of a child
+     * process from /proc/<pid>/maps. Used to track which memory regions the
+     * native worker owns before it is destroyed, so madvise can be targeted
+     * (best-effort; madvise on another process's memory still requires the
+     * process to cooperate, but tracking the regions is the first step).
+     */
+    fun readChildMemoryRegionsMb(pid: Int): Long {
+        if (pid <= 0) return 0L
+        return try {
+            val text = File("/proc/$pid/maps").readText()
+            parseProcMapsAnonymousMb(text)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    /**
+     * Pure parser: sum the sizes (in MB) of anonymous (heap) regions in
+     * /proc/<pid>/maps output. A region is anonymous when its pathname is
+     * empty or "[heap]". Each line format: "start-end perms offset dev inode pathname".
+     */
+    internal fun parseProcMapsAnonymousMb(text: String): Long {
+        var totalBytes = 0L
+        for (line in text.lines()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size < 2) continue
+            val range = parts[0].split("-")
+            if (range.size != 2) continue
+            val start = range[0].toLongOrNull(16) ?: continue
+            val end = range[1].toLongOrNull(16) ?: continue
+            val size = (end - start).coerceAtLeast(0L)
+            // anonymous: no pathname, or [heap]
+            val pathname = if (parts.size >= 6) parts[5] else ""
+            val isAnonymous = pathname.isEmpty() || pathname == "[heap]" || pathname.startsWith("[anon")
+            if (isAnonymous) totalBytes += size
+        }
+        return (totalBytes / (1024L * 1024L)).coerceAtLeast(0L)
     }
 
     /**

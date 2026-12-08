@@ -59,6 +59,24 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `parseProcMapsAnonymousMb sums anonymous heap regions`() {
+        val text = """
+            55a0000000-55a0001000 r--p 00000000 08:02 1310734                    /system/bin/app_process64
+            7f8c000000-7f8c100000 rw-p 00000000 00:00 0                          [heap]
+            7f8d000000-7f8d200000 rw-p 00000000 00:00 0
+            7f8e000000-7f8e001000 r-xp 00000000 08:02 1310735                    /system/lib/libc.so
+        """.trimIndent()
+        // [heap] = 1MB, anonymous = 2MB => 3MB total
+        assertEquals(3L, HardwareProbe.parseProcMapsAnonymousMb(text))
+    }
+
+    @Test
+    fun `parseProcMapsAnonymousMb returns zero for empty or malformed input`() {
+        assertEquals(0L, HardwareProbe.parseProcMapsAnonymousMb(""))
+        assertEquals(0L, HardwareProbe.parseProcMapsAnonymousMb("not a valid maps line"))
+    }
+
+    @Test
     fun `isOomKillExitCode detects 137`() {
         assertTrue(HardwareProbe.isOomKillExitCode(137))
         assertFalse(HardwareProbe.isOomKillExitCode(0))
