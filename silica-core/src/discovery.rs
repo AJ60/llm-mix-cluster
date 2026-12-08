@@ -483,11 +483,12 @@ impl WorkerRegistry {
         if let Some(existing) = map.get(worker_id) {
             let same_endpoint =
                 existing.node.ip == node.ip && existing.node.rpc_port == node.rpc_port;
-            // ADB devices all appear as 127.0.0.1 and can legitimately move to a
-            // new host port when the master (re)assigns one; accept that move.
-            // Cross-host id reuse stays rejected to prevent spoofing.
-            let loopback_move = is_loopback(&existing.node.ip) && is_loopback(&node.ip);
-            if !same_endpoint && !loopback_move {
+            // ADB devices share 127.0.0.1 and can move ports on re-provision, and a
+            // LAN worker restarting with a fallback port shares the same IP; accept
+            // same-host port moves while rejecting cross-host id reuse (spoofing).
+            let same_host_move = existing.node.ip == node.ip
+                || (is_loopback(&existing.node.ip) && is_loopback(&node.ip));
+            if !same_endpoint && !same_host_move {
                 return Err(format!(
                     "Worker id {} is already registered from {}:{}",
                     worker_id, existing.node.ip, existing.node.rpc_port
@@ -802,6 +803,14 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
         start_args.push("extra_cluster_secret".to_string());
         start_args.push(cluster_secret);
     }
+    if let Ok(api_token) = std::env::var("CLUSTER_API_TOKEN") {
+        let trimmed = api_token.trim();
+        if !trimmed.is_empty() {
+            start_args.push("--es".to_string());
+            start_args.push("extra_api_token".to_string());
+            start_args.push(trimmed.to_string());
+        }
+    }
     let _ = Command::new("adb").args(&start_args).output();
 }
 
@@ -862,6 +871,25 @@ mod tests {
         let node = nodes
             .iter()
             .find(|n| n.node_id == "adb-worker")
+            .expect("worker present");
+        assert_eq!(node.rpc_port, 50056);
+    }
+
+    #[tokio::test]
+    async fn allows_same_lan_ip_port_move_for_same_worker_id() {
+        let registry = WorkerRegistry::new("secret".to_string());
+        let mut first = browser_request("lan-worker", 50058);
+        first.ip = "192.168.1.12".to_string();
+        assert!(registry.register_and_verify(first).await.is_ok());
+
+        let mut moved = browser_request("lan-worker", 50056);
+        moved.ip = "192.168.1.12".to_string();
+        assert!(registry.register_and_verify(moved).await.is_ok());
+
+        let nodes = registry.active_verified_workers().await;
+        let node = nodes
+            .iter()
+            .find(|n| n.node_id == "lan-worker")
             .expect("worker present");
         assert_eq!(node.rpc_port, 50056);
     }

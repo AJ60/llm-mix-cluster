@@ -90,9 +90,9 @@ try {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        netsh advfirewall firewall add rule name="SilicaCluster-TCP" dir=in action=allow protocol=TCP localport="$Port,8080,50052-50069,51055-51064" 2>&1 | Out-Null
+        netsh advfirewall firewall add rule name="SilicaCluster-TCP" dir=in action=allow protocol=TCP localport="$Port,8080,50052-50069,51055-51064,52055-52064" 2>&1 | Out-Null
         netsh advfirewall firewall add rule name="SilicaCluster-UDP" dir=in action=allow protocol=UDP localport="50050" 2>&1 | Out-Null
-        Write-Host "  [OK] Firewall rules configured for TCP $Port,8080,50052-50069,51055-51064 & UDP 50050." -ForegroundColor Green
+        Write-Host "  [OK] Firewall rules configured for TCP $Port,8080,50052-50069,51055-51064,52055-52064 & UDP 50050." -ForegroundColor Green
     } catch {
         Write-Warning "  Could not update Windows Firewall (run PowerShell as Administrator for LAN workers)."
     } finally {
@@ -110,8 +110,15 @@ try {
             Write-Host "  [Auth] Generated CLUSTER_API_TOKEN for LAN bind: $($env:CLUSTER_API_TOKEN)" -ForegroundColor Cyan
         }
     }
-    if (-not $env:CLUSTER_SECRET) {
-        $env:CLUSTER_SECRET = "clusterd-default-hmac-key"
+    if (-not $env:CLUSTER_SECRET -or $env:CLUSTER_SECRET -eq "clusterd-default-hmac-key") {
+        if ($LanBind) {
+            $sbytes = New-Object byte[] 24
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($sbytes)
+            $env:CLUSTER_SECRET = ($sbytes | ForEach-Object { $_.ToString("x2") }) -join ""
+            Write-Host "  [Auth] Generated CLUSTER_SECRET for LAN bind: $($env:CLUSTER_SECRET)" -ForegroundColor Cyan
+        } elseif (-not $env:CLUSTER_SECRET) {
+            $env:CLUSTER_SECRET = "clusterd-default-hmac-key"
+        }
     }
     $env:CLUSTER_ADB_AUTOCONNECT = "1"
 

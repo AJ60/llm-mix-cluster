@@ -192,6 +192,7 @@ fn ggml_type_bytes_per_elem(t: u32) -> (f64, &'static str) {
         6 => (22.0 / 32.0, "Q5_0"),
         7 => (24.0 / 32.0, "Q5_1"),
         8 => (34.0 / 32.0, "Q8_0"),
+        9 => (36.0 / 32.0, "Q8_1"),
         10 => (84.0 / 256.0, "Q2_K"),
         11 => (110.0 / 256.0, "Q3_K"),
         12 => (144.0 / 256.0, "Q4_K_M"),
@@ -199,10 +200,27 @@ fn ggml_type_bytes_per_elem(t: u32) -> (f64, &'static str) {
         14 => (210.0 / 256.0, "Q6_K"),
         15 => (292.0 / 256.0, "Q8_K"),
         16 => (66.0 / 256.0, "IQ2_XXS"),
-        19 => (136.0 / 256.0, "IQ4_NL"),
+        17 => (74.0 / 256.0, "IQ2_XS"),
+        18 => (98.0 / 256.0, "IQ3_XXS"),
+        19 => (50.0 / 256.0, "IQ1_S"),
+        20 => (18.0 / 32.0, "IQ4_NL"),
+        21 => (110.0 / 256.0, "IQ3_S"),
+        22 => (82.0 / 256.0, "IQ2_S"),
+        23 => (136.0 / 256.0, "IQ4_XS"),
+        24 => (1.0, "I8"),
+        25 => (2.0, "I16"),
+        26 => (4.0, "I32"),
+        27 => (8.0, "I64"),
+        28 => (8.0, "F64"),
+        29 => (56.0 / 256.0, "IQ1_M"),
         30 => (2.0, "BF16"),
         34 => (54.0 / 256.0, "TQ1_0"),
         35 => (66.0 / 256.0, "TQ2_0"),
+        39 => (17.0 / 32.0, "MXFP4"),
+        40 => (36.0 / 64.0, "NVFP4"),
+        41 => (18.0 / 128.0, "Q1_0"),
+        42 => (18.0 / 64.0, "Q2_0"),
+        43 => (1.0, "F8_E4M3"),
         other => {
             tracing::warn!(
                 "Unknown GGML tensor type {} — using conservative 0.5625 B/element estimate",
@@ -221,12 +239,35 @@ fn file_type_to_quant_label(ft: u32) -> &'static str {
         3 => "Q4_1",
         7 => "Q8_0",
         10 => "Q2_K",
+        11 => "Q3_K_S",
         12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
         15 => "Q4_K_M",
+        16 => "Q5_K_S",
         17 => "Q5_K_M",
         18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
         36 => "TQ1_0",
         37 => "TQ2_0",
+        38 => "MXFP4",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
+        42 => "F8_E4M3",
         _ => {
             tracing::warn!("Unknown GGUF file_type {} — reporting Q4_K_M estimate", ft);
             "Q4_K_M"
@@ -812,5 +853,14 @@ mod tests {
         assert_eq!(card3.basename, "Inkling-2-Mini");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_modern_ggml_quant_types_and_file_types_accurately() {
+        assert_eq!(file_type_to_quant_label(30), "IQ4_XS");
+        assert_eq!(file_type_to_quant_label(41), "Q2_0");
+        assert_eq!(ggml_type_bytes_per_elem(20), (18.0 / 32.0, "IQ4_NL"));
+        assert_eq!(ggml_type_bytes_per_elem(23), (136.0 / 256.0, "IQ4_XS"));
+        assert_eq!(ggml_type_bytes_per_elem(42), (18.0 / 64.0, "Q2_0"));
     }
 }

@@ -648,7 +648,9 @@ pub fn safe_ram_cap_mb_for_os(
     safe_ram_percent: u32,
 ) -> f64 {
     match os {
-        NodeOs::Android => android_safe_ram_cap_mb(total_ram_mb, available_ram_mb, safe_ram_percent),
+        NodeOs::Android => {
+            android_safe_ram_cap_mb(total_ram_mb, available_ram_mb, safe_ram_percent)
+        }
         _ => desktop_safe_ram_cap_mb(os, total_ram_mb, available_ram_mb),
     }
 }
@@ -729,7 +731,8 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Linux | NodeOs::EdgeArm | NodeOs::WebGPU => {
-            let ram_cap = desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, node.available_ram_mb);
+            let ram_cap =
+                desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, node.available_ram_mb);
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
                 (node.vram_free_mb - vram_reserve).max(0.0)
@@ -1113,6 +1116,7 @@ pub fn compute_cluster_plan(
                 pruned = true;
                 prune_reason = Some("Thermal offload or insufficient safe RAM cap".to_string());
             } else if fast_tier_fits
+                && cfg.manual_tensor_split.is_none()
                 && (node.os == NodeOs::EdgeArm
                     || matches!(node.transport, LinkTransport::Wifi24G)
                     || ((node.transport == LinkTransport::WifiLan
@@ -1362,17 +1366,30 @@ pub fn compute_cluster_plan(
         })
         .sum::<f64>()
         .max(1e-6);
-    let worker_budget = ((total_layers as f64) * dynamic_worker_fraction).floor() as u32;
     let mut targets = vec![0u32; ordered_indices.len()];
-    for (pos, &idx) in ordered_indices.iter().enumerate().skip(1) {
-        let score = raw_weights
-            .iter()
-            .find(|(weight_idx, _)| *weight_idx == idx)
-            .map(|(_, score)| *score)
-            .unwrap_or(1.0);
-        targets[pos] = ((worker_budget as f64) * (score / worker_score_sum))
-            .round()
-            .max(0.0) as u32;
+    let manual_override = cfg.manual_tensor_split.as_ref().filter(|manual| {
+        manual.len() == ordered_indices.len()
+            && manual.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && manual.iter().sum::<f64>() > 0.0
+    });
+    if let Some(manual) = manual_override {
+        let msum: f64 = manual.iter().sum();
+        for (pos, weight) in manual.iter().enumerate().skip(1) {
+            let desired = ((total_layers as f64) * (*weight / msum)).round() as u32;
+            targets[pos] = if *weight > 0.0 { desired.max(1) } else { 0 };
+        }
+    } else {
+        let worker_budget = ((total_layers as f64) * dynamic_worker_fraction).floor() as u32;
+        for (pos, &idx) in ordered_indices.iter().enumerate().skip(1) {
+            let score = raw_weights
+                .iter()
+                .find(|(weight_idx, _)| *weight_idx == idx)
+                .map(|(_, score)| *score)
+                .unwrap_or(1.0);
+            targets[pos] = ((worker_budget as f64) * (score / worker_score_sum))
+                .round()
+                .max(0.0) as u32;
+        }
     }
     let mut worker_target_sum: u32 = targets.iter().skip(1).sum();
     if worker_target_sum >= total_layers && total_layers > 1 {
@@ -3812,5 +3829,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn manual_tensor_split_allocates_worker_rpc_layers_within_safe_caps() {
+        let card = sample_card(24, 150.0, ModelArchMode::Dense, None);
+        let w1 = android_worker("w1", 4096.0, LinkTransport::UsbC, 3.0, 34.0);
+        let mut w2 = android_worker("w2", 4096.0, LinkTransport::WifiLan, 12.0, 35.0);
+        w2.ip = "192.168.1.43".into();
+        w2.rpc_port = 50053;
+        let nodes = vec![master_node(16384.0, 4096.0), w1, w2];
+        let cfg = ModelLoadConfig {
+            manual_tensor_split: Some(vec![70.0, 15.0, 15.0]),
+            ..Default::default()
+        };
+        let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
+        assert!(plan.fits_safely);
+        assert!(plan.rpc_endpoints_csv.is_some());
+        let summary: Vec<_> = plan
+            .nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.node_id.clone(),
+                    n.pruned,
+                    n.prune_reason.clone(),
+                    n.layer_count,
+                    n.safe_cap_mb,
+                )
+            })
+            .collect();
+        assert!(
+            plan.nodes
+                .iter()
+                .filter(|n| !n.is_master)
+                .all(|n| n.layer_count >= 1),
+            "expected all non-master workers to receive layers with manual_tensor_split; nodes={:?}, rpc={:?}",
+            summary,
+            plan.rpc_endpoints_csv
+        );
     }
 }

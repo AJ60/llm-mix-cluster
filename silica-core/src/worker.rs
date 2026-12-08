@@ -822,6 +822,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     }
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(4))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;

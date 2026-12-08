@@ -78,12 +78,22 @@ class RpcControlActivity : Activity() {
             "clusterd-default-hmac-key"
         }
 
+        val rawApiToken = incoming.getStringExtra(RpcService.EXTRA_API_TOKEN)?.takeIf { it.isNotBlank() }
+        if (rawApiToken != null && !isValidClusterSecret(rawApiToken)) {
+            Log.w(TAG, "Rejected invalid extra_api_token format/length")
+            finish()
+            return
+        }
+
         val serviceIntent = Intent(this, RpcService::class.java).apply {
             action = if (rawQrUri != null) RpcService.ACTION_PAIR_QR_URI else RpcService.ACTION_AUTO_DETECT_MASTER
             if (rawQrUri != null) {
                 putExtra(RpcService.EXTRA_QR_URI, rawQrUri)
             }
             putExtra(RpcService.EXTRA_CLUSTER_SECRET, clusterSecret)
+            if (rawApiToken != null) {
+                putExtra(RpcService.EXTRA_API_TOKEN, rawApiToken)
+            }
             putExtra(
                 RpcService.EXTRA_FORCE_EMBEDDED_RPC,
                 !incoming.getBooleanExtra(RpcService.EXTRA_NATIVE_RPC, false)

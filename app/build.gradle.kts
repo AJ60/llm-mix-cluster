@@ -51,9 +51,10 @@ android {
   }
   packaging {
     jniLibs {
-      // Compress native libs inside the APK instead of storing them uncompressed.
-      // Reduces APK size; libs are extracted/mmap'd at install time as needed.
-      useLegacyPackaging = false
+      // Extract native libs into nativeLibraryDir at install time so ProcessBuilder can execve
+      // librpc_server_exec*.so directly (Android W^X blocks exec from app data dir, and
+      // extractNativeLibs=false skips unpacking .so binaries from base.apk).
+      useLegacyPackaging = true
     }
   }
 

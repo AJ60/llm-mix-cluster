@@ -115,6 +115,7 @@ struct AppState {
     pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
     cluster_secret: String,
     boot_id: String,
+    bind_host: String,
     port: u16,
 }
 
@@ -337,14 +338,55 @@ async fn cached_adb_tunnels(state: &AppState) -> Vec<AdbTunnelMapping> {
     tunnels
 }
 
+fn canonical_load_config_key(key: &str) -> &str {
+    match key {
+        "flashAttn" | "flash_attn" | "enable_flash_attn" => "enableFlashAttn",
+        "context_length" => "contextLength",
+        "kv_cache_quant" => "kvCacheQuant",
+        "gpu_offload_layers" => "gpuOffloadLayers",
+        "manual_tensor_split" => "manualTensorSplit",
+        "moe_cpu_offload" => "moeCpuOffload",
+        "gpu_assist" => "gpuAssist",
+        "speculative_mode" => "speculativeMode",
+        "draft_model_path" => "draftModelPath",
+        "draft_max_tokens" => "draftMaxTokens",
+        "cont_batching" => "contBatching",
+        "reasoning_mode" => "reasoningMode",
+        "cache_reuse" => "cacheReuse",
+        "kv_unified" => "kvUnified",
+        "no_kv_offload" => "noKvOffload",
+        "slot_save_path" => "slotSavePath",
+        "force_no_mmap" => "forceNoMmap",
+        "batch_size" => "batchSize",
+        "ubatch_size" => "ubatchSize",
+        "enable_jinja" => "enableJinja",
+        "mmproj_path" => "mmprojPath",
+        "binary_path" => "binaryPath",
+        "windows_accelerator" => "windowsAccelerator",
+        "linux_accelerator" => "linuxAccelerator",
+        "windows_no_mmap" => "windowsNoMmap",
+        "linux_mlock" => "linuxMlock",
+        "linux_numa_interleave" => "linuxNumaInterleave",
+        "enable_context_shift" => "enableContextShift",
+        _ => key,
+    }
+}
+
 fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> ModelLoadConfig {
     let mut value = serde_json::to_value(base).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(target), Some(patch_object)) = (value.as_object_mut(), patch.as_object()) {
         for (key, item) in patch_object {
-            target.insert(key.clone(), item.clone());
+            let canonical = canonical_load_config_key(key);
+            if canonical != key {
+                target.remove(key);
+            }
+            target.insert(canonical.to_string(), item.clone());
         }
     }
-    serde_json::from_value(value).unwrap_or_else(|_| base.clone())
+    serde_json::from_value(value).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "Failed to deserialize merged ModelLoadConfig; retaining previous config");
+        base.clone()
+    })
 }
 
 fn measured_mem_bw_gbps() -> f64 {
@@ -1725,7 +1767,7 @@ async fn chat_completions_handler(
             .http_client
             .post(&target)
             .header(header::CONTENT_TYPE, "application/json")
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(1800))
             .json(&payload)
     };
     if let Some(auth) = headers.get(header::AUTHORIZATION) {
@@ -3122,6 +3164,7 @@ async fn hf_models_handler(
 
 fn state_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -3609,8 +3652,13 @@ async fn benchmarks_run_handler(
                         true,
                         format!(
                             "Live probe completed: {} gen tokens in {} ms ({:.1} tok/s)",
-                            gen, dur,
-                            if dur > 0 { gen as f64 * 1000.0 / dur as f64 } else { 0.0 }
+                            gen,
+                            dur,
+                            if dur > 0 {
+                                gen as f64 * 1000.0 / dur as f64
+                            } else {
+                                0.0
+                            }
                         ),
                     )
                 }
@@ -3623,7 +3671,10 @@ async fn benchmarks_run_handler(
                         0,
                         "offline".to_string(),
                         false,
-                        format!("Live probe failed (HTTP {}); unmeasured offline record", resp.status()),
+                        format!(
+                            "Live probe failed (HTTP {}); unmeasured offline record",
+                            resp.status()
+                        ),
                     )
                 }
                 Err(e) => (
@@ -3655,7 +3706,8 @@ async fn benchmarks_run_handler(
                 0,
                 "offline".to_string(),
                 false,
-                "No live inference engine running — unmeasured offline record (not simulated)".to_string(),
+                "No live inference engine running — unmeasured offline record (not simulated)"
+                    .to_string(),
             )
         };
 
@@ -3746,20 +3798,83 @@ fn generate_ephemeral_pairing_code() -> String {
     out
 }
 
-fn pairing_payload(port: u16, code: &str) -> String {
+fn pairing_payload_for_host(host: &str, port: u16, code: &str) -> String {
     format!(
-        "clusterd://pair?master=127.0.0.1:{}&rpc=50055&code={}",
-        port, code
+        "clusterd://pair?master={}:{}&rpc=50055&code={}",
+        host, port, code
     )
+}
+
+#[cfg(test)]
+fn pairing_payload(port: u16, code: &str) -> String {
+    pairing_payload_for_host("127.0.0.1", port, code)
+}
+
+fn is_tun_or_benchmark_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // 198.18.0.0/15 (RFC 2544, commonly used by VPN/TUN fake-IP adapters like NetSwitch/Clash)
+    // and 169.254.0.0/16 (link-local).
+    (o[0] == 198 && (o[1] == 18 || o[1] == 19)) || (o[0] == 169 && o[1] == 254)
+}
+
+fn resolve_lan_ipv4() -> Option<String> {
+    if let Ok(explicit) = std::env::var("CLUSTER_LAN_HOST") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let probes = [
+        "192.168.1.254:80",
+        "192.168.0.254:80",
+        "10.255.255.254:80",
+        "172.16.0.1:80",
+        "8.8.8.8:80",
+    ];
+    for target in probes {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(addr) = sock.local_addr() {
+            if let std::net::IpAddr::V4(v4) = addr.ip() {
+                if !v4.is_loopback() && !v4.is_unspecified() && !is_tun_or_benchmark_ipv4(v4) {
+                    return Some(v4.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pairing_host_for_state(state: &AppState) -> String {
+    let trimmed = state.bind_host.trim();
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return "127.0.0.1".to_string();
+        }
+        if !ip.is_unspecified() {
+            return ip.to_string();
+        }
+        return resolve_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse {
     let now = chrono_like_now();
     let code = generate_ephemeral_pairing_code();
     let expires_at = now.saturating_add(PAIRING_CODE_TTL_SECS);
-    let endpoint = format!("127.0.0.1:{}", state.port);
+    let host = pairing_host_for_state(&state);
+    let endpoint = format!("{}:{}", host, state.port);
     // Never embed CLUSTER_API_TOKEN or CLUSTER_SECRET in QR payloads; issue a short-lived single-use code.
-    let payload = pairing_payload(state.port, &code);
+    let payload = pairing_payload_for_host(&host, state.port, &code);
     {
         let mut store = state.pairing_codes.write().await;
         store.retain(|_, ticket| !ticket.consumed && ticket.expires_at > now);
@@ -4369,6 +4484,7 @@ async fn main() {
         load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
         cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
         http_client: reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
@@ -4376,6 +4492,7 @@ async fn main() {
             .expect("reqwest client"),
         stream_http_client: {
             let mut builder = reqwest::Client::builder()
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none());
             if let Ok(secs) = std::env::var("CLUSTER_STREAM_TIMEOUT_SECS") {
@@ -4402,6 +4519,7 @@ async fn main() {
         pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
         cluster_secret,
         boot_id: generate_boot_id(),
+        bind_host: bind_host.clone(),
         port,
     };
 
@@ -4557,8 +4675,10 @@ async fn main() {
                         if !busy_generating {
                             let workers = adb_state.registry.active_verified_workers().await;
                             for tunnel in tunnels {
-                                let registered =
-                                    workers.iter().any(|w| w.rpc_port == tunnel.control_port);
+                                let registered = workers.iter().any(|w| {
+                                    w.rpc_port == tunnel.control_port
+                                        && (w.ip == "127.0.0.1" || w.ip == "::1")
+                                });
                                 if !registered {
                                     let should_launch = last_launch
                                         .get(&tunnel.serial)
@@ -4675,6 +4795,7 @@ mod tests {
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cluster_secret: test_secret.clone(),
             boot_id: generate_boot_id(),
+            bind_host: "127.0.0.1".to_string(),
             port: 3000,
         };
 
@@ -4948,5 +5069,24 @@ mod tests {
             ..Default::default()
         };
         assert!(is_worker_load_ready(&verified_ready));
+    }
+
+    #[test]
+    fn merge_load_config_accepts_flash_attn_alias_and_manual_split() {
+        let base = ModelLoadConfig::default();
+        let patch = serde_json::json!({
+            "contextLength": 8192,
+            "flashAttn": false,
+            "reasoningMode": "auto",
+            "manualTensorSplit": [70, 10, 10, 10],
+        });
+        let merged = merge_load_config(&base, &patch);
+        assert_eq!(merged.context_length, 8192);
+        assert!(!merged.flash_attn);
+        assert_eq!(merged.reasoning_mode.as_deref(), Some("auto"));
+        assert_eq!(
+            merged.manual_tensor_split,
+            Some(vec![70.0, 10.0, 10.0, 10.0])
+        );
     }
 }

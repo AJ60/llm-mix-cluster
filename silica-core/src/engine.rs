@@ -125,6 +125,7 @@ pub struct EngineSupervisor {
     pub events_tx: broadcast::Sender<String>,
     status: Arc<Mutex<EngineStatus>>,
     generation: Arc<AtomicU64>,
+    op_lock: Arc<Mutex<()>>,
     log_tail: Arc<StdMutex<String>>,
     last_output: Arc<StdMutex<std::time::Instant>>,
     last_binary: Arc<Mutex<Option<String>>>,
@@ -154,6 +155,7 @@ impl EngineSupervisor {
                 rpc_fallback_reason: None,
             })),
             generation: Arc::new(AtomicU64::new(0)),
+            op_lock: Arc::new(Mutex::new(())),
             log_tail: Arc::new(StdMutex::new(String::new())),
             last_output: Arc::new(StdMutex::new(std::time::Instant::now())),
             last_binary: Arc::new(Mutex::new(None)),
@@ -221,6 +223,7 @@ impl EngineSupervisor {
 
     async fn wait_for_engine_ready(&self, generation: u64, timeout: Duration) -> bool {
         let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(3))
             .build()
         else {
@@ -628,6 +631,12 @@ impl EngineSupervisor {
                 if let Some(retry_args) = Self::master_only_args(&cli_args) {
                     let binary = supervisor.last_binary.lock().await.clone();
                     if let Some(binary) = binary {
+                        let _op_guard = supervisor.op_lock.lock().await;
+                        // Re-check generation after acquiring op_lock: stop() or a newer reload
+                        // bumps generation before waiting on op_lock, cancelling stale retries.
+                        if supervisor.generation.load(Ordering::Acquire) != generation {
+                            return;
+                        }
                         let reason: String = tail
                             .chars()
                             .rev()
@@ -671,6 +680,8 @@ impl EngineSupervisor {
             .turns
             .drain_until_turn_boundary(Duration::from_secs(5))
             .await;
+        let _op_guard = self.op_lock.lock().await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let mut had_child = false;
         {
             let mut guard = self.child.lock().await;
@@ -727,6 +738,9 @@ impl EngineSupervisor {
         drain_grace: Duration,
         rpc_fallback_reason: Option<String>,
     ) -> Result<EngineStatus, String> {
+        // Cancel any sleeping exit/ready waiter before waiting on op_lock so external reloads win cleanly.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let _op_guard = self.op_lock.lock().await;
         self.hot_reload_impl(
             binary,
             cli_args,
@@ -778,6 +792,14 @@ impl EngineSupervisor {
         }
         if had_prev {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            let release_deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let port_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+            while std::time::Instant::now() < release_deadline
+                && std::net::TcpStream::connect_timeout(&port_addr, Duration::from_millis(80))
+                    .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
 
         let _ = self

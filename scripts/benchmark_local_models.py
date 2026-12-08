@@ -14,61 +14,100 @@ from datetime import datetime
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MASTER_PORT = 3000
 BASE_URL = f"http://127.0.0.1:{MASTER_PORT}"
+API_TOKEN = os.environ.get("CLUSTER_API_TOKEN", "").strip()
 PACKAGE = "com.aistudio.clusterlab.kxmpzq"
 ACTIVITY = f"{PACKAGE}/com.example.service.RpcControlActivity"
 PROMPT = "Explain in one short sentence why distributed inference is useful."
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-def build_configs_for_model(info):
-    is_moe = str(info.get("arch_mode") or "").lower() == "moe" or "moe" in str(info.get("architecture") or "").lower()
+
+
+def build_agentic_long_prompt(target_tokens):
+    """Build a deterministic multi-file agentic code-review & tool-planning prompt."""
+    header = (
+        "You are an autonomous systems engineer debugging a distributed LLM cluster.\n"
+        "Analyze the following cluster telemetry logs, planner invariants, and Rust/Kotlin "
+        "code excerpts, then return a concise JSON tool-call plan (`tool`, `file`, `reason`) "
+        "to fix any bottlenecks.\n\n"
+    )
+    footer = (
+        "\n\nTask: Identify the top two concrete root causes across the trace above and output "
+        "a JSON array of at most 3 tool calls (`read_file`, `edit_file`, `run_command`) with exact paths."
+    )
+    block = (
+        "[trace] node=master-host gpu=Vulkan1 vram_safe=3450MB kv_per_layer=7.08MB "
+        "worker_0=samsung_usb rtt=4.1ms bw=144Mbps nativeRpcReady=true "
+        "worker_1=samsung_usb_2 rtt=4.3ms bw=145Mbps nativeRpcReady=true "
+        "worker_2=redmi_wifi rtt=8.5ms bw=62Mbps nativeRpcReady=true\n"
+        "[code] fn allocate_layers(nodes: &[Node], layers: &[LayerCost], ctx: u32) -> Result<Plan, String> { "
+        "let kv_total = layers.iter().map(|l| l.kv_mb(ctx)).sum::<f64>(); "
+        "if pool_mb < model_need_mb { return Err(\"insufficient fast-tier pool\".into()); } "
+        "Ok(Plan { effective_context: ctx, handoff_count: active_workers }) }\n"
+    )
+    target_chars = max(512, int(target_tokens * 3.4) - len(header) - len(footer))
+    repeats = max(1, target_chars // len(block))
+    body = "".join(f"--- snippet {idx:03d} ---\n{block}" for idx in range(repeats))
+    return header + body[:target_chars] + footer
+def build_configs_for_model(info, context_length=4096):
+    arch = str(info.get("architecture") or "").lower()
+    is_moe = str(info.get("arch_mode") or "").lower() == "moe" or "moe" in arch
     ubatch = 16 if is_moe else 256
+    # inkling2_loop emits broken <|content_thinking|> token loops when --reasoning-budget 0 is passed.
+    off_or_auto = "auto" if "inkling2" in arch else "off"
     return [
         {
             "name": "auto-default",
             "use_server_defaults": True,
-            "contextLength": 4096,
+            "contextLength": context_length,
             "kvCacheQuant": "q8_0",
             "gpuOffloadLayers": None,
             "ubatchSize": ubatch,
         },
         {
             "name": "auto-thinking-off-q8",
-            "contextLength": 4096,
+            "contextLength": context_length,
             "kvCacheQuant": "q8_0",
             "gpuOffloadLayers": None,
             "threads": 8,
             "batchSize": 512,
             "ubatchSize": ubatch,
             "enableFlashAttn": True,
-            "reasoningMode": "off",
+            "reasoningMode": off_or_auto,
         },
         {
             "name": "auto-thinking-off-q4",
-            "contextLength": 4096,
+            "contextLength": context_length,
             "kvCacheQuant": "q4_0",
             "gpuOffloadLayers": None,
             "threads": 8,
             "batchSize": 512,
             "ubatchSize": ubatch,
             "enableFlashAttn": True,
-            "reasoningMode": "off",
+            "reasoningMode": off_or_auto,
         },
         {
             "name": "cpu-q8-4k",
-            "contextLength": 4096,
+            "contextLength": min(context_length, 4096),
             "kvCacheQuant": "q8_0",
             "gpuOffloadLayers": 0,
             "threads": 8,
             "batchSize": 512,
             "ubatchSize": ubatch,
             "enableFlashAttn": False,
-            "reasoningMode": "off",
+            "reasoningMode": off_or_auto,
         },
     ]
 
 
+def auth_headers(extra=None):
+    headers = dict(extra or {})
+    if API_TOKEN:
+        headers["Authorization"] = f"Bearer {API_TOKEN}"
+    return headers
+
+
 def http_json(path, data=None, method=None, timeout=30):
     body = None
-    headers = {"Accept": "application/json"}
+    headers = auth_headers({"Accept": "application/json"})
     if data is not None:
         body = json.dumps(data).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -157,6 +196,12 @@ def start_workers(handshake_only=False):
         # HTTP worker-control API (/worker/prepare, /worker/load) lives at rpcPort + 2000.
         adb(serial, "forward", f"tcp:{control_port + 2000}", f"tcp:{control_port + 2000}")
         adb(serial, "shell", "am", "force-stop", PACKAGE)
+        extra_auth = []
+        cluster_secret = os.environ.get("CLUSTER_SECRET", "").strip()
+        if cluster_secret and cluster_secret != "clusterd-default-hmac-key":
+            extra_auth += ["--es", "extra_cluster_secret", cluster_secret]
+        if API_TOKEN:
+            extra_auth += ["--es", "extra_api_token", API_TOKEN]
         if handshake_only:
             adb(
                 serial,
@@ -171,6 +216,7 @@ def start_workers(handshake_only=False):
                 "--ez",
                 "extra_force_embedded_rpc",
                 "true",
+                *extra_auth,
             )
         else:
             adb(
@@ -189,6 +235,7 @@ def start_workers(handshake_only=False):
                 "--ez",
                 "extra_force_embedded_rpc",
                 "false",
+                *extra_auth,
             )
     return serials
 
@@ -332,7 +379,7 @@ def wait_upstream(timeout=120):
     raise RuntimeError(f"llama-server did not become healthy: {last_error}")
 
 
-def chat_once(prompt, max_tokens=64):
+def chat_once(prompt, max_tokens=64, timeout=300):
     payload = {
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
@@ -342,11 +389,11 @@ def chat_once(prompt, max_tokens=64):
     request = urllib.request.Request(
         BASE_URL + "/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers=auth_headers({"Content-Type": "application/json", "Accept": "application/json"}),
         method="POST",
     )
     start = time.perf_counter()
-    with LOCAL_OPENER.open(request, timeout=180) as response:
+    with LOCAL_OPENER.open(request, timeout=timeout) as response:
         result = json.loads(response.read().decode("utf-8"))
     elapsed = time.perf_counter() - start
     usage = result.get("usage") or {}
@@ -370,7 +417,7 @@ def chat_once(prompt, max_tokens=64):
     }
 
 
-def chat_stream(prompt, max_tokens=64):
+def chat_stream(prompt, max_tokens=64, timeout=300):
     payload = {
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
@@ -382,7 +429,7 @@ def chat_stream(prompt, max_tokens=64):
     request = urllib.request.Request(
         BASE_URL + "/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        headers=auth_headers({"Content-Type": "application/json", "Accept": "text/event-stream"}),
         method="POST",
     )
     start = time.perf_counter()
@@ -391,7 +438,7 @@ def chat_stream(prompt, max_tokens=64):
     prompt_tokens = 0
     predicted_tps = None
     prompt_tps = None
-    with LOCAL_OPENER.open(request, timeout=180) as response:
+    with LOCAL_OPENER.open(request, timeout=timeout) as response:
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
@@ -455,10 +502,12 @@ def inspect_model(path):
     }
 
 
-def benchmark_config(model_path, config):
+def benchmark_config(model_path, config, agentic_long_context=False, agentic_targets=None):
     wait_engine_stopped(timeout=30)
     if config.get("use_server_defaults"):
         payload = {"model": str(model_path)}
+        if config.get("contextLength") and config["contextLength"] != 4096:
+            payload["config"] = {"contextLength": config["contextLength"]}
     else:
         payload = {"model": str(model_path), "config": config}
     started = time.perf_counter()
@@ -487,10 +536,34 @@ def benchmark_config(model_path, config):
     engine_status = state.get("engineStatus") or {}
     planned_cli_args = plan.get("cliArgs") or []
     actual_cli_args = engine_status.get("cliArgs") or planned_cli_args
+    actual_ctx = extract_cli_flag(actual_cli_args, "-c")
+    effective_ctx = int(actual_ctx or plan.get("effectiveContext") or config.get("contextLength") or 4096)
+    agentic_runs = []
     try:
         chat_once(PROMPT, max_tokens=32)
         measured = [chat_once(PROMPT, max_tokens=64) for _ in range(2)]
         streamed = chat_stream(PROMPT, max_tokens=64)
+        if agentic_long_context:
+            if agentic_targets:
+                targets = sorted({
+                    t for t in agentic_targets
+                    if 256 <= t <= max(256, effective_ctx - 256)
+                })
+            else:
+                targets = sorted({
+                    t for t in (
+                        min(2048, max(512, effective_ctx // 4)),
+                        min(4096, max(1024, effective_ctx // 2)),
+                        max(1024, effective_ctx - 512),
+                    )
+                    if 512 <= t <= max(512, effective_ctx - 256)
+                })
+            for target_tok in targets:
+                print(f"    agentic ~{target_tok} tok (eff_ctx={effective_ctx})...", flush=True)
+                long_prompt = build_agentic_long_prompt(target_tok)
+                res = chat_stream(long_prompt, max_tokens=192, timeout=900)
+                res["target_prompt_tokens"] = target_tok
+                agentic_runs.append(res)
         error = None
     except Exception as exc:
         measured = []
@@ -498,12 +571,15 @@ def benchmark_config(model_path, config):
         error = str(exc)
     total_completion = sum(item["completion_tokens"] for item in measured)
     total_elapsed = sum(item["elapsed_s"] for item in measured)
+    prompt_speeds = [item["prompt_per_s"] for item in measured if item.get("prompt_per_s")]
     return {
         "config": config["name"],
         "settings": config,
         "load_s": load_s,
         "measured": measured,
         "stream": streamed,
+        "agentic_long_context": agentic_runs,
+        "prompt_per_s": round(sum(prompt_speeds) / len(prompt_speeds), 2) if prompt_speeds else (streamed.get("prompt_per_s") or 0.0),
         "tokens_per_s": round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0,
         "error": error,
         "actual_cli_args": actual_cli_args,
@@ -604,11 +680,11 @@ def markdown_report(report):
         lines.append("")
         lines.append(f"Path: `{model['path']}`")
         lines.append("")
-        lines.append("| Config | Context | KV | Devices | NGL | Load (s) | TTFT (s) | Tok/s (measured) | Est. tok/s (planner) | Tier | Coverage | Handoff (ms) |")
-        lines.append("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |")
+        lines.append("| Config | Context | KV | Devices | NGL | Load (s) | TTFT (s) | Prompt tok/s | Gen tok/s | Est. tok/s | Tier | Coverage | Handoff (ms) |")
+        lines.append("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |")
         for item in result["configs"]:
             if item.get("error"):
-                lines.append(f"| {item['config']} | - | - | - | - | - | - | ERROR | - | - | - | - |")
+                lines.append(f"| {item['config']} | - | - | - | - | - | - | - | ERROR | - | - | - | - |")
                 continue
             settings = item.get("settings", {})
             stream = item.get("stream") or {}
@@ -620,10 +696,11 @@ def markdown_report(report):
             dev_label = extract_cli_flag(actual_cli, "-dev") or "auto"
             ngl_actual = extract_cli_flag(actual_cli, "-ngl")
             ngl_label = ngl_actual if ngl_actual is not None else ("auto" if settings.get("gpuOffloadLayers") is None else settings.get("gpuOffloadLayers"))
+            prompt_tps_label = item.get("prompt_per_s") or stream.get("prompt_per_s") or "-"
             lines.append(
                 f"| {item['config']} | {ctx_label} | {kv_label} | "
                 f"{dev_label} | {ngl_label} | {item['load_s']} | {stream.get('ttft_s', '-')} | "
-                f"{item['tokens_per_s']} | {item['plan']['estimated_tok_per_s']:.1f} | {item['plan']['tier']} | "
+                f"{prompt_tps_label} | {item['tokens_per_s']} | {item['plan']['estimated_tok_per_s']:.1f} | {item['plan']['tier']} | "
                 f"{item['plan']['coverage_pct']:.1f}% | {item['plan']['estimated_handoff_ms']:.1f} |"
             )
         lines.append("")
@@ -645,6 +722,18 @@ def markdown_report(report):
             lines.append(f"- KV cache total: {item['plan']['kv_cache_total_mb']:.1f} MB; safe pool: {item['plan']['total_safe_pool_mb']:.0f} MB; model need: {item['plan']['needed_mb']:.0f} MB")
             lines.append(f"- Measured runs: {json.dumps(item['measured'])}")
             lines.append(f"- Stream: {json.dumps(item['stream'])}")
+            if item.get("agentic_long_context"):
+                lines.append("- Agentic long-context benchmarks:")
+                lines.append("")
+                lines.append("  | Target tok | Actual prompt tok | Completion tok | TTFT (s) | Prompt tok/s | Gen tok/s | Total (s) |")
+                lines.append("  | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+                for run in item["agentic_long_context"]:
+                    lines.append(
+                        f"  | {run.get('target_prompt_tokens', '-')} | {run.get('prompt_tokens', '-')} | "
+                        f"{run.get('completion_tokens', '-')} | {run.get('ttft_s', '-')} | "
+                        f"{run.get('prompt_per_s', '-')} | {run.get('tokens_per_s', '-')} | {run.get('total_s', '-')} |"
+                    )
+                lines.append("")
             lines.append("- Layer placement:")
             for node in item["plan"]["nodes"]:
                 lines.append(
@@ -664,13 +753,27 @@ def markdown_report(report):
 
 
 def main():
+    global BASE_URL, API_TOKEN
     parser = argparse.ArgumentParser()
+    parser.add_argument("--base-url", default=BASE_URL)
+    parser.add_argument("--api-token", default=API_TOKEN)
+    parser.add_argument("--model", action="append", default=[], help="Explicit GGUF model file path (repeatable)")
     parser.add_argument("--model-dir", action="append", default=[])
     parser.add_argument("--output-dir", default=str(ROOT / "reports"))
     parser.add_argument("--skip-workers", action="store_true")
+    parser.add_argument("--keep-workers", action="store_true", help="Do not stop running Android workers on exit")
     parser.add_argument("--handshake-only", action="store_true", help="Launch Android workers in embedded handshake-only mode")
+    parser.add_argument("--context-length", type=int, default=4096)
+    parser.add_argument("--config", action="append", default=[], help="Config name filter (repeatable)")
+    parser.add_argument("--agentic-long-context", action="store_true", help="Run long-context agentic prompt benchmarks")
+    parser.add_argument("--agentic-targets", default="", help="Comma-separated prompt token targets (e.g. 2048,4096,8192)")
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
+    BASE_URL = args.base_url.rstrip("/")
+    API_TOKEN = args.api_token.strip()
+    agentic_targets = [
+        int(x.strip()) for x in args.agentic_targets.split(",") if x.strip().isdigit()
+    ]
 
     output_dir = pathlib.Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -687,7 +790,14 @@ def main():
 
         hardware_snapshot = http_json("/api/cluster/hardware", timeout=10)[1]
         initial_workers = hardware_snapshot.get("verifiedWorkers", [])
-        models = discover_models(args.model_dir)
+        if args.model:
+            models = [pathlib.Path(p) for p in args.model]
+            missing = [str(p) for p in models if not p.exists()]
+            if missing:
+                print(f"Missing explicit model file(s): {', '.join(missing)}", file=sys.stderr)
+                return 1
+        else:
+            models = discover_models(args.model_dir)
         if args.limit > 0:
             models = models[:args.limit]
         if not models:
@@ -698,10 +808,19 @@ def main():
             print(f"[{index + 1}/{len(models)}] {model_path.name}", flush=True)
             info = inspect_model(model_path)
             configs = []
-            for config in build_configs_for_model(info):
+            for config in build_configs_for_model(info, context_length=args.context_length):
+                if args.config and config["name"] not in args.config:
+                    continue
                 print(f"  {config['name']}...", flush=True)
                 try:
-                    configs.append(benchmark_config(model_path, config))
+                    configs.append(
+                        benchmark_config(
+                            model_path,
+                            config,
+                            agentic_long_context=args.agentic_long_context,
+                            agentic_targets=agentic_targets or None,
+                        )
+                    )
                 except Exception as exc:
                     configs.append({"config": config["name"], "error": str(exc)})
             results.append({"model": info, "configs": configs})
@@ -736,7 +855,8 @@ def main():
         return 0
     finally:
         wait_engine_stopped(timeout=15)
-        stop_workers(serials)
+        if not args.keep_workers:
+            stop_workers(serials)
         if master_process is not None:
             master_process.terminate()
             try:

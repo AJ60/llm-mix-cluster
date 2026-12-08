@@ -1032,6 +1032,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         const val ACTION_RUN_DIAGNOSTICS = "com.example.service.action.RUN_DIAGNOSTICS"
         const val EXTRA_USB_ONLY = "extra_usb_only"
         const val EXTRA_CLUSTER_SECRET = "extra_cluster_secret"
+        const val EXTRA_API_TOKEN = "extra_api_token"
         const val EXTRA_FORCE_EMBEDDED_RPC = "extra_force_embedded_rpc"
         const val EXTRA_NATIVE_RPC = "extra_native_rpc"
         const val EXTRA_RPC_PORT = "extra_rpc_port"
@@ -1833,6 +1834,49 @@ class RpcService : Service(), ComponentCallbacks2 {
     }
     @Volatile private var lastSampledTempC: Float = Float.NaN
     @Volatile private var lastSampledTempEpochMs: Long = 0L
+    @Volatile private var workerWakeLock: PowerManager.WakeLock? = null
+    @Volatile private var workerWifiLock: WifiManager.WifiLock? = null
+
+    private fun acquireWorkerLocks(usbOnly: Boolean) {
+        if (workerWakeLock == null) {
+            runCatching {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                workerWakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "SilicaCluster::WorkerComputeWakeLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                    acquire(6 * 60 * 60 * 1000L)
+                }
+            }
+        }
+        if (!usbOnly && workerWifiLock == null) {
+            runCatching {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                workerWifiLock = wm?.createWifiLock(mode, "SilicaCluster::WorkerWifiLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }
+    }
+
+    private fun releaseWorkerLocks() {
+        runCatching {
+            if (workerWakeLock?.isHeld == true) workerWakeLock?.release()
+        }
+        workerWakeLock = null
+        runCatching {
+            if (workerWifiLock?.isHeld == true) workerWifiLock?.release()
+        }
+        workerWifiLock = null
+    }
 
     private fun workerIdentity(): Pair<String, String> {
         val prefs = applicationContext.getSharedPreferences("silica_worker_identity", Context.MODE_PRIVATE)
@@ -1940,6 +1984,12 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
         if (intent?.getBooleanExtra(EXTRA_HEADLESS, false) == true) {
             headlessProvisioning = true
+        }
+        intent?.getStringExtra(EXTRA_CLUSTER_SECRET)?.takeIf { it.isNotBlank() }?.let { secret ->
+            _telemetry.update { it.copy(clusterSecret = secret) }
+        }
+        if (intent?.hasExtra(EXTRA_API_TOKEN) == true) {
+            pairedApiToken = intent.getStringExtra(EXTRA_API_TOKEN)?.takeIf { it.isNotBlank() }
         }
         when (intent?.action) {
             ACTION_STOP_FREE_RAM -> {
@@ -2148,6 +2198,7 @@ class RpcService : Service(), ComponentCallbacks2 {
 
     private fun startWorkerPipeline(usbOnly: Boolean, clusterSecret: String) {
         pipelineInitJob?.cancel()
+        acquireWorkerLocks(usbOnly)
         _telemetry.update {
             it.copy(
                 workerState = WorkerRunState.PROBING,
@@ -2296,7 +2347,16 @@ class RpcService : Service(), ComponentCallbacks2 {
                 val curTel = _telemetry.value
                 val cacheStats = TensorCacheManager.getStats(applicationContext, enabled = true)
                 val diskMb = cacheStats.cachedBytes / (1024.0 * 1024.0)
-                val nativeReady = (nativeProcess?.isAlive == true) && ggmlRpcOpcodeReady && !forceEmbeddedRpc
+                val ggmlPort = effectiveRpcPort() + 1000
+                val ggmlReadyNow = ggmlRpcOpcodeReady || (
+                    BuildConfig.SILICA_GGML_RPC &&
+                        File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$ggmlPort").exists()
+                )
+                if (ggmlReadyNow && !ggmlRpcOpcodeReady) {
+                    ggmlRpcOpcodeReady = true
+                    ggmlRpcPort = ggmlPort
+                }
+                val nativeReady = (nativeProcess?.isAlive == true) && ggmlReadyNow && !forceEmbeddedRpc
                 val safeCapMb = curTel.safeCapMb.toDouble()
                 val reqJson = runCatching {
                     if (bodyText.isNotBlank()) org.json.JSONObject(bodyText) else org.json.JSONObject()
@@ -2543,12 +2603,13 @@ class RpcService : Service(), ComponentCallbacks2 {
                     if (!isActive) return@launch
                 } else {
                     val fallbackPort = ((chosenPort + 1)..(chosenPort + 30)).firstOrNull { candidate ->
-                        isPortFree(candidate) && isPortFree(candidate + 1000)
+                        isPortFree(candidate) && isPortFree(candidate + 1000) && isPortFree(candidate + 2000)
                     }
                     if (fallbackPort != null) {
                         appendLog("Port $chosenPort is occupied by another process — switching RPC listener to free port $fallbackPort.")
                         rpcPortOverride = fallbackPort
                         chosenPort = fallbackPort
+                        startWorkerControlServer(usbOnly)
                         _telemetry.update {
                             it.copy(
                                 bindAddress = "$hostIp:$chosenPort",
@@ -2743,6 +2804,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         clearNativeGpuDeviceTelemetry()
                         val spawnStartMs = System.currentTimeMillis()
                         lastRpcReloadEpochMs = spawnStartMs
+                        runCatching { File(cacheDir, "ggml_rpc_ready_${chosenPort + 1000}").delete() }
                         val vulkanRuntimeFailureDetected = AtomicBoolean(false)
                         proc = pb.start()
                         nativeProcess = proc
@@ -3816,11 +3878,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                     secondaryCpuProcess?.isAlive == true &&
                     secondaryCpuGgmlPort in 1..65535 &&
                     File(TensorCacheManager.getCacheDir(applicationContext), "ggml_rpc_ready_$secondaryCpuGgmlPort").exists()
-                val ctrlPort = if (controlServerSocket != null && controlServerSocket?.isClosed == false) {
-                    effectiveControlPort()
-                } else {
-                    0
-                }
+                val ctrlPort = controlServerSocket
+                    ?.takeIf { !it.isClosed }
+                    ?.localPort
+                    ?.takeIf { it > 0 }
+                    ?: 0
                 val diskMb = cacheStats.cachedBytes / (1024.0 * 1024.0)
                 val curLs = WorkerLoadController.recordDiskManifest(
                     modelId = lastResidency?.modelHash ?: "",
@@ -4116,6 +4178,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         secondaryCpuGgmlPort = 0
         secondaryCpuSafeCapMb = 0L
         WorkerLoadController.unload(reason = reason, nativeRpcReady = false)
+        releaseWorkerLocks()
         unregisterFromMasterAsync()
         System.gc()
 
@@ -4733,14 +4796,56 @@ object HardwareProbe {
         return lowMemory || (totalMb > 0L && availableMb < (totalMb * 5L / 100L))
     }
 
+    internal fun selectThermalReading(entries: List<Pair<Float, String>>): Pair<Float?, String?> {
+        val skinKeywords = listOf("skin", "quiet_therm", "xo_therm", "ap_ntc", "board", "chassis", "case")
+        val siliconKeywords = listOf("cpu", "soc", "tsens", "gpu", "mtktscpu", "exynos")
+        val ignoredKeywords = listOf("usb_conn", "lmh_dcvs", "lvl", "modem_mmw", "zeroc")
+
+        val skin = mutableListOf<Pair<Float, String>>()
+        val silicon = mutableListOf<Pair<Float, String>>()
+        val other = mutableListOf<Pair<Float, String>>()
+
+        for ((celsius, rawName) in entries) {
+            val norm = rawName.lowercase().replace('-', '_')
+            if (ignoredKeywords.any { norm.contains(it) }) continue
+            when {
+                skinKeywords.any { norm.contains(it) } -> skin.add(celsius to rawName)
+                siliconKeywords.any { norm.contains(it) } -> silicon.add(celsius to rawName)
+                else -> other.add(celsius to rawName)
+            }
+        }
+
+        fun median(list: List<Pair<Float, String>>): Pair<Float?, String?> {
+            if (list.isEmpty()) return null to null
+            val sorted = list.sortedBy { it.first }
+            val middle = sorted.size / 2
+            val value = if (sorted.size % 2 == 0) {
+                (sorted[middle - 1].first + sorted[middle].first) / 2.0f
+            } else {
+                sorted[middle].first
+            }
+            return value to sorted[middle].second
+        }
+
+        val skinMedian = median(skin)
+        if (skinMedian.first != null) return skinMedian
+
+        // Silicon die junction sensors run ~12-15C above skin/chassis at idle/burst;
+        // translate to skin-equivalent so normal SoC warmth never triggers skin-band emergency sheds.
+        val siliconMedian = median(silicon)
+        if (siliconMedian.first != null) {
+            val skinEquivalent = (siliconMedian.first!! - 12.0f).coerceAtLeast(25.0f)
+            return skinEquivalent to "${siliconMedian.second} (skin-eq)"
+        }
+        return median(other)
+    }
+
     fun readInternalThermalSensors(): Pair<Float?, String?> {
         return try {
             val zones = File("/sys/class/thermal")
                 .listFiles { file -> file.name.startsWith("thermal_zone") }
                 ?: return null to null
-            val preferredKeywords = listOf("cpu", "soc", "tsens", "skin", "ap_ntc", "gpu", "mtktscpu", "xo_therm", "quiet_therm", "exynos")
-            val preferred = mutableListOf<Pair<Float, String>>()
-            val fallback = mutableListOf<Pair<Float, String>>()
+            val samples = mutableListOf<Pair<Float, String>>()
 
             for (zone in zones) {
                 val raw = runCatching { File(zone, "temp").readText().trim().toLongOrNull() }.getOrNull() ?: continue
@@ -4749,28 +4854,9 @@ object HardwareProbe {
                     val typeFile = File(zone, "type")
                     if (typeFile.canRead()) typeFile.readText().trim() else zone.name
                 }.getOrDefault(zone.name)
-                val entry = celsius to zoneType
-                if (preferredKeywords.any { zoneType.lowercase().contains(it) }) {
-                    preferred.add(entry)
-                } else {
-                    fallback.add(entry)
-                }
+                samples.add(celsius to zoneType)
             }
-
-            fun median(entries: List<Pair<Float, String>>): Pair<Float?, String?> {
-                if (entries.isEmpty()) return null to null
-                val sorted = entries.sortedBy { it.first }
-                val middle = sorted.size / 2
-                val value = if (sorted.size % 2 == 0) {
-                    (sorted[middle - 1].first + sorted[middle].first) / 2.0f
-                } else {
-                    sorted[middle].first
-                }
-                return value to sorted[middle].second
-            }
-
-            val preferredResult = median(preferred)
-            if (preferredResult.first != null) preferredResult else median(fallback)
+            selectThermalReading(samples)
         } catch (_: Exception) {
             null to null
         }

@@ -39,6 +39,26 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `selectThermalReading prefers skin board sensors over silicon junction spikes and ignores limits`() {
+        val samples = listOf(
+            34.4f to "sdm-skin-therm",
+            28.7f to "quiet-therm",
+            30.4f to "xo-therm",
+            53.4f to "cpu-0-0",
+            54.0f to "cpu-1-2",
+            75.0f to "lmh-dcvs-00"
+        )
+        val (temp, source) = HardwareProbe.selectThermalReading(samples)
+        assertEquals(30.4f, temp!!, 0.01f)
+        assertEquals("xo-therm", source)
+
+        val siliconOnly = listOf(53.4f to "cpu-0-0", 54.0f to "cpu-1-2", 75.0f to "lmh-dcvs-00")
+        val (eqTemp, eqSource) = HardwareProbe.selectThermalReading(siliconOnly)
+        assertTrue(eqTemp!! < 45.0f)
+        assertTrue(eqSource!!.contains("skin-eq"))
+    }
+
+    @Test
     fun `evaluateLowMemory flags true when ActivityManager reports lowMemory`() {
         assertTrue(HardwareProbe.evaluateLowMemory(true, 4000L, 8192L))
     }

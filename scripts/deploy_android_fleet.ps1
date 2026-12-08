@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Silica Cluster — Automated Multi-Device Android Fleet Build, Install & Native RPC Bring-Up
 .DESCRIPTION
@@ -103,8 +103,8 @@ try {
         # Disable Android 12+ Phantom Process Killer
         & $adbCmd -s $serial shell "/system/bin/settings put global settings_enable_monitor_phantom_procs false" 2>&1 | Out-Null
 
-        # Install APK
-        & $adbCmd -s $serial install -r $apkPath | Out-Null
+        # Install APK (--no-streaming prevents Windows ADB hangs)
+        & $adbCmd -s $serial install -r --no-streaming $apkPath | Out-Null
 
         # Configure reverse tunnel for Master API and forward tunnels for v10 + ggml RPC + HTTP control
         & $adbCmd -s $serial reverse "tcp:$MasterPort" "tcp:$MasterPort" | Out-Null
@@ -114,17 +114,21 @@ try {
 
         # Launch RpcControlActivity
         & $adbCmd -s $serial shell am force-stop $pkg | Out-Null
+        $secretArgs = @("--es", "extra_cluster_secret", $clusterSecret)
+        if ($env:CLUSTER_API_TOKEN) {
+            $secretArgs += @("--es", "extra_api_token", $env:CLUSTER_API_TOKEN)
+        }
         if ($HandshakeOnly) {
             & $adbCmd -s $serial shell am start -n $activity `
                 --ei extra_rpc_port $controlPort `
                 --ez extra_force_embedded_rpc true `
-                --es extra_cluster_secret $clusterSecret | Out-Null
+                @secretArgs | Out-Null
         } else {
             & $adbCmd -s $serial shell am start -n $activity `
                 --ei extra_rpc_port $controlPort `
                 --ez extra_native_rpc true `
                 --ez extra_force_embedded_rpc false `
-                --es extra_cluster_secret $clusterSecret | Out-Null
+                @secretArgs | Out-Null
         }
     }
 
