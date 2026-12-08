@@ -1106,12 +1106,6 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
 
         /**
-         * Whether a respawn should be blocked by the exit-137 latch.
-         * Pure-ish check used by the watchdog loop.
-         */
-        fun shouldBlockRespawnDueToOomLatch(): Boolean = isOomKillLatched()
-
-        /**
          * Bit-exact Kotlin mirror of Rust `clusterd::protocol::compute_cluster_auth_token`.
          * Produces identical 32-byte auth tokens across Windows, Linux, macOS, and Android.
          */
@@ -1832,8 +1826,8 @@ class RpcService : Service(), ComponentCallbacks2 {
 
     private fun effectiveControlPort(): Int =
         (effectiveRpcPort() + 2000).coerceAtMost(65535)
-            private var nativeProcess: Process? = null
-        @Volatile private var nativeProcessPid: Int = 0
+                private var nativeProcess: Process? = null
+    @Volatile private var nativeProcessPid: Int = 0
     private var serverSocket: ServerSocket? = null
     @Volatile private var controlServerSocket: ServerSocket? = null
     private var lastPairedMasterHostPort: String? = null
@@ -2951,7 +2945,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
                         restartAttempt += 1
                         val backoffMs = min(8000L, 1200L * restartAttempt)
-                        if (RpcService.shouldBlockRespawnDueToOomLatch()) {
+                        if (RpcService.isOomKillLatched()) {
                             appendLog("[watchdog] Respawn blocked by exit-137 OOM latch — backing off ${backoffMs}ms before retry")
                             delay(backoffMs)
                             continue
@@ -3372,7 +3366,6 @@ class RpcService : Service(), ComponentCallbacks2 {
                 // Phase 2.6c: refresh child process VmRSS/VmSwap telemetry from /proc.
                 val childPid = nativeProcessPid
                 if (childPid > 0) refreshChildMemoryTelemetry(childPid)
-                val childMem = _telemetry.value
                 _telemetry.update {
                     it.copy(
                         totalRamMb = mem.totalMb,

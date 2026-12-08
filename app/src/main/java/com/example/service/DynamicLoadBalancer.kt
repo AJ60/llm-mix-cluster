@@ -15,7 +15,6 @@ data class LoadBalanceInput(
     val totalRamMb: Long = 8192L,
     val lastTrimLevel: Int = 0,
     val isLowMemory: Boolean = false,
-    val childVmRssMb: Long = 0L,
     val batteryPercent: Int = 100,
     val isPluggedIn: Boolean = true,
     val totalCores: Int = 8,
