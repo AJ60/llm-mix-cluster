@@ -27,7 +27,6 @@ def _find_adb() -> str:
         os.path.join(os.environ.get("ANDROID_HOME", ""), "platform-tools", "adb"),
         os.path.join(os.environ.get("ANDROID_SDK_ROOT", ""), "platform-tools", "adb"),
         os.path.expanduser("~/silica-toolchain/android-sdk/platform-tools/adb"),
-        "/workspace/homes/98320a68de36a7db92a23ed3/silica-toolchain/android-sdk/platform-tools/adb",
     ]
     for c in candidates:
         if c and os.path.isfile(c):
@@ -315,21 +314,6 @@ def run_fault_tests(
     )
 
 
-def discover_model() -> str | None:
-    """Find a GGUF model to activate for the inference smoke test."""
-    env_model = os.environ.get("SILICA_TEST_MODEL")
-    if env_model and pathlib.Path(env_model).is_file():
-        return env_model
-    # Common locations
-    candidates = []
-    for root in (ROOT, pathlib.Path.home(), pathlib.Path("/opt"), pathlib.Path("/models")):
-        if root.exists():
-            for p in root.rglob("*.gguf"):
-                if "vocab" not in p.name.lower():
-                    candidates.append(str(p))
-    return candidates[0] if candidates else None
-
-
 def ensure_model_loaded(base_url: str, model_path: str, api_token: str | None = None) -> None:
     """Activate a GGUF model on the master so /v1/chat/completions is live."""
     if not model_path or not pathlib.Path(model_path).is_file():
@@ -386,8 +370,6 @@ def stream_chat_completion(
     text_parts: list[str] = []
     token_count = 0
     with LOCAL_OPENER.open(req, timeout=timeout) as response:
-        if response.status != 200:
-            raise RuntimeError(f"chat completion returned HTTP {response.status}")
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
@@ -405,10 +387,11 @@ def stream_chat_completion(
                 content = delta.get("content") or delta.get("reasoning_content")
                 if content:
                     text_parts.append(content)
-                    token_count += 1
             usage = chunk.get("usage") or {}
             if usage.get("completion_tokens"):
-                token_count = max(token_count, int(usage["completion_tokens"]))
+                token_count = int(usage["completion_tokens"])
+    if token_count == 0:
+        token_count = len(text_parts)
     return "".join(text_parts), token_count
 
 
@@ -429,10 +412,10 @@ def run_inference_smoke(
 ) -> None:
     print("\nRunning two-Android inference smoke test (star topology)...")
     if not model_path:
-        model_path = discover_model()
-    if not model_path:
+        model_path = os.environ.get("SILICA_TEST_MODEL")
+    if not model_path or not pathlib.Path(model_path).is_file():
         raise RuntimeError(
-            "inference smoke test blocked: no GGUF model found. "
+            "inference smoke test blocked: no GGUF model. "
             "Pass --model <path> or set SILICA_TEST_MODEL."
         )
     print(f"  activating model: {model_path}")
@@ -440,7 +423,6 @@ def run_inference_smoke(
 
     # Baseline: workers present and alive before inference
     before_pids = {s: worker_pids(s) for s in serials}
-    before_state = None
     _, before_state = api_json(f"{base_url}/api/cluster/hardware", api_token=api_token)
     before_count = len((before_state or {}).get("verifiedWorkers", []))
     if before_count < len(serials):
@@ -453,14 +435,10 @@ def run_inference_smoke(
         base_url, prompt, max_tokens=max_tokens, api_token=api_token
     )
     print(f"  received {tokens} tokens, {len(text)} chars")
-    if not text.strip() and tokens == 0:
-        raise RuntimeError("inference smoke test failed: no streamed tokens received")
     if not text.strip():
-        # Some models emit only reasoning; still require non-empty aggregate.
         raise RuntimeError("inference smoke test failed: streamed content was empty")
 
     # Post-inference: workers still verified and alive (no crash)
-    after_state = None
     _, after_state = api_json(f"{base_url}/api/cluster/hardware", api_token=api_token)
     after_count = len((after_state or {}).get("verifiedWorkers", []))
     if after_count < before_count:
@@ -468,8 +446,7 @@ def run_inference_smoke(
             f"inference smoke test failed: worker count dropped {before_count} -> {after_count} (crash?)"
         )
     for s in serials:
-        after = worker_pids(s)
-        if before_pids[s] and not after:
+        if before_pids[s] and not worker_pids(s):
             raise RuntimeError(f"inference smoke test failed: worker process died on {s}")
     print("  [PASS] inference smoke: non-empty tokens + no worker crash")
 
