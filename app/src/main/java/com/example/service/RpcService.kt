@@ -2948,6 +2948,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
                         restartAttempt += 1
                         val backoffMs = min(8000L, 1200L * restartAttempt)
+                        if (RpcService.shouldBlockRespawnDueToOomLatch()) {
+                            appendLog("[watchdog] Respawn blocked by exit-137 OOM latch — backing off ${backoffMs}ms before retry")
+                            delay(backoffMs)
+                            continue
+                        }
                         appendLog("[watchdog] Native RPC server exited (code $exitCode) — restarting in ${backoffMs}ms...")
                         delay(backoffMs)
                     } catch (e: Exception) {
