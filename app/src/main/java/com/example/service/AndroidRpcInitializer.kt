@@ -100,14 +100,6 @@ object NativeVulkanBridge {
     @JvmStatic
     private external fun nativeProbePhysicalDeviceProperties(requestedThreads: Int): String?
 
-    @JvmStatic
-    private external fun nativeMadviseDontNeed(address: Long, length: Long): Boolean
-
-    fun madviseDontNeedOrNull(address: Long, length: Long): Boolean {
-        if (!libraryLoaded) return false
-        return runCatching { nativeMadviseDontNeed(address, length) }.getOrDefault(false)
-    }
-
     fun isLibraryLoaded(): Boolean = libraryLoaded
 
     fun probePhysicalDevicePropertiesOrNull(requestedThreads: Int = 4): String? {

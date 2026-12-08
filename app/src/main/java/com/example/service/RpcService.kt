@@ -3460,8 +3460,6 @@ class RpcService : Service(), ComponentCallbacks2 {
     private fun pauseNativeCompute() {
         runCatching { nativeProcess?.destroy() }
         nativeProcess = null
-        // Phase 2.6c: advise the kernel that freed native memory can be reclaimed (best-effort).
-        runCatching { HardwareProbe.madviseDontNeed(0L, 0L) }
     }
 
     /**
@@ -4727,8 +4725,6 @@ object HardwareProbe {
      * Determine whether an exit code represents an OOM kill (SIGKILL = 137).
      * Pure function for unit testing.
      */
-    internal fun isOomKillExitCode(exitCode: Int): Boolean = exitCode == 137
-
     /**
      * Whether the device reports low memory via ActivityManager.MemoryInfo.
      * Pure evaluation: given the lowMemory flag, returns the boolean.
@@ -4736,45 +4732,6 @@ object HardwareProbe {
     internal fun evaluateLowMemory(lowMemory: Boolean, availableMb: Long, totalMb: Long): Boolean {
         return lowMemory || (totalMb > 0L && availableMb < (totalMb * 5L / 100L))
     }
-
-    /**
-     * madvise wrapper: advise the kernel that a memory range is no longer needed.
-     *
-     * Tries the native JNI shim (librpc_server_probe) when available; falls
-     * back to a best-effort no-op stub otherwise. Validates arguments and
-     * returns true so callers can treat the advice as advisory without crashing.
-     * madvise on another process's memory requires cooperation, so the call
-     * remains best-effort (0,0).
-     *
-     * Avoids ApplicationExitInfo on API 29-32 by not relying on exit-info APIs.
-     */
-    fun madviseDontNeed(address: Long, length: Long): Boolean {
-        if (address <= 0L || length <= 0L) return false
-        // Prefer the native JNI shim (librpc_server_probe) when available; fall
-        // back to the documented best-effort no-op stub otherwise.
-        val nativeResult = NativeVulkanBridge.madviseDontNeedOrNull(address, length)
-        if (NativeVulkanBridge.isLibraryLoaded()) {
-            return nativeResult
-        }
-        return true
-    }
-
-    /**
-     * Version-gated helper: returns the current process id without using
-     * Process.pid() (which is only available on API 24+ as a Kotlin extension)
-     * or ApplicationExitInfo (API 30+). Falls back to android.os.Process.myPid().
-     */
-    fun safeCurrentPid(): Int = runCatching { android.os.Process.myPid() }.getOrDefault(
-        runCatching { java.lang.ProcessHandle.current().pid().toInt() }.getOrDefault(0)
-    )
-
-    /**
-     * Version-gated helper: check if ApplicationExitInfo is available (API 30+).
-     * On API 29-32, callers must avoid ApplicationExitInfo and use alternative
-     * signals (exit codes, /proc polling).
-     */
-    fun isApplicationExitInfoAvailable(): Boolean =
-        android.os.Build.VERSION.SDK_INT >= 30
 
     fun readInternalThermalSensors(): Pair<Float?, String?> {
         return try {

@@ -39,14 +39,6 @@ class RpcServiceWorkerTest {
     }
 
     @Test
-    fun `isOomKillExitCode detects 137`() {
-        assertTrue(HardwareProbe.isOomKillExitCode(137))
-        assertFalse(HardwareProbe.isOomKillExitCode(0))
-        assertFalse(HardwareProbe.isOomKillExitCode(143))
-        assertFalse(HardwareProbe.isOomKillExitCode(1))
-    }
-
-    @Test
     fun `evaluateLowMemory flags true when ActivityManager reports lowMemory`() {
         assertTrue(HardwareProbe.evaluateLowMemory(true, 4000L, 8192L))
     }
@@ -62,11 +54,6 @@ class RpcServiceWorkerTest {
     }
 
     @Test
-    fun `safeCurrentPid returns positive pid`() {
-        assertTrue(HardwareProbe.safeCurrentPid() > 0)
-    }
-
-    @Test
     fun `exit-137 latch sets and clears`() {
         RpcService.clearOomKillLatch()
         assertFalse(RpcService.isOomKillLatched())
@@ -74,12 +61,6 @@ class RpcServiceWorkerTest {
         assertTrue(RpcService.isOomKillLatched())
         RpcService.clearOomKillLatch()
         assertFalse(RpcService.isOomKillLatched())
-    }
-
-    @Test
-    fun `isApplicationExitInfoAvailable matches api level`() {
-        // On the test JVM (not Android), SDK_INT is 0, so expect false.
-        assertFalse(HardwareProbe.isApplicationExitInfoAvailable())
     }
 
     @Test
