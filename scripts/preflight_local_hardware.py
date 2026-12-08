@@ -3,7 +3,7 @@
 scripts/preflight_local_hardware.py
 Silica Cluster — Real Local Hardware Pre-Flight Readiness Validator.
 
-Verifies that a live Master Coordinator (Rust `clusterd` or Node `server.ts`) is:
+Verifies that a live Master Coordinator (Rust `clusterd`) is:
 1. Healthy on `/health` and serving the v11 handshake beacon on `/api/cluster/beacon`
 2. Running with real host hardware telemetry (NOT synthetic simulation mode)
 3. Enumerating local GPUs (NVIDIA CUDA / Vulkan dGPU + iGPU) and safe RAM caps
