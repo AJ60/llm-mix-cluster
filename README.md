@@ -13,7 +13,7 @@ ClusterLab is a decentralized local AI cluster console. It coordinates distribut
 
 ```bash
 npm install
-npm run dev            # legacy Express bridge (tsx server.ts)
+npm run dev            # builds client + runs clusterd (Rust master, port 3000)
 npm run dev:clusterd   # build client, then run clusterd on port 3000
 npm run lint           # tsc --noEmit
 npm test               # tsx --test over the listed test files

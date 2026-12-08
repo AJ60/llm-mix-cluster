@@ -8,7 +8,7 @@ Five work areas, each with its own verification gate:
 - **Python E2E**: `tests/` (namespace/QEMU multi-VM cluster verification).
 
 ## Commands (source of truth: package.json, ci.yml)
-- `npm install`; `npm run dev` → legacy Express bridge (`tsx server.ts`); `npm run dev:clusterd` → builds client then runs `clusterd` (Rust master, port 3000)
+- `npm install`; `npm run dev` → builds client then runs `clusterd` (Rust master, port 3000); `npm run dev:clusterd` → same (alias)
 - `npm run lint` → `tsc --noEmit`; `npm test` → `tsx --test` over 15 explicit test files (80 tests). Focused run: `npx tsx --test src/__tests__/clusterdApi.test.ts`.
 - `npm run build` → client only (`tsc -b && vite build`); Rust embeds `dist/` at compile time
 - `npm run silica` → `tsx bin/silica.ts` CLI (`serve|run|status|cache|test`)

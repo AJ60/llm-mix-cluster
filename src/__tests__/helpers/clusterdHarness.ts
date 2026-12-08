@@ -33,7 +33,6 @@ function freePort(): Promise<number> {
 export interface StartClusterdOptions {
   cwd?: string;
   keepCwd?: boolean;
-  forceBridge?: boolean;
 }
 
 export interface RustSourceStamp {
@@ -121,20 +120,16 @@ export async function startClusterd(
   extraEnv: Record<string, string> = {},
   opts: StartClusterdOptions = {},
 ): Promise<ClusterdHarness> {
-  const binary = opts.forceBridge ? undefined : resolveClusterdBinary(root);
-  const tsxCli = path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-  const serverEntry = path.join(root, 'server.ts');
-  if (!binary && (!fs.existsSync(tsxCli) || !fs.existsSync(serverEntry))) {
+  const binary = resolveClusterdBinary(root);
+  if (!binary) {
     throw new Error('clusterd not built; run `cd silica-core && cargo build`');
   }
   const port = await freePort();
   const cwd = opts.cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), 'silica-clusterd-test-'));
   fs.mkdirSync(cwd, { recursive: true });
   const keepCwd = opts.keepCwd ?? Boolean(opts.cwd);
-  const spawnCmd = binary ?? process.execPath;
-  const spawnArgs = binary
-    ? ['--port', String(port), '--bind', '127.0.0.1']
-    : [tsxCli, serverEntry, '--port', String(port), '--bind', '127.0.0.1'];
+  const spawnCmd = binary;
+  const spawnArgs = ['--port', String(port), '--bind', '127.0.0.1'];
   const child: ChildProcess = spawn(spawnCmd, spawnArgs, {
     cwd,
     env: {
