@@ -778,17 +778,13 @@ fun SilicaCommandScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
-                                text = "RAM-Boost (${tel.ramBoostTier})",
+                                text = "OEM RAM Boost (${tel.ramBoostTier})",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
                                 text = if (tel.swapTotalMb >= 512L) {
-                                    if (tel.ramBoostEnabled && tel.ramBoostBonusMb > 0L) {
-                                        "+${tel.ramBoostBonusMb} MB extended swap active (${tel.swapFreeMb} MB free)"
-                                    } else {
-                                        "${tel.swapFreeMb} / ${tel.swapTotalMb} MB swap available"
-                                    }
+                                    "${tel.swapFreeMb} / ${tel.swapTotalMb} MB swap available — telemetry only, never counted toward the safe cap"
                                 } else {
                                     "No Extended RAM / Swap detected on device"
                                 },

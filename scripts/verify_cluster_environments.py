@@ -4,7 +4,7 @@ scripts/verify_cluster_environments.py
 Silica Cluster — Live Multi-VM / Isolated-Namespace End-to-End Verification Suite.
 
 Compatible with both the canonical Rust `clusterd` engine (`silica-core`) and the Node
-reference server (`server.ts`). Spawns real OS-isolated virtual nodes using Linux namespaces
+canonical Rust `clusterd`. Spawns real OS-isolated virtual nodes using Linux namespaces
 (`unshare --uts --ipc --pid --fork`) or isolated subprocesses with distinct per-node virtual IPs
 (`127.0.10.2`..`127.0.10.5`, `127.0.10.9`), live TCP 32-byte keyed GGUF/RPC v11 handshakes,
 and a live OpenAI-compatible upstream VM server.
@@ -269,7 +269,7 @@ def build_synthetic_gguf(arch: str, name: str, blocks: int, experts: int, pad_by
 
 
 def activate_model_compat(base_url: str, gguf_path: str):
-    """Activates a GGUF file path on both `server.ts` and canonical Rust `clusterd`."""
+    """Activates a GGUF file path on the canonical Rust `clusterd`."""
     return http_json(
         base_url,
         "/api/models/activate",
@@ -372,7 +372,7 @@ def run_suite(base_url: str, hold_seconds: float):
     master_proc: subprocess.Popen | None = None
     tmp_dir = tempfile.mkdtemp(prefix="silica-vm-gguf-")
 
-    # Synthetic GGUF v3 files for Stage 3/4/5/9 so both canonical Rust clusterd and server.ts work
+    # Synthetic GGUF v3 files for Stage 3/4/5/9 so canonical Rust clusterd works
     moe_30b_gguf = os.path.join(tmp_dir, "moe-30b-q4_k_m.gguf")
     small_15b_gguf = os.path.join(tmp_dir, "small-1.5b-q8_0.gguf")
     with open(moe_30b_gguf, "wb") as f:

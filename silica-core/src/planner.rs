@@ -124,6 +124,8 @@ pub struct LiveNodeInput {
     #[serde(default)]
     pub local_gpus: Vec<crate::hardware::LocalGpuDevice>,
     #[serde(default)]
+    pub hardware_warnings: Vec<String>,
+    #[serde(default)]
     pub swap_total_mb: f64,
     #[serde(default)]
     pub swap_free_mb: f64,
@@ -145,6 +147,9 @@ pub struct LiveNodeInput {
     pub control_port: Option<u16>,
     #[serde(default)]
     pub load_state: Option<WorkerLoadState>,
+    /// Worker-reported Android physical-RAM ceiling percent (clamped 25..=50 by the registry).
+    #[serde(default)]
+    pub safe_ram_percent_override: Option<u32>,
 }
 
 fn serialize_manual_tensor_split<S>(
@@ -349,6 +354,10 @@ pub struct PlannedNodeAllocation {
     pub safe_cap_mb: f64,
     pub vram_safe_mb: f64,
     pub alloc_mb: f64,
+    /// KV cache (MB) owned by this node's assigned layers at effective_context.
+    /// Charged per-layer to the owning node; must never exceed the node's fast-tier pool,
+    /// even when layer weights are streamed via mmap.
+    pub kv_cache_mb: f64,
     pub layer_start: Option<u32>,
     pub layer_end: Option<u32>,
     pub layer_count: u32,
@@ -361,6 +370,7 @@ pub struct PlannedNodeAllocation {
     pub handoff_count: u32,
     pub estimated_handoff_ms: f64,
     pub native_rpc_ready: bool,
+    /// Telemetry only: OEM RAM Boost/zram never contributes to `safe_cap_mb` or `vram_safe_mb`.
     #[serde(default)]
     pub ram_boost_mb: f64,
     #[serde(default)]
@@ -417,6 +427,7 @@ pub struct TierAllocation {
     pub alloc_mb: f64,
     pub safe_cap_mb: f64,
     pub tensor_split_pct: f64,
+    /// Telemetry only: reported for display, never added to any memory cap.
     pub ram_boost_mb: f64,
 }
 
@@ -522,17 +533,33 @@ pub fn validate_plan_invariants(
                     node.node_id, node.alloc_mb, cap
                 ));
             }
+            // KV cache is per-layer and charged to the owning node; it must never
+            // over-commit the node's fast-tier pool, even when weights stream via mmap.
+            if node.kv_cache_mb > cap + 1.0 {
+                errors.push(format!(
+                    "Worker {} KV cache exceeds fast-tier pool ({:.1} MB > {:.1} MB)",
+                    node.node_id, node.kv_cache_mb, cap
+                ));
+            }
             if let Some(ref ep) = node.rpc_addr {
                 if !active_endpoints.insert(ep.clone()) {
                     errors.push(format!("Duplicate active worker RPC endpoint {}", ep));
                 }
             }
-        } else if plan.fits_safely {
+        } else {
             let cap = node.safe_cap_mb + node.vram_safe_mb;
-            if node.alloc_mb > cap + 1.0 {
+            if plan.fits_safely && node.alloc_mb > cap + 1.0 {
                 errors.push(format!(
                     "Master {} exceeds safe cap ({:.1} MB > {:.1} MB)",
                     node.node_id, node.alloc_mb, cap
+                ));
+            }
+            // KV cache is per-layer and charged to the owning node; it must never
+            // over-commit the node's fast-tier pool, even when weights stream via mmap.
+            if node.kv_cache_mb > cap + 1.0 {
+                errors.push(format!(
+                    "Master {} KV cache exceeds fast-tier pool ({:.1} MB > {:.1} MB)",
+                    node.node_id, node.kv_cache_mb, cap
                 ));
             }
         }
@@ -571,9 +598,79 @@ pub fn validate_plan_invariants(
     }
 }
 
+/// Physical-RAM policy bounds shared by the planner, the Rust worker spawn gate and the
+/// Android worker's `SILICA_SAFE_CAP_MB` spawn gate (`DynamicLoadBalancer.androidSpawnSafeCapMb`).
+pub const SAFE_RAM_PERCENT_MIN: u32 = 25;
+pub const SAFE_RAM_PERCENT_MAX: u32 = 50;
+pub const SAFE_RAM_PERCENT_DEFAULT: u32 = 45;
+
+pub fn clamp_safe_ram_percent(percent: u32) -> u32 {
+    percent.clamp(SAFE_RAM_PERCENT_MIN, SAFE_RAM_PERCENT_MAX)
+}
+
+/// Android: (<= pct% of physical MemTotal) AND (<= 80% MemAvailable minus a small OS reserve).
+/// zram/RAM-Boost is deliberately excluded: a resident shard must fit in physical RAM.
+pub fn android_safe_ram_cap_mb(
+    total_ram_mb: f64,
+    available_ram_mb: f64,
+    safe_ram_percent: u32,
+) -> f64 {
+    let pct = clamp_safe_ram_percent(safe_ram_percent) as f64;
+    let reserve = 256.0_f64.min(available_ram_mb * 0.15);
+    let avail_cap = (available_ram_mb * 0.80 - reserve).max(0.0);
+    let total_cap = (total_ram_mb * pct / 100.0).max(0.0);
+    avail_cap.min(total_cap)
+}
+
+/// Desktop/edge: OS headroom (85% of available or total minus an 18% / 768 MB reserve).
+pub fn desktop_safe_ram_cap_mb(os: NodeOs, total_ram_mb: f64, available_ram_mb: f64) -> f64 {
+    match os {
+        NodeOs::Windows => {
+            let reserve = (total_ram_mb * 0.22).max(2048.0);
+            (available_ram_mb - reserve * 0.35)
+                .min((total_ram_mb - reserve).max(0.0))
+                .max(0.0)
+        }
+        _ => {
+            let reserve = (total_ram_mb * 0.18).max(768.0);
+            (available_ram_mb * 0.85)
+                .min((total_ram_mb - reserve).max(0.0))
+                .max(0.0)
+        }
+    }
+}
+
+/// NodeOs-branched safe physical RAM cap: the single policy every spawn gate uses.
+pub fn safe_ram_cap_mb_for_os(
+    os: NodeOs,
+    total_ram_mb: f64,
+    available_ram_mb: f64,
+    safe_ram_percent: u32,
+) -> f64 {
+    match os {
+        NodeOs::Android => android_safe_ram_cap_mb(total_ram_mb, available_ram_mb, safe_ram_percent),
+        _ => desktop_safe_ram_cap_mb(os, total_ram_mb, available_ram_mb),
+    }
+}
+
+/// Maps a host probe (`os_name`/`arch`) to the `NodeOs` branch used for the RAM policy.
+pub fn node_os_from_host(os_name: &str, arch: &str) -> NodeOs {
+    match os_name.to_ascii_lowercase().as_str() {
+        "android" => NodeOs::Android,
+        "windows" => NodeOs::Windows,
+        "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
+        "webgpu" => NodeOs::WebGPU,
+        // The Linux probe reports `os_name = "linux"` on Android too; trust the target.
+        _ if cfg!(target_os = "android") => NodeOs::Android,
+        _ if arch == "aarch64" || arch == "arm" => NodeOs::EdgeArm,
+        _ => NodeOs::Linux,
+    }
+}
+
 /// Evaluates non-root safe physical memory cap:
-/// - Android: strictly <= 50% of physical MemTotal AND <= 80% MemAvailable (ignoring zram).
-/// - Windows/Linux/EdgeARM: respects OS headroom (75% of available or 70% of total minus reserve).
+/// - Android: <= `safe_ram_percent_override` (clamped 25..=50, default 45) of physical MemTotal
+///   AND <= 80% MemAvailable (ignoring zram).
+/// - Windows/Linux/EdgeARM: respects OS headroom (85% of available, total minus reserve).
 pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
     let (thermal_state, scale) = match node.os {
         NodeOs::Android => {
@@ -602,10 +699,12 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
 
     let (raw_ram_cap, raw_vram_cap) = match node.os {
         NodeOs::Android => {
-            let reserve = 256.0_f64.min(node.available_ram_mb * 0.15);
-            let avail_cap = (node.available_ram_mb * 0.80 - reserve).max(0.0);
-            let total_cap = (node.total_ram_mb * 0.50).max(0.0);
-            let phys_cap = avail_cap.min(total_cap);
+            let phys_cap = android_safe_ram_cap_mb(
+                node.total_ram_mb,
+                node.available_ram_mb,
+                node.safe_ram_percent_override
+                    .unwrap_or(SAFE_RAM_PERCENT_DEFAULT),
+            );
             // RAM-Boost/zram is telemetry only: a resident worker shard must fit in
             // physical RAM, otherwise the Android process is LMK-killed mid-load.
             let vram_cap = if node.vram_free_mb > 0.0 {
@@ -618,10 +717,8 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Windows => {
-            let reserve = (node.total_ram_mb * 0.22).max(2048.0);
-            let ram_cap = (node.available_ram_mb - reserve * 0.35)
-                .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0);
+            let ram_cap =
+                desktop_safe_ram_cap_mb(NodeOs::Windows, node.total_ram_mb, node.available_ram_mb);
             // Windows WDDM VRAM cliff protection: reserve 12% or 512MB minimum on Windows GPUs.
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.12).max(512.0);
@@ -632,10 +729,7 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Linux | NodeOs::EdgeArm | NodeOs::WebGPU => {
-            let reserve = (node.total_ram_mb * 0.18).max(768.0);
-            let ram_cap = (node.available_ram_mb * 0.85)
-                .min((node.total_ram_mb - reserve).max(0.0))
-                .max(0.0);
+            let ram_cap = desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, node.available_ram_mb);
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
                 (node.vram_free_mb - vram_reserve).max(0.0)
@@ -1055,6 +1149,7 @@ pub fn compute_cluster_plan(
             safe_cap_mb: *safe_cap_mb,
             vram_safe_mb: *vram_safe_mb,
             alloc_mb: 0.0,
+            kv_cache_mb: 0.0,
             layer_start: None,
             layer_end: None,
             layer_count: 0,
@@ -1366,9 +1461,11 @@ pub fn compute_cluster_plan(
         if let (Some(start), Some(end)) = (allocations[idx].layer_start, allocations[idx].layer_end)
         {
             let mut layer_mb = 0.0f64;
+            let mut kv_mb = 0.0f64;
             for l_idx in start..=end {
                 if let Some(prof) = profiles.get(l_idx as usize) {
                     layer_mb += prof.total_weight_mb + prof.kv_cache_mb;
+                    kv_mb += prof.kv_cache_mb;
                 }
             }
             let master_pinned = if idx == master_idx {
@@ -1377,6 +1474,7 @@ pub fn compute_cluster_plan(
                 0.0
             };
             allocations[idx].alloc_mb = layer_mb + master_pinned;
+            allocations[idx].kv_cache_mb = kv_mb;
         }
     }
 
@@ -2231,6 +2329,9 @@ pub fn compute_cluster_plan(
     let master_overflow_mb: f64 = (allocations[master_idx].alloc_mb
         - (allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb))
         .max(0.0);
+    // alloc_mb already includes each node's KV cache (weight + kv + pinned), so the
+    // overflow above already accounts for KV. Per-node kv_cache_mb invariant checks
+    // (below) remain the enforcement for KV ownership.
     let overflow_mb = (master_overflow_mb + worker_overflow_mb)
         .max((total_model_need_mb - total_safe_pool_mb).max(0.0));
     let mut fits_safely = !used_fallback_counts && overflow_mb <= 1.0;
@@ -3165,7 +3266,7 @@ mod tests {
 
         let plan = compute_cluster_plan(
             &card,
-            &[master, samsung, redmi],
+            &[master.clone(), samsung.clone(), redmi.clone()],
             &ModelLoadConfig {
                 gpu_assist: true,
                 ..Default::default()
@@ -3225,7 +3326,42 @@ mod tests {
 
         let samsung_alloc = plan.nodes.iter().find(|n| n.node_id == "samsung").unwrap();
         assert!(!samsung_alloc.pruned);
+        // RAM-Boost/zram stays telemetry: it must never inflate the physical memory caps.
         assert!(samsung_alloc.ram_boost_mb >= 1499.0);
+        assert!(
+            samsung_alloc.safe_cap_mb <= 7299.0 * 0.50 + 0.5,
+            "Android safe cap {} must stay within the 50% physical ceiling",
+            samsung_alloc.safe_cap_mb
+        );
+        let mut samsung_unboosted = samsung.clone();
+        samsung_unboosted.ram_boost_enabled = false;
+        samsung_unboosted.ram_boost_bonus_mb = 0.0;
+        let plan_unboosted = compute_cluster_plan(
+            &card,
+            &[master.clone(), samsung_unboosted, redmi.clone()],
+            &ModelLoadConfig {
+                gpu_assist: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let samsung_unboosted_alloc = plan_unboosted
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "samsung")
+            .unwrap();
+        assert_eq!(
+            samsung_unboosted_alloc.ram_boost_mb, 0.0,
+            "disabled boost must report no bonus"
+        );
+        assert_eq!(
+            samsung_alloc.safe_cap_mb, samsung_unboosted_alloc.safe_cap_mb,
+            "RAM-Boost must not change the RAM safe cap"
+        );
+        assert_eq!(
+            samsung_alloc.vram_safe_mb, samsung_unboosted_alloc.vram_safe_mb,
+            "RAM-Boost must not change the VRAM safe cap"
+        );
     }
 
     #[test]
@@ -3481,7 +3617,16 @@ mod tests {
         let mut high_avail = android_worker("high-avail", 6000.0, LinkTransport::UsbC, 2.0, 30.0);
         high_avail.available_ram_mb = 5800.0;
         let (ram_cap2, _, _) = compute_safe_caps(&high_avail);
-        assert!((ram_cap2 - 3000.0).abs() < 1e-6);
+        // Default ceiling is 45% of physical MemTotal.
+        assert!((ram_cap2 - 2700.0).abs() < 1e-6);
+
+        // The worker-reported override is clamped to 25..=50, never trusted raw.
+        high_avail.safe_ram_percent_override = Some(50);
+        assert!((compute_safe_caps(&high_avail).0 - 3000.0).abs() < 1e-6);
+        high_avail.safe_ram_percent_override = Some(95);
+        assert!((compute_safe_caps(&high_avail).0 - 3000.0).abs() < 1e-6);
+        high_avail.safe_ram_percent_override = Some(20);
+        assert!((compute_safe_caps(&high_avail).0 - 1500.0).abs() < 1e-6);
     }
 
     #[test]
@@ -3617,5 +3762,55 @@ mod tests {
         assert!(!plan.plan_explanation.is_empty());
         assert!(plan.plan_explanation.contains("Safe pool"));
         assert!(plan.plan_explanation.contains("effective context"));
+    }
+
+    #[test]
+    fn per_layer_kv_cache_never_over_commits_node_fast_tier_pool() {
+        // KV cache is per-layer and charged to the node that owns the layer. Even when the
+        // whole model does not fit (weights streamed via mmap), no node's KV ownership may
+        // exceed its fast-tier pool.
+        for (layers, layer_mb, ram, vram) in [
+            (48u32, 800.0f64, 8192.0f64, 2048.0f64),
+            (24, 200.0, 16384.0, 8192.0),
+            (36, 300.0, 16384.0, 4096.0),
+        ] {
+            let card = sample_card(layers, layer_mb, ModelArchMode::Dense, None);
+            let nodes = vec![master_node(ram, vram)];
+            let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+            for n in &plan.nodes {
+                let cap = n.safe_cap_mb + n.vram_safe_mb;
+                assert!(
+                    n.kv_cache_mb <= cap + 1e-6,
+                    "{} KV {:.1} MB over-commits fast-tier pool {:.1} MB",
+                    n.node_id,
+                    n.kv_cache_mb,
+                    cap
+                );
+                // kv_cache_mb must be populated (not left at zero) for assigned layers.
+                if n.layer_count > 0 {
+                    assert!(n.kv_cache_mb > 0.0, "{} has layers but zero KV", n.node_id);
+                }
+            }
+            // Worker nodes too, when present.
+            let card = sample_card(24, 200.0, ModelArchMode::Dense, None);
+            let nodes = vec![
+                master_node(16384.0, 8192.0),
+                android_worker("w", 4800.0, LinkTransport::UsbC, 1.2, 32.0),
+            ];
+            let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+            for n in &plan.nodes {
+                if n.pruned {
+                    continue;
+                }
+                let cap = n.safe_cap_mb + n.vram_safe_mb;
+                assert!(
+                    n.kv_cache_mb <= cap + 1e-6,
+                    "{} KV {:.1} MB over-commits fast-tier pool {:.1} MB",
+                    n.node_id,
+                    n.kv_cache_mb,
+                    cap
+                );
+            }
+        }
     }
 }

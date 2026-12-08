@@ -29,7 +29,7 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
    ```
 4. **Start the coordinator on port `3000`**:
    ```bash
-   npm run dev        # development (tsx server.ts)
+       npm run dev        # development (builds client + clusterd)
    # or production:
    npm run start      # node dist/server.js
    ```

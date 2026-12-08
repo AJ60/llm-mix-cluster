@@ -33,6 +33,8 @@ pub struct HostHardwareSnapshot {
     pub gpu_name: Option<String>,
     #[serde(default)]
     pub local_gpus: Vec<LocalGpuDevice>,
+    #[serde(default)]
+    pub hardware_warnings: Vec<String>,
     pub cpu_cores: u32,
     pub big_cores: u32,
     pub cpu_temp_c: f64,
@@ -234,6 +236,7 @@ pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
             vram_free_mb: 0.0,
             gpu_name: None,
             local_gpus: Vec::new(),
+            hardware_warnings: Vec::new(),
             cpu_cores: cores,
             big_cores: (cores / 2).max(2),
             cpu_temp_c: 45.0,

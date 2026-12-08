@@ -156,7 +156,7 @@ export function App() {
   const [activeModel, setActiveModel] = useState<GgufModelPreset>(GGUF_MODEL_PRESETS[0]);
   const [availableModels, setAvailableModels] = useState<GgufModelPreset[]>(GGUF_MODEL_PRESETS);
   const [tuningConfig, setTuningConfig] = useState<BackendTuningConfig>(() =>
-    createDefaultBackendTuningConfig(GGUF_MODEL_PRESETS[0])
+    createDefaultBackendTuningConfig(GGUF_MODEL_PRESETS[0], settings.engine.defaultGpuAssist)
   );
   const [liveHardware, setLiveHardware] = useState<LiveHardwareProbe | undefined>(undefined);
   const [engineStatus, setEngineStatus] = useState<EngineRuntimeStatus>({
@@ -779,7 +779,7 @@ export function App() {
         return { ok: false, message };
       }
       const nextCfg: BackendTuningConfig = {
-        ...createDefaultBackendTuningConfig(model),
+        ...createDefaultBackendTuningConfig(model, settings.engine.defaultGpuAssist),
         mmprojPath: model.mmprojPath ?? '',
       };
       try {
@@ -869,7 +869,7 @@ export function App() {
 
   const handleResetDefaults = useCallback(() => {
     setTuningConfig({
-      ...createDefaultBackendTuningConfig(activeModel),
+      ...createDefaultBackendTuningConfig(activeModel, settings.engine.defaultGpuAssist),
       mmprojPath: activeModel.mmprojPath ?? '',
     });
     markConfigDirty(true);

@@ -14,6 +14,7 @@ data class LoadBalanceInput(
     val availableRamMb: Long = 4096L,
     val totalRamMb: Long = 8192L,
     val lastTrimLevel: Int = 0,
+    val isLowMemory: Boolean = false,
     val batteryPercent: Int = 100,
     val isPluggedIn: Boolean = true,
     val totalCores: Int = 8,
@@ -76,6 +77,72 @@ object DynamicLoadBalancer {
     const val PRE_CEILING_SOFT_TAPER_C = 37.5f
     const val PRE_CEILING_GUARD_C = 38.8f
     const val RELOAD_COOLDOWN_MS = 15_000L
+
+    /** RAM-pressure tier boundaries shared by the shedding logic and the OS reserve floor. */
+    const val RAM_CRITICAL_TIER_MB = 400L
+    const val RAM_TIGHT_TIER_MB = 900L
+    const val RAM_MODERATE_TIER_MB = 1800L
+    const val RAM_RECOVERY_TIER_MB = 1000L
+    const val RAM_4GB_CLASS_MB = 4096L
+    const val RAM_8GB_CLASS_MB = 8192L
+
+    /** Shared physical-RAM ceiling bounds; mirrors silica-core's SAFE_RAM_PERCENT_* constants. */
+    const val SAFE_RAM_PERCENT_MIN = 25
+    const val SAFE_RAM_PERCENT_MAX = 50
+    const val SAFE_RAM_PERCENT_DEFAULT = 45
+
+    /** The one clamp for a physical-RAM ceiling percent: 25..50 inclusive. */
+    fun clampSafeRamPercent(percent: Int): Int =
+        percent.coerceIn(SAFE_RAM_PERCENT_MIN, SAFE_RAM_PERCENT_MAX)
+
+    /**
+     * Resolves a stored/telemetry override: an in-band value wins, otherwise the shared
+     * 45% default. Used by register, worker-control and master-reconcile fallbacks.
+     */
+    fun effectiveSafeRamPercent(override: Int): Int =
+        if (override in SAFE_RAM_PERCENT_MIN..SAFE_RAM_PERCENT_MAX) override
+        else SAFE_RAM_PERCENT_DEFAULT
+
+    /**
+     * Tier-aware OS reserve floor, ramped across the 6-8 GB class instead of a flat 900 MB.
+     *
+     * A flat 900 MB was ~16.4% of a 5.5 GB MemTotal, only ~12.3% of a 7.3 GB 8 GB-class one and
+     * ~10.8% of a 3.7 GB 4 GB-class device: the lower half of the band lost up to ~330 MB of
+     * usable cap for a reserve ratio no other class pays. Measured on an 8 GB-class device
+     * (MemTotal ~7.3 GB, 1700 MB available) the flat floor advertises 640 MB instead of 1040 MB,
+     * yet the shard still lands in a shed tier because those tiers trigger on availability
+     * ratios (0.14 / 0.24 of MemTotal = ~1.0-1.75 GB here), which a sub-1.8 GB reserve cannot
+     * clear. The ramp holds the floor at ~10-11% of physical RAM (the 4 GB class already runs at
+     * 10.8%: 400 MB of ~3.7 GB) from 400 MB up to 900 MB, and removes the 400 -> 900 MB jump a
+     * 4097 MB probe used to cause. Larger devices keep the 1000 MB recovery floor.
+     */
+    fun tierAwareOsReserveMb(totalRamMb: Long): Long = when {
+        totalRamMb <= RAM_4GB_CLASS_MB -> RAM_CRITICAL_TIER_MB
+        totalRamMb <= RAM_8GB_CLASS_MB -> {
+            val span = RAM_8GB_CLASS_MB - RAM_4GB_CLASS_MB
+            val ramp = (totalRamMb - RAM_4GB_CLASS_MB) *
+                (RAM_TIGHT_TIER_MB - RAM_CRITICAL_TIER_MB) / span
+            RAM_CRITICAL_TIER_MB + ramp
+        }
+        else -> RAM_RECOVERY_TIER_MB
+    }
+
+    /**
+     * Android physical-RAM spawn gate for `SILICA_SAFE_CAP_MB`, mirroring silica-core's
+     * `android_safe_ram_cap_mb`: <= pct% of physical MemTotal (25..50, default 45) and
+     * <= 80% MemAvailable minus a 256 MB OS reserve. zram/RAM-Boost never participates.
+     */
+    fun androidSpawnSafeCapMb(
+        totalRamMb: Long,
+        availableRamMb: Long,
+        requestedMb: Long,
+        safeRamPercent: Int
+    ): Long {
+        val pct = clampSafeRamPercent(safeRamPercent)
+        val totalCap = (totalRamMb.coerceAtLeast(1024L) * pct) / 100L
+        val availCap = max(256L, (availableRamMb.coerceAtLeast(256L) * 80L) / 100L - 256L)
+        return minOf(requestedMb, totalCap, availCap).coerceAtLeast(256L)
+    }
 
     fun parseThermalStatusSeverity(label: String): Int {
         val norm = label.trim().uppercase()
@@ -221,7 +288,7 @@ object DynamicLoadBalancer {
         }
 
         // Live Available RAM & onTrimMemory pressure evaluation
-        val osReserveMb = (safeAvailRamMb / 10L).coerceIn(128L, 256L)
+        val osReserveMb = tierAwareOsReserveMb(safeTotalRamMb)
         val availHeadroomMb = max(256L, safeAvailRamMb - osReserveMb)
         val availRatio = safeAvailRamMb.toFloat() / safeTotalRamMb.toFloat()
 
@@ -235,7 +302,7 @@ object DynamicLoadBalancer {
         var ramReason = ""
 
         when {
-            safeAvailRamMb < 400L || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+            safeAvailRamMb < RAM_CRITICAL_TIER_MB || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || input.isLowMemory -> {
                 ramMaxThreads = 1
                 ramMaxCtx = 512
                 ramLoadScale = 0.0f
@@ -245,7 +312,7 @@ object DynamicLoadBalancer {
                 ramRamPct = 25
                 ramReason = "Critical RAM pressure (avail=${safeAvailRamMb}MB, trim=${input.lastTrimLevel}) -> 512 ctx, shed layers"
             }
-            safeAvailRamMb < 900L || availRatio < 0.14f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+            safeAvailRamMb < RAM_TIGHT_TIER_MB || availRatio < 0.14f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                 ramMaxThreads = 2
                 ramMaxCtx = 1024
                 ramLoadScale = 0.50f
@@ -254,7 +321,7 @@ object DynamicLoadBalancer {
                 ramRamPct = 35
                 ramReason = "Tight available RAM (${safeAvailRamMb}MB / ${safeTotalRamMb}MB) -> capping to 2 threads, 1024 ctx"
             }
-            (safeAvailRamMb < 1800L && availRatio < 0.35f) || availRatio < 0.24f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+            (safeAvailRamMb < RAM_MODERATE_TIER_MB && availRatio < 0.35f) || availRatio < 0.24f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
                 ramMaxThreads = min(boostedThreads, 4)
                 ramMaxCtx = if (safeAvailRamMb >= 1650L && availRatio >= 0.22f) min(fullContext, 3072) else 2048
                 ramLoadScale = 0.80f
@@ -295,10 +362,10 @@ object DynamicLoadBalancer {
         }
 
         var boundedRamPct = min(thermalRamPct, ramRamPct)
-        if (input.safeRamPercentOverride in 25..95) {
+        if (input.safeRamPercentOverride in SAFE_RAM_PERCENT_MIN..SAFE_RAM_PERCENT_MAX) {
             boundedRamPct = min(boundedRamPct, input.safeRamPercentOverride)
         }
-        boundedRamPct = boundedRamPct.coerceIn(25, 95)
+        boundedRamPct = clampSafeRamPercent(boundedRamPct)
 
         val maxPhysicalCapMb = max(256L, safeTotalRamMb - osReserveMb)
         val scaledAvailMb = if (finalLoadScale <= 0.0f) {

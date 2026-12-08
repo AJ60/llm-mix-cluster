@@ -238,8 +238,13 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
         available_ram_mb,
         vram_total_mb,
         vram_free_mb,
-        gpu_name,
+        gpu_name: gpu_name.clone(),
         local_gpus,
+        hardware_warnings: if gpu_name.is_none() {
+            vec!["No GPU devices enumerated; running CPU-only path".to_string()]
+        } else {
+            Vec::new()
+        },
         cpu_cores,
         big_cores: (cpu_cores / 2).max(2),
         cpu_temp_c,

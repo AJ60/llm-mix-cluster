@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.service.DynamicLoadBalancer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -23,7 +24,7 @@ data class SilicaEngineConfig(
     val localGgufUri: String = "",
     val localGgufName: String = "",
     val threadCountOverride: Int = 0, // 0 = auto-calibrated big cores
-    val safeRamPercent: Int = 50, // bounded 25..70% for physical RAM ceiling
+    val safeRamPercent: Int = DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT, // bounded 25..50%
     val contextLength: Int = 4096,
     val kvCacheQuant: String = "Q8_0", // "F16" | "Q8_0" | "Q4_0"
     val usbBridgeOnly: Boolean = true,
@@ -80,7 +81,9 @@ class SilicaPreferencesRepository(private val context: Context) {
             localGgufUri = prefs[Keys.LOCAL_GGUF_URI] ?: "",
             localGgufName = prefs[Keys.LOCAL_GGUF_NAME] ?: "",
             threadCountOverride = prefs[Keys.THREAD_OVERRIDE] ?: 0,
-            safeRamPercent = (prefs[Keys.SAFE_RAM_PERCENT] ?: 45).coerceIn(25, 50),
+            safeRamPercent = DynamicLoadBalancer.clampSafeRamPercent(
+                prefs[Keys.SAFE_RAM_PERCENT] ?: DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT
+            ),
             contextLength = prefs[Keys.CONTEXT_LENGTH] ?: 4096,
             kvCacheQuant = prefs[Keys.KV_CACHE_QUANT] ?: "Q8_0",
             usbBridgeOnly = prefs[Keys.USB_BRIDGE_ONLY] ?: true,
@@ -111,7 +114,9 @@ class SilicaPreferencesRepository(private val context: Context) {
                 localGgufUri = prefs[Keys.LOCAL_GGUF_URI] ?: "",
                 localGgufName = prefs[Keys.LOCAL_GGUF_NAME] ?: "",
                 threadCountOverride = prefs[Keys.THREAD_OVERRIDE] ?: 0,
-                safeRamPercent = (prefs[Keys.SAFE_RAM_PERCENT] ?: 45).coerceIn(25, 50),
+                safeRamPercent = DynamicLoadBalancer.clampSafeRamPercent(
+                    prefs[Keys.SAFE_RAM_PERCENT] ?: DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT
+                ),
                 contextLength = prefs[Keys.CONTEXT_LENGTH] ?: 4096,
                 kvCacheQuant = prefs[Keys.KV_CACHE_QUANT] ?: "Q8_0",
                 usbBridgeOnly = prefs[Keys.USB_BRIDGE_ONLY] ?: true,
@@ -138,7 +143,8 @@ class SilicaPreferencesRepository(private val context: Context) {
             prefs[Keys.LOCAL_GGUF_URI] = next.localGgufUri
             prefs[Keys.LOCAL_GGUF_NAME] = next.localGgufName
             prefs[Keys.THREAD_OVERRIDE] = next.threadCountOverride.coerceAtLeast(0)
-            prefs[Keys.SAFE_RAM_PERCENT] = next.safeRamPercent.coerceIn(25, 50)
+            prefs[Keys.SAFE_RAM_PERCENT] =
+                DynamicLoadBalancer.clampSafeRamPercent(next.safeRamPercent)
             prefs[Keys.CONTEXT_LENGTH] = next.contextLength
             prefs[Keys.KV_CACHE_QUANT] = next.kvCacheQuant
             prefs[Keys.USB_BRIDGE_ONLY] = next.usbBridgeOnly

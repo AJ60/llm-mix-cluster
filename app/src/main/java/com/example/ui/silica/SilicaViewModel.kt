@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.example.service.DynamicLoadBalancer
 import com.example.service.TensorCacheStats
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -576,7 +577,7 @@ class SilicaViewModel(
     }
 
     fun setSafeRamPercent(percent: Int) {
-        val clamped = percent.coerceIn(25, 70)
+        val clamped = DynamicLoadBalancer.clampSafeRamPercent(percent)
         viewModelScope.launch {
             val threads = uiState.value.config.threadCountOverride
             repository.updateEngineConfig { it.copy(safeRamPercent = clamped) }

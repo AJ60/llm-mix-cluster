@@ -675,6 +675,7 @@ fn probe_worker_handshake_version(
     };
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TCP connect failed to {}: {}", addr, e))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     stream
@@ -746,6 +747,7 @@ fn open_authenticated_bandwidth_stream(
     let nonce = random_nonce();
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TCP connect failed to {}: {}", addr, e))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = if version == HANDSHAKE_VERSION_V11 {

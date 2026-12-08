@@ -206,7 +206,8 @@ export function classifyNodeAccelerationProfile(node: {
 }
 
 export function createDefaultBackendTuningConfig(
-  model: GgufModelPreset
+  model: GgufModelPreset,
+  defaultGpuAssist: boolean = false
 ): BackendTuningConfig {
   const isNativeTernary = isNativeTernaryQuant(model.quant);
   const rawCtx = model.contextLengthDefault ?? 4096;
@@ -232,7 +233,7 @@ export function createDefaultBackendTuningConfig(
     enableContextShift: true,
     contBatching: true,
     gpuOffloadLayers: null,
-    gpuAssist: false,
+    gpuAssist: defaultGpuAssist,
     manualTensorSplit: '',
     speculativeMode: model.hasNativeMtp ? 'native_mtp' : 'off',
     draftModelPath: '',

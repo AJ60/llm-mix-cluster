@@ -2076,6 +2076,7 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
             }
             gpus
         },
+        hardware_warnings: hw.hardware_warnings.clone(),
         ..Default::default()
     }];
     let mut seen_nodes = std::collections::HashSet::new();
@@ -3560,28 +3561,132 @@ async fn benchmarks_run_handler(
         .get("maxTokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(48);
-    let engine_running = state.engine.status().await.running;
+    let status = state.engine.status().await;
+    let engine_running = status.running;
+    let upstream = status.upstream_url.clone();
+
+    // Real probe: when an engine is live, call /v1/chat/completions with a short
+    // prompt and measure actual token throughput instead of returning a placeholder.
+    let (generated_tokens, prompt_tokens, duration_ms, ttft_ms, mode, measured_live, note) =
+        if let Some(up) = upstream.as_ref() {
+            let target = format!("{}/v1/chat/completions", up.trim_end_matches('/'));
+            let probe_payload = serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+                "max_tokens": max_tokens,
+                "stream": false,
+                "temperature": 0.0
+            });
+            let start = std::time::Instant::now();
+            let res = state
+                .http_client
+                .post(&target)
+                .header("content-type", "application/json")
+                .timeout(std::time::Duration::from_secs(120))
+                .json(&probe_payload)
+                .send()
+                .await;
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                    let gen = body
+                        .get("usage")
+                        .and_then(|u| u.get("completion_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(max_tokens);
+                    let prompt = body
+                        .get("usage")
+                        .and_then(|u| u.get("prompt_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let dur = start.elapsed().as_millis() as u64;
+                    (
+                        gen,
+                        prompt,
+                        dur,
+                        0u64, // TTFT not measurable from a non-streaming response
+                        "live".to_string(),
+                        true,
+                        format!(
+                            "Live probe completed: {} gen tokens in {} ms ({:.1} tok/s)",
+                            gen, dur,
+                            if dur > 0 { gen as f64 * 1000.0 / dur as f64 } else { 0.0 }
+                        ),
+                    )
+                }
+                Ok(resp) => {
+                    // Non-success upstream: fall back to offline record.
+                    (
+                        max_tokens,
+                        0,
+                        0,
+                        0,
+                        "offline".to_string(),
+                        false,
+                        format!("Live probe failed (HTTP {}); unmeasured offline record", resp.status()),
+                    )
+                }
+                Err(e) => (
+                    max_tokens,
+                    0,
+                    0,
+                    0,
+                    "offline".to_string(),
+                    false,
+                    format!("Live probe unreachable: {}; unmeasured offline record", e),
+                ),
+            }
+        } else if engine_running {
+            // Engine flagged running but no upstream URL yet.
+            (
+                max_tokens,
+                0,
+                0,
+                0,
+                "live_pending".to_string(),
+                false,
+                "Engine active; awaiting upstream URL for live probe".to_string(),
+            )
+        } else {
+            (
+                max_tokens,
+                0,
+                0,
+                0,
+                "offline".to_string(),
+                false,
+                "No live inference engine running — unmeasured offline record (not simulated)".to_string(),
+            )
+        };
+
+    let gen_tps = if duration_ms > 0 {
+        generated_tokens as f64 * 1000.0 / duration_ms as f64
+    } else {
+        0.0
+    };
+    let prompt_tps = if duration_ms > 0 && prompt_tokens > 0 {
+        prompt_tokens as f64 * 1000.0 / duration_ms as f64
+    } else {
+        0.0
+    };
+
     let result = serde_json::json!({
         "id": format!("bench-{}", chrono_like_now()),
         "modelId": model,
-        "generatedTokens": max_tokens,
-        "promptTokens": 0,
-        "durationMs": 0,
-        "clusterGenTokPerSec": 0.0,
-        "clusterPromptTokPerSec": 0.0,
-        "ttftMs": 0,
+        "generatedTokens": generated_tokens,
+        "promptTokens": prompt_tokens,
+        "durationMs": duration_ms,
+        "clusterGenTokPerSec": gen_tps,
+        "clusterPromptTokPerSec": prompt_tps,
+        "ttftMs": ttft_ms,
         "speculativeSpeedup": 1.0,
         "speculativeDraftK": 4,
         "speculativeAcceptanceRate": 0.0,
         "activeNodesCount": state.registry.active_verified_workers().await.len() + 1,
-        "mode": if engine_running { "live_pending" } else { "offline" },
-        "measuredLive": false,
+        "mode": mode,
+        "measuredLive": measured_live,
         "isSimulated": false,
-        "note": if engine_running {
-            "Engine active; run /v1/chat/completions benchmark probe for live token throughput"
-        } else {
-            "No live inference engine running — unmeasured offline record (not simulated)"
-        },
+        "note": note,
         "timestamp": chrono_like_now(),
         "nodes": []
     });

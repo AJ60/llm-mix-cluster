@@ -137,6 +137,9 @@ pub struct WorkerRegisterRequest {
     pub control_port: Option<u16>,
     #[serde(alias = "loadState", default)]
     pub load_state: Option<WorkerLoadState>,
+    /// Android physical-RAM ceiling percent chosen on the device; clamped to 25..=50 here.
+    #[serde(alias = "safeRamPercentOverride", default)]
+    pub safe_ram_percent_override: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +448,7 @@ impl WorkerRegistry {
             ggml_rpc_port: if native_rpc_ready { ggml_port } else { None },
             heartbeat_age_s: 0,
             local_gpus: Vec::new(),
+            hardware_warnings: Vec::new(),
             swap_total_mb: req.swap_total_mb.unwrap_or(0.0).max(0.0),
             swap_free_mb: req.swap_free_mb.unwrap_or(0.0).max(0.0),
             ram_boost_bonus_mb: req.ram_boost_bonus_mb.unwrap_or(0.0).max(0.0),
@@ -466,6 +470,9 @@ impl WorkerRegistry {
             ),
             control_port: req.control_port.filter(|&p| p > 0),
             load_state: req.load_state.clone(),
+            safe_ram_percent_override: req
+                .safe_ram_percent_override
+                .map(crate::planner::clamp_safe_ram_percent),
         };
 
         let worker_id = req.id.trim();

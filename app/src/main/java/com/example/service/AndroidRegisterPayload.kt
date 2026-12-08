@@ -66,6 +66,7 @@ internal data class AndroidRegisterPayloadInputs(
     val totalRamMb: Long,
     val availableRamMb: Long,
     val safeCapMb: Long,
+    val safeRamPercentOverride: Int = 45,
     val bigCores: Int,
     val targetThreads: Int,
     val tempC: Double,
@@ -134,6 +135,7 @@ internal data class AndroidRegisterPayloadInputs(
         put("totalRamMb", totalRamMb)
         put("availableRamMb", availableRamMb)
         put("safeCapMb", safeCapMb)
+        put("safeRamPercentOverride", safeRamPercentOverride)
         put("bigCores", bigCores)
         put("targetThreads", targetThreads)
         put("tempC", tempC)

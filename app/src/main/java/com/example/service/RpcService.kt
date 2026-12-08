@@ -820,6 +820,7 @@ data class DeviceTelemetryState(
     val swapTotalMb: Long = 0L,
     val swapFreeMb: Long = 0L,
     val ramBoostBonusMb: Long = 0L,
+    val isLowMemory: Boolean = false,
     val ramBoostEnabled: Boolean = true,
     val ramBoostTier: String = "None",
     val dualGpuCpuEnabled: Boolean = true,
@@ -1061,6 +1062,38 @@ class RpcService : Service(), ComponentCallbacks2 {
         @Volatile
         private var activeService: RpcService? = null
 
+        // Phase 2.6c: exit-137 (OOM kill) latch. When a child process is killed
+        // by the kernel (exit code 137 = 128 + SIGKILL), this latch is set to
+        // prevent immediate respawn and allow memory to be reclaimed.
+        @Volatile
+        private var oomKillLatch: Boolean = false
+
+        @Volatile
+        private var oomKillLatchMs: Long = 0L
+
+        /** Set the exit-137 latch with a cooldown timestamp. */
+        fun setOomKillLatch() {
+            oomKillLatch = true
+            oomKillLatchMs = System.currentTimeMillis()
+        }
+
+        /** Whether the exit-137 latch is currently active (within 30s cooldown). */
+        fun isOomKillLatched(): Boolean {
+            if (!oomKillLatch) return false
+            val elapsed = System.currentTimeMillis() - oomKillLatchMs
+            if (elapsed > 30_000L) {
+                oomKillLatch = false
+                return false
+            }
+            return true
+        }
+
+        /** Clear the exit-137 latch manually. */
+        fun clearOomKillLatch() {
+            oomKillLatch = false
+            oomKillLatchMs = 0L
+        }
+
         /**
          * Bit-exact Kotlin mirror of Rust `clusterd::protocol::compute_cluster_auth_token`.
          * Produces identical 32-byte auth tokens across Windows, Linux, macOS, and Android.
@@ -1196,7 +1229,7 @@ class RpcService : Service(), ComponentCallbacks2 {
         }
 
         fun applyEngineOverrides(threads: Int, safeRamPercent: Int, restartWorkerIfRunning: Boolean = true) {
-            val pct = safeRamPercent.coerceIn(25, 95)
+            val pct = DynamicLoadBalancer.clampSafeRamPercent(safeRamPercent)
             _telemetry.update { state ->
                 val boundedThreads = if (threads > 0) {
                     threads.coerceIn(1, max(1, state.totalCoreCount))
@@ -1205,9 +1238,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
                 val total = if (state.totalRamMb > 0L) state.totalRamMb else 4096L
                 val avail = if (state.availableRamMb > 0L) state.availableRamMb else total
-                val osReserve = min(256L, max(128L, avail / 10L))
+                val osReserve = DynamicLoadBalancer.tierAwareOsReserveMb(total)
                 val maxFree = max(256L, avail - osReserve)
-                val boundedRam = min(maxFree, max(256L, (total * pct) / 100L))
+                val boundedRam = DynamicLoadBalancer.androidSpawnSafeCapMb(total, avail, maxFree, pct)
                 val layers = (boundedRam / 110L).toInt().coerceIn(2, 28)
                 state.copy(
                     threadOverride = if (threads > 0) boundedThreads else 0,
@@ -1245,7 +1278,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         targetThreads = if (state.thermalThrottleThreads > 0) state.thermalThrottleThreads else state.bigCoreCount,
                         contextWindowTokens = state.targetContextTokens,
                         loadAllocationScale = state.loadAllocationScale,
-                        safeRamCapPercent = state.safeRamPercentOverride.takeIf { it in 25..50 } ?: 35,
+                        safeRamCapPercent = DynamicLoadBalancer.effectiveSafeRamPercent(state.safeRamPercentOverride),
                         threadNicePriority = state.threadNicePriority,
                         shouldShedLayers = true,
                         allowGpuOffload = false,
@@ -1331,8 +1364,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                 )
             }
             appendLog(
-                if (enabled) "RAM-Boost (${mem.ramBoostTier}) enabled (+${bonus} MB safe extended pool)"
-                else "RAM-Boost disabled — using strictly physical RAM cap"
+                if (enabled) "OEM RAM Boost (${mem.ramBoostTier}) enabled — telemetry only (zram never raises the safe RAM cap)"
+                else "OEM RAM Boost disabled — using strictly physical RAM cap"
             )
             activeService?.let { svc ->
                 svc.lastPairedMasterHostPort?.let { master ->
@@ -1650,6 +1683,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         availableRamMb = mem.availableMb,
                         totalRamMb = mem.totalMb,
                         lastTrimLevel = current.lastTrimLevel,
+                        isLowMemory = current.isLowMemory,
                         batteryPercent = battery.levelPercent,
                         isPluggedIn = battery.isPlugged,
                         totalCores = cpu.totalCoreCount,
@@ -1782,6 +1816,7 @@ class RpcService : Service(), ComponentCallbacks2 {
     private fun effectiveControlPort(): Int =
         (effectiveRpcPort() + 2000).coerceAtMost(65535)
     private var nativeProcess: Process? = null
+    @Volatile private var nativeProcessPid: Int = 0
     private var serverSocket: ServerSocket? = null
     @Volatile private var controlServerSocket: ServerSocket? = null
     private var lastPairedMasterHostPort: String? = null
@@ -2267,8 +2302,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                     if (bodyText.isNotBlank()) org.json.JSONObject(bodyText) else org.json.JSONObject()
                 }.getOrDefault(org.json.JSONObject())
                 val requestedSafeCapMb = reqJson.optDouble("safeCapMb", Double.NaN)
-                val localMaxSafeCapMb = safeCapMb +
-                    if (curTel.ramBoostEnabled) curTel.ramBoostBonusMb.toDouble() else 0.0
+                // RAM-Boost/zram never raises the allocatable physical cap.
+                val localMaxSafeCapMb = safeCapMb
                 val guardSafeCapMb = if (requestedSafeCapMb.isFinite() && requestedSafeCapMb > 0.0) {
                     minOf(requestedSafeCapMb, localMaxSafeCapMb)
                 } else {
@@ -2597,6 +2632,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 availableRamMb = liveMem.availableMb,
                                 totalRamMb = liveMem.totalMb,
                                 lastTrimLevel = currentSnap.lastTrimLevel,
+                                isLowMemory = currentSnap.isLowMemory,
                                 batteryPercent = liveThermal.levelPercent,
                                 isPluggedIn = liveThermal.isPlugged,
                                 totalCores = currentSnap.totalCoreCount,
@@ -2681,7 +2717,23 @@ class RpcService : Service(), ComponentCallbacks2 {
                         env.remove("OMP_PLACES")
                         env.remove("SILICA_ARM_NEON_FASTPATH")
                         env["SILICA_CLUSTER_SECRET"] = currentSnap.clusterSecret
-                        env["SILICA_SAFE_CAP_MB"] = loadDecision.safeRamCapMb.toString()
+                        // Same NodeOs-branched policy silica-core uses: pct% of physical RAM
+                        // (25..50, default 45) and <= 80% MemAvailable minus 256 MB.
+                        val spawnSafeRamPct =
+                            if (currentSnap.safeRamPercentOverride in
+                                DynamicLoadBalancer.SAFE_RAM_PERCENT_MIN..DynamicLoadBalancer.SAFE_RAM_PERCENT_MAX
+                            ) {
+                                currentSnap.safeRamPercentOverride
+                            } else {
+                                DynamicLoadBalancer.clampSafeRamPercent(loadDecision.safeRamCapPercent)
+                            }
+                        val spawnSafeCapMb = DynamicLoadBalancer.androidSpawnSafeCapMb(
+                            liveMem.totalMb,
+                            liveMem.availableMb,
+                            loadDecision.safeRamCapMb,
+                            spawnSafeRamPct
+                        )
+                        env["SILICA_SAFE_CAP_MB"] = spawnSafeCapMb.toString()
                         env.remove("SILICA_NEON_THREADS")
                         env.putAll(initPlan.processEnv)
 
@@ -2694,14 +2746,17 @@ class RpcService : Service(), ComponentCallbacks2 {
                         val vulkanRuntimeFailureDetected = AtomicBoolean(false)
                         proc = pb.start()
                         nativeProcess = proc
+                        nativeProcessPid = runCatching { proc::class.java.getMethod("pid").invoke(proc) as Int }.getOrDefault(0)
 
                         // Optional dual GPU + CPU RPC worker when device has Vulkan GPU + sufficient RAM/RAM-Boost & thermals
                         runCatching { secondaryCpuProcess?.destroyForcibly() }
                         secondaryCpuProcess = null
                         secondaryCpuGgmlPort = 0
                         secondaryCpuSafeCapMb = 0L
-                        val boostBonus = if (currentSnap.ramBoostEnabled) liveMem.ramBoostBonusMb else 0L
-                        val effectiveTotalPool = liveMem.totalMb + boostBonus
+                        // RAM-Boost/zram is telemetry only: a resident worker shard must fit in
+                        // physical RAM, so zram never inflates the spawn gate or the safe cap.
+                        val effectiveTotalPool = liveMem.totalMb
+                        val boostTelemetryMb = if (currentSnap.ramBoostEnabled) liveMem.ramBoostBonusMb else 0L
                         if (useGpu &&
                             currentSnap.dualGpuCpuEnabled &&
                             BuildConfig.SILICA_GGML_RPC &&
@@ -2717,7 +2772,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             if (cpuCtrlPort != null) {
                                 val cpuGgmlPort = cpuCtrlPort + 1000
                                 val cpuThreads = min(4, max(2, currentSnap.bigCoreCount / 2 + 1))
-                                val cpuCapMb = ((loadDecision.safeRamCapMb + boostBonus) * 35L) / 100L
+                                val cpuCapMb = (spawnSafeCapMb * 35L) / 100L
                                 val cpuCmd = "export LD_LIBRARY_PATH=\"${activeBin.parentFile?.absolutePath ?: nativeDir}:$nativeDir\"; " +
                                     "export XDG_CACHE_HOME=\"${cacheDir.absolutePath}\"; export HOME=\"${cacheDir.absolutePath}\"; " +
                                     "export OMP_NUM_THREADS=$cpuThreads; export GGML_NUM_THREADS=$cpuThreads; " +
@@ -2745,11 +2800,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 activeBackend = initPlan.selectedBackend,
                                 totalRamMb = liveMem.totalMb,
                                 availableRamMb = liveMem.availableMb,
-                                safeCapMb = loadDecision.safeRamCapMb,
+                                safeCapMb = spawnSafeCapMb,
                                 swapTotalMb = liveMem.swapTotalMb,
                                 swapFreeMb = liveMem.swapFreeMb,
                                 ramBoostTier = liveMem.ramBoostTier,
-                                ramBoostBonusMb = boostBonus,
+                                ramBoostBonusMb = boostTelemetryMb,
                                 secondaryCpuRpcPort = secondaryCpuGgmlPort,
                                 secondaryCpuSafeCapMb = secondaryCpuSafeCapMb,
                                 thermalScalingTier = loadDecision.tier,
@@ -2805,6 +2860,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
 
                         val exitCode = proc.waitFor()
+                        nativeProcessPid = 0
+                        // Phase 2.6c: latch on OOM kill (exit 137) to prevent immediate respawn.
+                        if (exitCode == 137) {
+                            RpcService.setOomKillLatch()
+                            appendLog("[oom-latch] Child exited with code 137 (OOM kill) — respawn blocked for 30s")
+                        }
                         val runtimeMs = System.currentTimeMillis() - spawnStartMs
                         outJob.cancel()
                         errJob.cancel()
@@ -2873,6 +2934,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
                         restartAttempt += 1
                         val backoffMs = min(8000L, 1200L * restartAttempt)
+                        if (RpcService.isOomKillLatched()) {
+                            appendLog("[watchdog] Respawn blocked by exit-137 OOM latch — backing off ${backoffMs}ms before retry")
+                            delay(backoffMs)
+                            continue
+                        }
                         appendLog("[watchdog] Native RPC server exited (code $exitCode) — restarting in ${backoffMs}ms...")
                         delay(backoffMs)
                     } catch (e: Exception) {
@@ -2881,6 +2947,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         appendLog("[watchdog] Native exec error: ${e.message} — retrying in 2000ms")
                         delay(2000L)
                     } finally {
+                        nativeProcessPid = 0
                         runCatching {
                             if (proc?.isAlive == true) proc.destroyForcibly()
                         }
@@ -3094,6 +3161,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         availableRamMb = mem.availableMb,
                         totalRamMb = mem.totalMb,
                         lastTrimLevel = current.lastTrimLevel,
+                        isLowMemory = current.isLowMemory,
                         batteryPercent = bat.levelPercent,
                         isPluggedIn = bat.isPlugged,
                         totalCores = current.totalCoreCount,
@@ -3350,6 +3418,18 @@ class RpcService : Service(), ComponentCallbacks2 {
         super.onTrimMemory(level)
         if (level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             _telemetry.update { it.copy(lastTrimLevel = level) }
+        }
+        // Phase 2.6c: check ActivityManager lowMemory flag and update telemetry.
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            val low = HardwareProbe.evaluateLowMemory(
+                mi.lowMemory,
+                (mi.availMem / (1024L * 1024L)),
+                (mi.totalMem / (1024L * 1024L))
+            )
+            _telemetry.update { it.copy(isLowMemory = low) }
         }
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
@@ -3767,6 +3847,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         totalRamMb = curTel.totalRamMb,
                         availableRamMb = curTel.availableRamMb,
                         safeCapMb = curTel.safeCapMb,
+                        safeRamPercentOverride = DynamicLoadBalancer.effectiveSafeRamPercent(curTel.safeRamPercentOverride),
                         bigCores = curTel.bigCoreCount,
                         targetThreads = if (curTel.thermalThrottleThreads > 0) curTel.thermalThrottleThreads else curTel.bigCoreCount,
                         tempC = max(curTel.temperatureCelsius, curTel.internalHeatCelsius).toDouble(),
@@ -3899,7 +3980,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                             val adaptiveLoadFactor = recCfg.optDouble(AndroidRegisterReplyContract.ADAPTIVE_LOAD_FACTOR, 1.0).toFloat().coerceIn(0.0f, 1.0f)
                                             val thermalPolicy = recCfg.optString(AndroidRegisterReplyContract.THERMAL_POLICY, "performance")
                                             val curState = _telemetry.value
-                                            val safePct = if (recRamPct in 25..50) recRamPct else (curState.safeRamPercentOverride.takeIf { it in 25..50 } ?: 50)
+                                            val safePct = if (recRamPct in DynamicLoadBalancer.SAFE_RAM_PERCENT_MIN..DynamicLoadBalancer.SAFE_RAM_PERCENT_MAX) recRamPct else DynamicLoadBalancer.effectiveSafeRamPercent(curState.safeRamPercentOverride)
                                             val masterCapThreads = when {
                                                 concurrencyCapped && concurrencyCap in 1..max(1, curState.totalCoreCount) -> concurrencyCap
                                                 thermalPolicy == "cooldown" -> 2
@@ -4229,7 +4310,8 @@ object HardwareProbe {
 
     /**
      * Strictly reads MemTotal and MemAvailable from /proc/meminfo (ignoring SwapFree / zram).
-     * Locks safe_cap_mb = min(MemTotal * 0.50, MemAvailable - 512).
+     * Caps on physical RAM only: min(MemTotal - reserve, MemAvailable - reserve), where the
+     * reserve floor comes from DynamicLoadBalancer.tierAwareOsReserveMb (400/900/1000 MB).
      */
     fun readProcMemInfo(): MemInfoResult {
         var memTotalKb = 4_194_304L // 4 GB fallback
@@ -4270,11 +4352,16 @@ object HardwareProbe {
 
         val totalMb = (memTotalKb / 1024L).coerceAtLeast(1024L)
         val availMb = (memAvailKb / 1024L).coerceAtLeast(256L)
-        // Use full MemAvailable minus a lightweight 10% OS safety margin (128–256 MB).
-        val minOsReserveMb = (availMb / 10L).coerceIn(128L, 256L)
-        val maxPhysicalCeiling = max(256L, totalMb - minOsReserveMb)
-        val availCeiling = max(256L, availMb - minOsReserveMb)
-        val safeCapMb = min(maxPhysicalCeiling, availCeiling)
+        // Reserve the tier-aware OS floor (400 MB ramping to 900 MB across the 6-8 GB class,
+        // 1000 MB above) so the advertised cap keeps the load balancer's OS headroom.
+        val osReserveMb = DynamicLoadBalancer.tierAwareOsReserveMb(totalMb)
+        val maxPhysicalCeiling = max(256L, totalMb - osReserveMb)
+        val availCeiling = max(256L, availMb - osReserveMb)
+        // Advertised cap also honors the shared physical ceiling (25..50, default 45) so the
+        // register DTO never publishes a cap the planner would clamp anyway.
+        val percentCeiling =
+            max(256L, (totalMb * DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT) / 100L)
+        val safeCapMb = min(min(maxPhysicalCeiling, availCeiling), percentCeiling)
 
         val swapTotalMb = (swapTotalKb / 1024L).coerceAtLeast(0L)
         val swapFreeMb = (swapFreeKb / 1024L).coerceAtLeast(0L)
@@ -4632,6 +4719,18 @@ object HardwareProbe {
             else -> raw / 10.0f
         }
         return if (celsius in 5.0f..85.0f) celsius else null
+    }
+
+    /**
+     * Determine whether an exit code represents an OOM kill (SIGKILL = 137).
+     * Pure function for unit testing.
+     */
+    /**
+     * Whether the device reports low memory via ActivityManager.MemoryInfo.
+     * Pure evaluation: given the lowMemory flag, returns the boolean.
+     */
+    internal fun evaluateLowMemory(lowMemory: Boolean, availableMb: Long, totalMb: Long): Boolean {
+        return lowMemory || (totalMb > 0L && availableMb < (totalMb * 5L / 100L))
     }
 
     fun readInternalThermalSensors(): Pair<Float?, String?> {
