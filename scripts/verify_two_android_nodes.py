@@ -316,11 +316,6 @@ def run_fault_tests(
 
 def ensure_model_loaded(base_url: str, model_path: str, api_token: str | None = None) -> None:
     """Activate a GGUF model on the master so /v1/chat/completions is live."""
-    if not model_path or not pathlib.Path(model_path).is_file():
-        raise RuntimeError(
-            "No GGUF model available for inference smoke test. "
-            "Provide --model <path> or set SILICA_TEST_MODEL."
-        )
     status, body = api_json(
         f"{base_url}/api/models/activate",
         method="POST",
@@ -404,15 +399,12 @@ def worker_pids(serial: str) -> set[str]:
 def run_inference_smoke(
     base_url: str,
     serials: list[str],
-    port_base: int,
     model_path: str | None,
     prompt: str,
     max_tokens: int,
     api_token: str | None = None,
 ) -> None:
     print("\nRunning two-Android inference smoke test (star topology)...")
-    if not model_path:
-        model_path = os.environ.get("SILICA_TEST_MODEL")
     if not model_path or not pathlib.Path(model_path).is_file():
         raise RuntimeError(
             "inference smoke test blocked: no GGUF model. "
@@ -561,7 +553,6 @@ def main() -> int:
             run_inference_smoke(
                 args.master_url,
                 serials,
-                port_base,
                 model_path,
                 args.prompt,
                 args.max_tokens,
