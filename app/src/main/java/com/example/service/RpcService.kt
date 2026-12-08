@@ -4843,8 +4843,9 @@ object HardwareProbe {
      * Tries the native JNI shim (librpc_server_probe) when available; falls
      * back to a best-effort no-op stub otherwise. Validates arguments and
      * returns true so callers can treat the advice as advisory without crashing.
-     * Tracked as a Phase 2.6c follow-up: wire real memory-region tracking so
-     * callers pass actual native addresses instead of 0.
+     * Memory-region tracking is now wired (HardwareProbe.readChildMemoryRegionsMb
+     * in pauseNativeCompute); madvise itself remains best-effort (0,0) since
+     * madvise on another process's memory requires cooperation.
      *
      * Avoids ApplicationExitInfo on API 29-32 by not relying on exit-info APIs.
      */
