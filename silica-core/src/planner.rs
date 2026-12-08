@@ -354,6 +354,10 @@ pub struct PlannedNodeAllocation {
     pub safe_cap_mb: f64,
     pub vram_safe_mb: f64,
     pub alloc_mb: f64,
+    /// KV cache (MB) owned by this node's assigned layers at effective_context.
+    /// Charged per-layer to the owning node; must never exceed the node's fast-tier pool,
+    /// even when layer weights are streamed via mmap.
+    pub kv_cache_mb: f64,
     pub layer_start: Option<u32>,
     pub layer_end: Option<u32>,
     pub layer_count: u32,
@@ -529,17 +533,33 @@ pub fn validate_plan_invariants(
                     node.node_id, node.alloc_mb, cap
                 ));
             }
+            // KV cache is per-layer and charged to the owning node; it must never
+            // over-commit the node's fast-tier pool, even when weights stream via mmap.
+            if node.kv_cache_mb > cap + 1.0 {
+                errors.push(format!(
+                    "Worker {} KV cache exceeds fast-tier pool ({:.1} MB > {:.1} MB)",
+                    node.node_id, node.kv_cache_mb, cap
+                ));
+            }
             if let Some(ref ep) = node.rpc_addr {
                 if !active_endpoints.insert(ep.clone()) {
                     errors.push(format!("Duplicate active worker RPC endpoint {}", ep));
                 }
             }
-        } else if plan.fits_safely {
+        } else {
             let cap = node.safe_cap_mb + node.vram_safe_mb;
-            if node.alloc_mb > cap + 1.0 {
+            if plan.fits_safely && node.alloc_mb > cap + 1.0 {
                 errors.push(format!(
                     "Master {} exceeds safe cap ({:.1} MB > {:.1} MB)",
                     node.node_id, node.alloc_mb, cap
+                ));
+            }
+            // KV cache is per-layer and charged to the owning node; it must never
+            // over-commit the node's fast-tier pool, even when weights stream via mmap.
+            if node.kv_cache_mb > cap + 1.0 {
+                errors.push(format!(
+                    "Master {} KV cache exceeds fast-tier pool ({:.1} MB > {:.1} MB)",
+                    node.node_id, node.kv_cache_mb, cap
                 ));
             }
         }
@@ -1129,6 +1149,7 @@ pub fn compute_cluster_plan(
             safe_cap_mb: *safe_cap_mb,
             vram_safe_mb: *vram_safe_mb,
             alloc_mb: 0.0,
+            kv_cache_mb: 0.0,
             layer_start: None,
             layer_end: None,
             layer_count: 0,
@@ -1440,9 +1461,11 @@ pub fn compute_cluster_plan(
         if let (Some(start), Some(end)) = (allocations[idx].layer_start, allocations[idx].layer_end)
         {
             let mut layer_mb = 0.0f64;
+            let mut kv_mb = 0.0f64;
             for l_idx in start..=end {
                 if let Some(prof) = profiles.get(l_idx as usize) {
                     layer_mb += prof.total_weight_mb + prof.kv_cache_mb;
+                    kv_mb += prof.kv_cache_mb;
                 }
             }
             let master_pinned = if idx == master_idx {
@@ -1451,6 +1474,7 @@ pub fn compute_cluster_plan(
                 0.0
             };
             allocations[idx].alloc_mb = layer_mb + master_pinned;
+            allocations[idx].kv_cache_mb = kv_mb;
         }
     }
 
@@ -2305,7 +2329,21 @@ pub fn compute_cluster_plan(
     let master_overflow_mb: f64 = (allocations[master_idx].alloc_mb
         - (allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb))
         .max(0.0);
-    let overflow_mb = (master_overflow_mb + worker_overflow_mb)
+    // KV cache is per-layer and charged to the owning node; unlike weights it cannot be
+    // streamed via mmap, so a node's KV ownership must never over-commit its fast-tier pool,
+    // even when the overall model does not fit.
+    let master_kv_overflow_mb: f64 = (allocations[master_idx].kv_cache_mb
+        - (allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb))
+        .max(0.0);
+    let worker_kv_overflow_mb: f64 = allocations
+        .iter()
+        .filter(|a| !a.is_master && !a.pruned && a.layer_count > 0)
+        .map(|a| (a.kv_cache_mb - (a.safe_cap_mb + a.vram_safe_mb)).max(0.0))
+        .sum();
+    let overflow_mb = (master_overflow_mb
+        + worker_overflow_mb
+        + master_kv_overflow_mb
+        + worker_kv_overflow_mb)
         .max((total_model_need_mb - total_safe_pool_mb).max(0.0));
     let mut fits_safely = !used_fallback_counts && overflow_mb <= 1.0;
     let mut does_not_fit_reason = if fits_safely {
@@ -3735,5 +3773,55 @@ mod tests {
         assert!(!plan.plan_explanation.is_empty());
         assert!(plan.plan_explanation.contains("Safe pool"));
         assert!(plan.plan_explanation.contains("effective context"));
+    }
+
+    #[test]
+    fn per_layer_kv_cache_never_over_commits_node_fast_tier_pool() {
+        // KV cache is per-layer and charged to the node that owns the layer. Even when the
+        // whole model does not fit (weights streamed via mmap), no node's KV ownership may
+        // exceed its fast-tier pool.
+        for (layers, layer_mb, ram, vram) in [
+            (48u32, 800.0f64, 8192.0f64, 2048.0f64),
+            (24, 200.0, 16384.0, 8192.0),
+            (36, 300.0, 16384.0, 4096.0),
+        ] {
+            let card = sample_card(layers, layer_mb, ModelArchMode::Dense, None);
+            let nodes = vec![master_node(ram, vram)];
+            let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+            for n in &plan.nodes {
+                let cap = n.safe_cap_mb + n.vram_safe_mb;
+                assert!(
+                    n.kv_cache_mb <= cap + 1e-6,
+                    "{} KV {:.1} MB over-commits fast-tier pool {:.1} MB",
+                    n.node_id,
+                    n.kv_cache_mb,
+                    cap
+                );
+                // kv_cache_mb must be populated (not left at zero) for assigned layers.
+                if n.layer_count > 0 {
+                    assert!(n.kv_cache_mb > 0.0, "{} has layers but zero KV", n.node_id);
+                }
+            }
+            // Worker nodes too, when present.
+            let card = sample_card(24, 200.0, ModelArchMode::Dense, None);
+            let nodes = vec![
+                master_node(16384.0, 8192.0),
+                android_worker("w", 4800.0, LinkTransport::UsbC, 1.2, 32.0),
+            ];
+            let plan = compute_cluster_plan(&card, &nodes, &ModelLoadConfig::default(), None);
+            for n in &plan.nodes {
+                if n.pruned {
+                    continue;
+                }
+                let cap = n.safe_cap_mb + n.vram_safe_mb;
+                assert!(
+                    n.kv_cache_mb <= cap + 1e-6,
+                    "{} KV {:.1} MB over-commits fast-tier pool {:.1} MB",
+                    n.node_id,
+                    n.kv_cache_mb,
+                    cap
+                );
+            }
+        }
     }
 }
