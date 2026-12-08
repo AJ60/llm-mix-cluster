@@ -4792,19 +4792,22 @@ object HardwareProbe {
     /**
      * madvise wrapper: advise the kernel that a memory range is no longer needed.
      *
-     * BEST-EFFORT NO-OP STUB: a real madvise(MADV_DONTNEED) requires a native
-     * JNI call into libc (or a helper binary), which is not available from pure
-     * Kotlin on Android without adding C++ glue. Until that glue lands, this
-     * method validates its arguments and returns true so callers can treat the
-     * advice as advisory without crashing. It does NOT actually release pages.
-     * Tracked as a Phase 2.6c follow-up: add a tiny JNI shim or a
-     * `/system/bin/sh -c` helper that calls madvise for a given (addr, len).
+     * Tries the native JNI shim (librpc_server_probe) when available; falls
+     * back to a best-effort no-op stub otherwise. Validates arguments and
+     * returns true so callers can treat the advice as advisory without crashing.
+     * Tracked as a Phase 2.6c follow-up: wire real memory-region tracking so
+     * callers pass actual native addresses instead of 0.
      *
      * Avoids ApplicationExitInfo on API 29-32 by not relying on exit-info APIs.
      */
     fun madviseDontNeed(address: Long, length: Long): Boolean {
         if (address <= 0L || length <= 0L) return false
-        // No native madvise available from pure Kotlin; document as no-op stub.
+        // Prefer the native JNI shim (librpc_server_probe) when available; fall
+        // back to the documented best-effort no-op stub otherwise.
+        val nativeResult = NativeVulkanBridge.madviseDontNeedOrNull(address, length)
+        if (NativeVulkanBridge.isLibraryLoaded()) {
+            return nativeResult
+        }
         return true
     }
 

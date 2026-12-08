@@ -1778,6 +1778,21 @@ Java_com_example_service_NativeVulkanBridge_nativeProbePhysicalDeviceProperties(
 }
 #endif
 
+#if defined(SILICA_HAS_JNI) && (defined(__linux__) || defined(__ANDROID__))
+#include <sys/mman.h>
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_service_NativeVulkanBridge_nativeMadviseDontNeed(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong address,
+    jlong length
+) {
+    if (address <= 0 || length <= 0) return JNI_FALSE;
+    const int rc = madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), static_cast<size_t>(length), MADV_DONTNEED);
+    return (rc == 0) ? JNI_TRUE : JNI_FALSE;
+}
+#endif
+
 // -----------------------------------------------------------------------------
 // Standalone CLI entry point for librpc_server_exec.so startup probing / init
 // -----------------------------------------------------------------------------
