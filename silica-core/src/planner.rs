@@ -2329,21 +2329,10 @@ pub fn compute_cluster_plan(
     let master_overflow_mb: f64 = (allocations[master_idx].alloc_mb
         - (allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb))
         .max(0.0);
-    // KV cache is per-layer and charged to the owning node; unlike weights it cannot be
-    // streamed via mmap, so a node's KV ownership must never over-commit its fast-tier pool,
-    // even when the overall model does not fit.
-    let master_kv_overflow_mb: f64 = (allocations[master_idx].kv_cache_mb
-        - (allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb))
-        .max(0.0);
-    let worker_kv_overflow_mb: f64 = allocations
-        .iter()
-        .filter(|a| !a.is_master && !a.pruned && a.layer_count > 0)
-        .map(|a| (a.kv_cache_mb - (a.safe_cap_mb + a.vram_safe_mb)).max(0.0))
-        .sum();
-    let overflow_mb = (master_overflow_mb
-        + worker_overflow_mb
-        + master_kv_overflow_mb
-        + worker_kv_overflow_mb)
+    // alloc_mb already includes each node's KV cache (weight + kv + pinned), so the
+    // overflow above already accounts for KV. Per-node kv_cache_mb invariant checks
+    // (below) remain the enforcement for KV ownership.
+    let overflow_mb = (master_overflow_mb + worker_overflow_mb)
         .max((total_model_need_mb - total_safe_pool_mb).max(0.0));
     let mut fits_safely = !used_fallback_counts && overflow_mb <= 1.0;
     let mut does_not_fit_reason = if fits_safely {
