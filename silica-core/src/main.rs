@@ -3600,22 +3600,17 @@ async fn benchmarks_run_handler(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     let dur = start.elapsed().as_millis() as u64;
-                    let ttft = dur; // single non-streaming request; best-effort
-                    let gen_tps = if dur > 0 {
-                        gen as f64 * 1000.0 / dur as f64
-                    } else {
-                        0.0
-                    };
                     (
                         gen,
                         prompt,
                         dur,
-                        ttft,
+                        0u64, // TTFT not measurable from a non-streaming response
                         "live".to_string(),
                         true,
                         format!(
                             "Live probe completed: {} gen tokens in {} ms ({:.1} tok/s)",
-                            gen, dur, gen_tps
+                            gen, dur,
+                            if dur > 0 { gen as f64 * 1000.0 / dur as f64 } else { 0.0 }
                         ),
                     )
                 }

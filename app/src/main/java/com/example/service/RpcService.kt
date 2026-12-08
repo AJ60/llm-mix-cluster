@@ -1826,7 +1826,7 @@ class RpcService : Service(), ComponentCallbacks2 {
 
     private fun effectiveControlPort(): Int =
         (effectiveRpcPort() + 2000).coerceAtMost(65535)
-                private var nativeProcess: Process? = null
+    private var nativeProcess: Process? = null
     @Volatile private var nativeProcessPid: Int = 0
     private var serverSocket: ServerSocket? = null
     @Volatile private var controlServerSocket: ServerSocket? = null
