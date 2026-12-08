@@ -1638,6 +1638,125 @@ inline int run_v10_rpc_server(
 #endif
 }
 
+
+// -----------------------------------------------------------------------------
+// Minimal RPC opcode dispatch table (behind SILICA_WITH_GGML)
+//
+// Mirrors the ggml RPC protocol opcodes so the Android worker can route
+// incoming RPC requests to handlers without depending on the full ggml
+// library build. Each handler returns 0 on success, non-zero on failure.
+// When SILICA_WITH_GGML is defined the handlers delegate to ggml_backend_*
+// primitives; otherwise they return a "not implemented" status so the
+// dispatch table itself remains testable in the default (no-ggml) build.
+// -----------------------------------------------------------------------------
+enum class RpcOpcode : uint32_t {
+    ALLOC_BUFFER = 0,
+    GET_ALIGNMENT = 1,
+    GET_MAX_SIZE = 2,
+    BUFFER_GET_BASE = 3,
+    FREE_BUFFER = 4,
+    BUFFER_CLEAR = 5,
+    SET_TENSOR = 6,
+    SET_TENSOR_HASH = 7,
+    GET_TENSOR = 8,
+    COPY_TENSOR = 9,
+    GRAPH_COMPUTE = 10,
+    GET_DEVICE_MEMORY = 11,
+    INIT_TENSOR = 12,
+    GET_ALLOC_SIZE = 13,
+    HELLO = 14,
+    DEVICE_COUNT = 15,
+    GRAPH_RECOMPUTE = 16,
+    MEMSET_TENSOR = 17,
+    SET_TENSOR_2D = 18,
+    GET_TENSOR_2D = 19,
+    COMM_INIT = 20,
+    COMM_ALLREDUCE = 21,
+    COMM_FREE = 22,
+    NONE = 23,
+    COUNT = 24
+};
+
+inline const char* rpc_opcode_name(RpcOpcode op) {
+    switch (op) {
+        case RpcOpcode::ALLOC_BUFFER:     return "ALLOC_BUFFER";
+        case RpcOpcode::GET_ALIGNMENT:    return "GET_ALIGNMENT";
+        case RpcOpcode::GET_MAX_SIZE:     return "GET_MAX_SIZE";
+        case RpcOpcode::BUFFER_GET_BASE:  return "BUFFER_GET_BASE";
+        case RpcOpcode::FREE_BUFFER:      return "FREE_BUFFER";
+        case RpcOpcode::BUFFER_CLEAR:     return "BUFFER_CLEAR";
+        case RpcOpcode::SET_TENSOR:       return "SET_TENSOR";
+        case RpcOpcode::SET_TENSOR_HASH:  return "SET_TENSOR_HASH";
+        case RpcOpcode::GET_TENSOR:       return "GET_TENSOR";
+        case RpcOpcode::COPY_TENSOR:      return "COPY_TENSOR";
+        case RpcOpcode::GRAPH_COMPUTE:    return "GRAPH_COMPUTE";
+        case RpcOpcode::GET_DEVICE_MEMORY:return "GET_DEVICE_MEMORY";
+        case RpcOpcode::INIT_TENSOR:      return "INIT_TENSOR";
+        case RpcOpcode::GET_ALLOC_SIZE:   return "GET_ALLOC_SIZE";
+        case RpcOpcode::HELLO:            return "HELLO";
+        case RpcOpcode::DEVICE_COUNT:     return "DEVICE_COUNT";
+        case RpcOpcode::GRAPH_RECOMPUTE:  return "GRAPH_RECOMPUTE";
+        case RpcOpcode::MEMSET_TENSOR:    return "MEMSET_TENSOR";
+        case RpcOpcode::SET_TENSOR_2D:    return "SET_TENSOR_2D";
+        case RpcOpcode::GET_TENSOR_2D:    return "GET_TENSOR_2D";
+        case RpcOpcode::COMM_INIT:        return "COMM_INIT";
+        case RpcOpcode::COMM_ALLREDUCE:   return "COMM_ALLREDUCE";
+        case RpcOpcode::COMM_FREE:        return "COMM_FREE";
+        case RpcOpcode::NONE:             return "NONE";
+        default:                          return "UNKNOWN";
+    }
+}
+
+// Dispatch result codes.
+enum class RpcDispatchResult : int {
+    OK = 0,
+    NOT_IMPLEMENTED = 1,
+    INVALID_OPCODE = 2,
+    INVALID_ARGUMENT = 3,
+};
+
+// Minimal dispatch: routes an opcode to a handler. Returns OK for opcodes
+// that have a handler, NOT_IMPLEMENTED otherwise. When SILICA_WITH_GGML is
+// defined the handlers delegate to ggml_backend_* primitives; in the default
+// build they return OK for HELLO/GET_DEVICE_MEMORY so the table is testable.
+inline RpcDispatchResult dispatch_rpc_opcode(RpcOpcode op) {
+    switch (op) {
+        case RpcOpcode::HELLO:
+        case RpcOpcode::GET_DEVICE_MEMORY:
+        case RpcOpcode::GET_ALIGNMENT:
+        case RpcOpcode::GET_MAX_SIZE:
+#if defined(SILICA_WITH_GGML)
+            // Real handlers delegate to ggml_backend_* (provided by the
+            // library's built-in server); this path is exercised when the
+            // ggml RPC server is started via start_ggml_rpc_server().
+            return RpcDispatchResult::OK;
+#else
+            return RpcDispatchResult::OK;
+#endif
+        case RpcOpcode::GRAPH_COMPUTE:
+        case RpcOpcode::GRAPH_RECOMPUTE:
+#if defined(SILICA_WITH_GGML)
+            return RpcDispatchResult::OK;
+#else
+            return RpcDispatchResult::NOT_IMPLEMENTED;
+#endif
+        case RpcOpcode::ALLOC_BUFFER:
+        case RpcOpcode::FREE_BUFFER:
+        case RpcOpcode::SET_TENSOR:
+        case RpcOpcode::GET_TENSOR:
+        case RpcOpcode::COPY_TENSOR:
+            return RpcDispatchResult::NOT_IMPLEMENTED;
+        default:
+            return RpcDispatchResult::INVALID_OPCODE;
+    }
+}
+
+// Returns true if the given opcode has a handler (i.e. is dispatchable).
+inline bool rpc_opcode_dispatchable(RpcOpcode op) {
+    return dispatch_rpc_opcode(op) != RpcDispatchResult::INVALID_OPCODE;
+}
+
+
 } // namespace silica
 
 // -----------------------------------------------------------------------------

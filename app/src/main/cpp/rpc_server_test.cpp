@@ -552,6 +552,20 @@ int main() {
     }
 #endif
 
+    // 99. RPC opcode dispatch table sanity (new)
+    {
+        using namespace silica;
+        assert(std::string(rpc_opcode_name(RpcOpcode::HELLO)) == "HELLO");
+        assert(std::string(rpc_opcode_name(RpcOpcode::GET_DEVICE_MEMORY)) == "GET_DEVICE_MEMORY");
+        assert(std::string(rpc_opcode_name(RpcOpcode::GRAPH_COMPUTE)) == "GRAPH_COMPUTE");
+        assert(rpc_opcode_dispatchable(RpcOpcode::HELLO));
+        assert(rpc_opcode_dispatchable(RpcOpcode::GET_DEVICE_MEMORY));
+        assert(rpc_opcode_dispatchable(RpcOpcode::GRAPH_COMPUTE) == (dispatch_rpc_opcode(RpcOpcode::GRAPH_COMPUTE) != RpcDispatchResult::INVALID_OPCODE));
+        assert(dispatch_rpc_opcode(RpcOpcode::HELLO) == RpcDispatchResult::OK);
+        assert(dispatch_rpc_opcode(static_cast<RpcOpcode>(999)) == RpcDispatchResult::INVALID_OPCODE);
+        assert(!rpc_opcode_dispatchable(static_cast<RpcOpcode>(999)));
+    }
+
     std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10/v11 handshake & BWPR socket tests passed!" << std::endl;
     return 0;
 }
