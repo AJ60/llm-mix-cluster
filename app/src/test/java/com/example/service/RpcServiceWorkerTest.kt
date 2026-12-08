@@ -748,6 +748,16 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `tierAwareOsReserveMb tracks the load balancer RAM pressure boundaries`() {
+        assertEquals(400L, DynamicLoadBalancer.tierAwareOsReserveMb(3072L))
+        assertEquals(400L, DynamicLoadBalancer.tierAwareOsReserveMb(4096L))
+        assertEquals(900L, DynamicLoadBalancer.tierAwareOsReserveMb(4097L))
+        assertEquals(900L, DynamicLoadBalancer.tierAwareOsReserveMb(8192L))
+        assertEquals(1000L, DynamicLoadBalancer.tierAwareOsReserveMb(8193L))
+        assertEquals(1000L, DynamicLoadBalancer.tierAwareOsReserveMb(16384L))
+    }
+
+    @Test
     fun `DynamicLoadBalancer maximizes cool compute while tapering proactively below 40C thermal limit`() {
         // 1. Cool & ample RAM: full 6 perf threads, 4096 ctx, 100% scale, GPU eligible, <=50% Zero-OOM cap
         val cool = DynamicLoadBalancer.evaluate(
@@ -766,7 +776,8 @@ class RpcServiceWorkerTest {
         assertEquals(ThermalScalingTier.BOOST_COOL, cool.tier)
         assertEquals(6, cool.targetThreads)
         assertEquals(4096, cool.contextWindowTokens)
-        assertEquals(4944L, cool.safeRamCapMb)
+        // 8 GB-class device reserves the 900 MB tier floor: 5200 - 900 = 4300 MB.
+        assertEquals(4300L, cool.safeRamCapMb)
         assertEquals(1.0f, cool.loadAllocationScale, 0.001f)
         assertEquals(-8, cool.threadNicePriority)
         assertTrue(cool.allowGpuOffload)

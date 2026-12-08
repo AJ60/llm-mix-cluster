@@ -391,7 +391,7 @@ object NodeAutoDiagnoser {
             )
         } else {
             val boostNote = if (mem.swapTotalMb >= 512L && mem.ramBoostBonusMb > 0L) {
-                " + ${mem.ramBoostTier} RAM-Boost (+${mem.ramBoostBonusMb} MB)"
+                " + ${mem.ramBoostTier} OEM RAM Boost (${mem.ramBoostBonusMb} MB zram, telemetry only)"
             } else {
                 ""
             }

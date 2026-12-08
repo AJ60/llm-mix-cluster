@@ -361,6 +361,7 @@ pub struct PlannedNodeAllocation {
     pub handoff_count: u32,
     pub estimated_handoff_ms: f64,
     pub native_rpc_ready: bool,
+    /// Telemetry only: OEM RAM Boost/zram never contributes to `safe_cap_mb` or `vram_safe_mb`.
     #[serde(default)]
     pub ram_boost_mb: f64,
     #[serde(default)]
@@ -417,6 +418,7 @@ pub struct TierAllocation {
     pub alloc_mb: f64,
     pub safe_cap_mb: f64,
     pub tensor_split_pct: f64,
+    /// Telemetry only: reported for display, never added to any memory cap.
     pub ram_boost_mb: f64,
 }
 
@@ -3165,7 +3167,7 @@ mod tests {
 
         let plan = compute_cluster_plan(
             &card,
-            &[master, samsung, redmi],
+            &[master.clone(), samsung.clone(), redmi.clone()],
             &ModelLoadConfig {
                 gpu_assist: true,
                 ..Default::default()
@@ -3225,7 +3227,42 @@ mod tests {
 
         let samsung_alloc = plan.nodes.iter().find(|n| n.node_id == "samsung").unwrap();
         assert!(!samsung_alloc.pruned);
+        // RAM-Boost/zram stays telemetry: it must never inflate the physical memory caps.
         assert!(samsung_alloc.ram_boost_mb >= 1499.0);
+        assert!(
+            samsung_alloc.safe_cap_mb <= 7299.0 * 0.50 + 0.5,
+            "Android safe cap {} must stay within the 50% physical ceiling",
+            samsung_alloc.safe_cap_mb
+        );
+        let mut samsung_unboosted = samsung.clone();
+        samsung_unboosted.ram_boost_enabled = false;
+        samsung_unboosted.ram_boost_bonus_mb = 0.0;
+        let plan_unboosted = compute_cluster_plan(
+            &card,
+            &[master.clone(), samsung_unboosted, redmi.clone()],
+            &ModelLoadConfig {
+                gpu_assist: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let samsung_unboosted_alloc = plan_unboosted
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "samsung")
+            .unwrap();
+        assert_eq!(
+            samsung_unboosted_alloc.ram_boost_mb, 0.0,
+            "disabled boost must report no bonus"
+        );
+        assert_eq!(
+            samsung_alloc.safe_cap_mb, samsung_unboosted_alloc.safe_cap_mb,
+            "RAM-Boost must not change the RAM safe cap"
+        );
+        assert_eq!(
+            samsung_alloc.vram_safe_mb, samsung_unboosted_alloc.vram_safe_mb,
+            "RAM-Boost must not change the VRAM safe cap"
+        );
     }
 
     #[test]

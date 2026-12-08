@@ -1205,7 +1205,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
                 val total = if (state.totalRamMb > 0L) state.totalRamMb else 4096L
                 val avail = if (state.availableRamMb > 0L) state.availableRamMb else total
-                val osReserve = min(256L, max(128L, avail / 10L))
+                val osReserve = DynamicLoadBalancer.tierAwareOsReserveMb(total)
                 val maxFree = max(256L, avail - osReserve)
                 val boundedRam = min(maxFree, max(256L, (total * pct) / 100L))
                 val layers = (boundedRam / 110L).toInt().coerceIn(2, 28)
@@ -1331,8 +1331,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                 )
             }
             appendLog(
-                if (enabled) "RAM-Boost (${mem.ramBoostTier}) enabled (+${bonus} MB safe extended pool)"
-                else "RAM-Boost disabled — using strictly physical RAM cap"
+                if (enabled) "OEM RAM Boost (${mem.ramBoostTier}) enabled — telemetry only (zram never raises the safe RAM cap)"
+                else "OEM RAM Boost disabled — using strictly physical RAM cap"
             )
             activeService?.let { svc ->
                 svc.lastPairedMasterHostPort?.let { master ->
@@ -2267,8 +2267,8 @@ class RpcService : Service(), ComponentCallbacks2 {
                     if (bodyText.isNotBlank()) org.json.JSONObject(bodyText) else org.json.JSONObject()
                 }.getOrDefault(org.json.JSONObject())
                 val requestedSafeCapMb = reqJson.optDouble("safeCapMb", Double.NaN)
-                val localMaxSafeCapMb = safeCapMb +
-                    if (curTel.ramBoostEnabled) curTel.ramBoostBonusMb.toDouble() else 0.0
+                // RAM-Boost/zram never raises the allocatable physical cap.
+                val localMaxSafeCapMb = safeCapMb
                 val guardSafeCapMb = if (requestedSafeCapMb.isFinite() && requestedSafeCapMb > 0.0) {
                     minOf(requestedSafeCapMb, localMaxSafeCapMb)
                 } else {
@@ -2700,8 +2700,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                         secondaryCpuProcess = null
                         secondaryCpuGgmlPort = 0
                         secondaryCpuSafeCapMb = 0L
-                        val boostBonus = if (currentSnap.ramBoostEnabled) liveMem.ramBoostBonusMb else 0L
-                        val effectiveTotalPool = liveMem.totalMb + boostBonus
+                        // RAM-Boost/zram is telemetry only: a resident worker shard must fit in
+                        // physical RAM, so zram never inflates the spawn gate or the safe cap.
+                        val effectiveTotalPool = liveMem.totalMb
+                        val boostTelemetryMb = if (currentSnap.ramBoostEnabled) liveMem.ramBoostBonusMb else 0L
                         if (useGpu &&
                             currentSnap.dualGpuCpuEnabled &&
                             BuildConfig.SILICA_GGML_RPC &&
@@ -2717,7 +2719,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                             if (cpuCtrlPort != null) {
                                 val cpuGgmlPort = cpuCtrlPort + 1000
                                 val cpuThreads = min(4, max(2, currentSnap.bigCoreCount / 2 + 1))
-                                val cpuCapMb = ((loadDecision.safeRamCapMb + boostBonus) * 35L) / 100L
+                                val cpuCapMb = (loadDecision.safeRamCapMb * 35L) / 100L
                                 val cpuCmd = "export LD_LIBRARY_PATH=\"${activeBin.parentFile?.absolutePath ?: nativeDir}:$nativeDir\"; " +
                                     "export XDG_CACHE_HOME=\"${cacheDir.absolutePath}\"; export HOME=\"${cacheDir.absolutePath}\"; " +
                                     "export OMP_NUM_THREADS=$cpuThreads; export GGML_NUM_THREADS=$cpuThreads; " +
@@ -2749,7 +2751,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 swapTotalMb = liveMem.swapTotalMb,
                                 swapFreeMb = liveMem.swapFreeMb,
                                 ramBoostTier = liveMem.ramBoostTier,
-                                ramBoostBonusMb = boostBonus,
+                                ramBoostBonusMb = boostTelemetryMb,
                                 secondaryCpuRpcPort = secondaryCpuGgmlPort,
                                 secondaryCpuSafeCapMb = secondaryCpuSafeCapMb,
                                 thermalScalingTier = loadDecision.tier,
@@ -4229,7 +4231,8 @@ object HardwareProbe {
 
     /**
      * Strictly reads MemTotal and MemAvailable from /proc/meminfo (ignoring SwapFree / zram).
-     * Locks safe_cap_mb = min(MemTotal * 0.50, MemAvailable - 512).
+     * Caps on physical RAM only: min(MemTotal - reserve, MemAvailable - reserve), where the
+     * reserve floor comes from DynamicLoadBalancer.tierAwareOsReserveMb (400/900/1000 MB).
      */
     fun readProcMemInfo(): MemInfoResult {
         var memTotalKb = 4_194_304L // 4 GB fallback
@@ -4270,10 +4273,11 @@ object HardwareProbe {
 
         val totalMb = (memTotalKb / 1024L).coerceAtLeast(1024L)
         val availMb = (memAvailKb / 1024L).coerceAtLeast(256L)
-        // Use full MemAvailable minus a lightweight 10% OS safety margin (128–256 MB).
-        val minOsReserveMb = (availMb / 10L).coerceIn(128L, 256L)
-        val maxPhysicalCeiling = max(256L, totalMb - minOsReserveMb)
-        val availCeiling = max(256L, availMb - minOsReserveMb)
+        // Reserve the tier-aware OS floor (400/900/1000 MB) so the advertised cap never
+        // parks a resident shard inside a load-balancer RAM-pressure shed tier.
+        val osReserveMb = DynamicLoadBalancer.tierAwareOsReserveMb(totalMb)
+        val maxPhysicalCeiling = max(256L, totalMb - osReserveMb)
+        val availCeiling = max(256L, availMb - osReserveMb)
         val safeCapMb = min(maxPhysicalCeiling, availCeiling)
 
         val swapTotalMb = (swapTotalKb / 1024L).coerceAtLeast(0L)

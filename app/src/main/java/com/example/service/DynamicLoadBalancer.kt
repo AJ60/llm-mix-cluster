@@ -77,6 +77,25 @@ object DynamicLoadBalancer {
     const val PRE_CEILING_GUARD_C = 38.8f
     const val RELOAD_COOLDOWN_MS = 15_000L
 
+    /** RAM-pressure tier boundaries shared by the shedding logic and the OS reserve floor. */
+    const val RAM_CRITICAL_TIER_MB = 400L
+    const val RAM_TIGHT_TIER_MB = 900L
+    const val RAM_MODERATE_TIER_MB = 1800L
+    const val RAM_RECOVERY_TIER_MB = 1000L
+    const val RAM_4GB_CLASS_MB = 4096L
+    const val RAM_8GB_CLASS_MB = 8192L
+
+    /**
+     * Tier-aware OS reserve floor. Reserving at least the RAM-pressure boundary for the
+     * device class means a resident worker shard can never sit permanently inside a shed
+     * tier: 4 GB-class devices keep 400 MB clear, 6-8 GB-class 900 MB, larger 1000 MB.
+     */
+    fun tierAwareOsReserveMb(totalRamMb: Long): Long = when {
+        totalRamMb <= RAM_4GB_CLASS_MB -> RAM_CRITICAL_TIER_MB
+        totalRamMb <= RAM_8GB_CLASS_MB -> RAM_TIGHT_TIER_MB
+        else -> RAM_RECOVERY_TIER_MB
+    }
+
     fun parseThermalStatusSeverity(label: String): Int {
         val norm = label.trim().uppercase()
         return when {
@@ -221,7 +240,7 @@ object DynamicLoadBalancer {
         }
 
         // Live Available RAM & onTrimMemory pressure evaluation
-        val osReserveMb = (safeAvailRamMb / 10L).coerceIn(128L, 256L)
+        val osReserveMb = tierAwareOsReserveMb(safeTotalRamMb)
         val availHeadroomMb = max(256L, safeAvailRamMb - osReserveMb)
         val availRatio = safeAvailRamMb.toFloat() / safeTotalRamMb.toFloat()
 
@@ -235,7 +254,7 @@ object DynamicLoadBalancer {
         var ramReason = ""
 
         when {
-            safeAvailRamMb < 400L || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+            safeAvailRamMb < RAM_CRITICAL_TIER_MB || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 ramMaxThreads = 1
                 ramMaxCtx = 512
                 ramLoadScale = 0.0f
@@ -245,7 +264,7 @@ object DynamicLoadBalancer {
                 ramRamPct = 25
                 ramReason = "Critical RAM pressure (avail=${safeAvailRamMb}MB, trim=${input.lastTrimLevel}) -> 512 ctx, shed layers"
             }
-            safeAvailRamMb < 900L || availRatio < 0.14f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+            safeAvailRamMb < RAM_TIGHT_TIER_MB || availRatio < 0.14f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                 ramMaxThreads = 2
                 ramMaxCtx = 1024
                 ramLoadScale = 0.50f
@@ -254,7 +273,7 @@ object DynamicLoadBalancer {
                 ramRamPct = 35
                 ramReason = "Tight available RAM (${safeAvailRamMb}MB / ${safeTotalRamMb}MB) -> capping to 2 threads, 1024 ctx"
             }
-            (safeAvailRamMb < 1800L && availRatio < 0.35f) || availRatio < 0.24f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+            (safeAvailRamMb < RAM_MODERATE_TIER_MB && availRatio < 0.35f) || availRatio < 0.24f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
                 ramMaxThreads = min(boostedThreads, 4)
                 ramMaxCtx = if (safeAvailRamMb >= 1650L && availRatio >= 0.22f) min(fullContext, 3072) else 2048
                 ramLoadScale = 0.80f
