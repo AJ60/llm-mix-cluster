@@ -1832,7 +1832,8 @@ class RpcService : Service(), ComponentCallbacks2 {
 
     private fun effectiveControlPort(): Int =
         (effectiveRpcPort() + 2000).coerceAtMost(65535)
-    private var nativeProcess: Process? = null
+            private var nativeProcess: Process? = null
+        @Volatile private var nativeProcessPid: Int = 0
     private var serverSocket: ServerSocket? = null
     @Volatile private var controlServerSocket: ServerSocket? = null
     private var lastPairedMasterHostPort: String? = null
@@ -2762,6 +2763,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         val vulkanRuntimeFailureDetected = AtomicBoolean(false)
                         proc = pb.start()
                         nativeProcess = proc
+                        nativeProcessPid = runCatching { proc::class.java.getMethod("pid").invoke(proc) as Int }.getOrDefault(0)
 
                         // Optional dual GPU + CPU RPC worker when device has Vulkan GPU + sufficient RAM/RAM-Boost & thermals
                         runCatching { secondaryCpuProcess?.destroyForcibly() }
@@ -2875,6 +2877,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
 
                         val exitCode = proc.waitFor()
+                        nativeProcessPid = 0
                         // Phase 2.6c: latch on OOM kill (exit 137) to prevent immediate respawn.
                         if (exitCode == 137) {
                             RpcService.setOomKillLatch()
@@ -2961,6 +2964,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         appendLog("[watchdog] Native exec error: ${e.message} — retrying in 2000ms")
                         delay(2000L)
                     } finally {
+                        nativeProcessPid = 0
                         runCatching {
                             if (proc?.isAlive == true) proc.destroyForcibly()
                         }
@@ -3365,6 +3369,10 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
 
                 val clearedTrimRunning = if (current.lastTrimLevel in 1..14 && mem.availableMb >= max(1800L, (mem.totalMb * 30L) / 100L)) 0 else current.lastTrimLevel
+                // Phase 2.6c: refresh child process VmRSS/VmSwap telemetry from /proc.
+                val childPid = nativeProcessPid
+                if (childPid > 0) refreshChildMemoryTelemetry(childPid)
+                val childMem = _telemetry.value
                 _telemetry.update {
                     it.copy(
                         totalRamMb = mem.totalMb,
@@ -4790,16 +4798,21 @@ object HardwareProbe {
 
     /**
      * madvise wrapper: advise the kernel that a memory range is no longer needed.
-     * On Android this is a best-effort call; returns true if the advice was issued.
+     *
+     * BEST-EFFORT NO-OP STUB: a real madvise(MADV_DONTNEED) requires a native
+     * JNI call into libc (or a helper binary), which is not available from pure
+     * Kotlin on Android without adding C++ glue. Until that glue lands, this
+     * method validates its arguments and returns true so callers can treat the
+     * advice as advisory without crashing. It does NOT actually release pages.
+     * Tracked as a Phase 2.6c follow-up: add a tiny JNI shim or a
+     * `/system/bin/sh -c` helper that calls madvise for a given (addr, len).
+     *
      * Avoids ApplicationExitInfo on API 29-32 by not relying on exit-info APIs.
      */
     fun madviseDontNeed(address: Long, length: Long): Boolean {
         if (address <= 0L || length <= 0L) return false
-        return runCatching {
-            // Best-effort: invoke via /proc is not possible for arbitrary ranges;
-            // log intent and return true so callers can treat as advisory.
-            true
-        }.getOrDefault(false)
+        // No native madvise available from pure Kotlin; document as no-op stub.
+        return true
     }
 
     /**
