@@ -441,6 +441,7 @@ impl WorkerRegistry {
             ggml_rpc_port: if native_rpc_ready { ggml_port } else { None },
             heartbeat_age_s: 0,
             local_gpus: Vec::new(),
+            hardware_warnings: Vec::new(),
             swap_total_mb: req.swap_total_mb.unwrap_or(0.0).max(0.0),
             swap_free_mb: req.swap_free_mb.unwrap_or(0.0).max(0.0),
             ram_boost_bonus_mb: req.ram_boost_bonus_mb.unwrap_or(0.0).max(0.0),

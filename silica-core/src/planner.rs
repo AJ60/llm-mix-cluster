@@ -124,6 +124,8 @@ pub struct LiveNodeInput {
     #[serde(default)]
     pub local_gpus: Vec<crate::hardware::LocalGpuDevice>,
     #[serde(default)]
+    pub hardware_warnings: Vec<String>,
+    #[serde(default)]
     pub swap_total_mb: f64,
     #[serde(default)]
     pub swap_free_mb: f64,

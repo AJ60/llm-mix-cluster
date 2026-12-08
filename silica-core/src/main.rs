@@ -2076,6 +2076,7 @@ async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
             }
             gpus
         },
+        hardware_warnings: hw.hardware_warnings.clone(),
         ..Default::default()
     }];
     let mut seen_nodes = std::collections::HashSet::new();
