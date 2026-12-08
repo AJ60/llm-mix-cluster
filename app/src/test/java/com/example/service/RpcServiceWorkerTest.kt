@@ -39,6 +39,70 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `parseProcStatusVmRssSwap extracts VmRSS and VmSwap from proc status`() {
+        val text = """
+            Name:   rpc_server
+            VmRSS:     123456 kB
+            VmSwap:     7890 kB
+            Threads: 4
+        """.trimIndent()
+        val (rssKb, swapKb) = HardwareProbe.parseProcStatusVmRssSwap(text)
+        assertEquals(123456L, rssKb)
+        assertEquals(7890L, swapKb)
+    }
+
+    @Test
+    fun `parseProcStatusVmRssSwap returns zeros when fields missing`() {
+        val (rssKb, swapKb) = HardwareProbe.parseProcStatusVmRssSwap("Name: foo\nThreads: 1\n")
+        assertEquals(0L, rssKb)
+        assertEquals(0L, swapKb)
+    }
+
+    @Test
+    fun `isOomKillExitCode detects 137`() {
+        assertTrue(HardwareProbe.isOomKillExitCode(137))
+        assertFalse(HardwareProbe.isOomKillExitCode(0))
+        assertFalse(HardwareProbe.isOomKillExitCode(143))
+        assertFalse(HardwareProbe.isOomKillExitCode(1))
+    }
+
+    @Test
+    fun `evaluateLowMemory flags true when ActivityManager reports lowMemory`() {
+        assertTrue(HardwareProbe.evaluateLowMemory(true, 4000L, 8192L))
+    }
+
+    @Test
+    fun `evaluateLowMemory flags true when available below 5 percent of total`() {
+        assertTrue(HardwareProbe.evaluateLowMemory(false, 300L, 8192L))
+    }
+
+    @Test
+    fun `evaluateLowMemory false when plenty of memory`() {
+        assertFalse(HardwareProbe.evaluateLowMemory(false, 4000L, 8192L))
+    }
+
+    @Test
+    fun `safeCurrentPid returns positive pid`() {
+        assertTrue(HardwareProbe.safeCurrentPid() > 0)
+    }
+
+    @Test
+    fun `exit-137 latch sets and clears`() {
+        RpcService.clearOomKillLatch()
+        assertFalse(RpcService.isOomKillLatched())
+        RpcService.setOomKillLatch()
+        assertTrue(RpcService.isOomKillLatched())
+        RpcService.clearOomKillLatch()
+        assertFalse(RpcService.isOomKillLatched())
+    }
+
+    @Test
+    fun `isApplicationExitInfoAvailable matches api level`() {
+        // On the test JVM (not Android), SDK_INT is 0, so expect false.
+        assertFalse(HardwareProbe.isApplicationExitInfoAvailable())
+    }
+
+    @Test
     fun `readFully assembles fragmented bandwidth probe frames`() {
         val data = byteArrayOf(0x42, 0x57, 0x50, 0x52, 0x00, 0x04, 0x00, 0x00)
         val target = ByteArray(8)

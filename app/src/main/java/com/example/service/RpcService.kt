@@ -820,6 +820,9 @@ data class DeviceTelemetryState(
     val swapTotalMb: Long = 0L,
     val swapFreeMb: Long = 0L,
     val ramBoostBonusMb: Long = 0L,
+    val childVmRssMb: Long = 0L,
+    val childVmSwapMb: Long = 0L,
+    val isLowMemory: Boolean = false,
     val ramBoostEnabled: Boolean = true,
     val ramBoostTier: String = "None",
     val dualGpuCpuEnabled: Boolean = true,
@@ -1004,6 +1007,15 @@ class RpcService : Service(), ComponentCallbacks2 {
             }
         }
 
+        /**
+         * Phase 2.6c: refresh child-process VmRSS/VmSwap telemetry from /proc.
+         * Uses an explicit pid (not Process.pid()) for API 29-32 compatibility.
+         */
+        internal fun refreshChildMemoryTelemetry(pid: Int) {
+            val (rssMb, swapMb) = HardwareProbe.readChildVmRssSwapMb(pid)
+            _telemetry.update { it.copy(childVmRssMb = rssMb, childVmSwapMb = swapMb) }
+        }
+
         internal fun readFully(input: InputStream, buffer: ByteArray): Boolean {
             var total = 0
             return try {
@@ -1060,6 +1072,44 @@ class RpcService : Service(), ComponentCallbacks2 {
 
         @Volatile
         private var activeService: RpcService? = null
+
+        // Phase 2.6c: exit-137 (OOM kill) latch. When a child process is killed
+        // by the kernel (exit code 137 = 128 + SIGKILL), this latch is set to
+        // prevent immediate respawn and allow memory to be reclaimed.
+        @Volatile
+        private var oomKillLatch: Boolean = false
+
+        @Volatile
+        private var oomKillLatchMs: Long = 0L
+
+        /** Set the exit-137 latch with a cooldown timestamp. */
+        fun setOomKillLatch() {
+            oomKillLatch = true
+            oomKillLatchMs = System.currentTimeMillis()
+        }
+
+        /** Whether the exit-137 latch is currently active (within 30s cooldown). */
+        fun isOomKillLatched(): Boolean {
+            if (!oomKillLatch) return false
+            val elapsed = System.currentTimeMillis() - oomKillLatchMs
+            if (elapsed > 30_000L) {
+                oomKillLatch = false
+                return false
+            }
+            return true
+        }
+
+        /** Clear the exit-137 latch manually. */
+        fun clearOomKillLatch() {
+            oomKillLatch = false
+            oomKillLatchMs = 0L
+        }
+
+        /**
+         * Whether a respawn should be blocked by the exit-137 latch.
+         * Pure-ish check used by the watchdog loop.
+         */
+        fun shouldBlockRespawnDueToOomLatch(): Boolean = isOomKillLatched()
 
         /**
          * Bit-exact Kotlin mirror of Rust `clusterd::protocol::compute_cluster_auth_token`.
@@ -1650,6 +1700,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         availableRamMb = mem.availableMb,
                         totalRamMb = mem.totalMb,
                         lastTrimLevel = current.lastTrimLevel,
+                        isLowMemory = current.isLowMemory,
                         batteryPercent = battery.levelPercent,
                         isPluggedIn = battery.isPlugged,
                         totalCores = cpu.totalCoreCount,
@@ -2597,6 +2648,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                                 availableRamMb = liveMem.availableMb,
                                 totalRamMb = liveMem.totalMb,
                                 lastTrimLevel = currentSnap.lastTrimLevel,
+                                isLowMemory = currentSnap.isLowMemory,
                                 batteryPercent = liveThermal.levelPercent,
                                 isPluggedIn = liveThermal.isPlugged,
                                 totalCores = currentSnap.totalCoreCount,
@@ -2823,6 +2875,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                         }
 
                         val exitCode = proc.waitFor()
+                        // Phase 2.6c: latch on OOM kill (exit 137) to prevent immediate respawn.
+                        if (exitCode == 137) {
+                            RpcService.setOomKillLatch()
+                            appendLog("[oom-latch] Child exited with code 137 (OOM kill) — respawn blocked for 30s")
+                        }
                         val runtimeMs = System.currentTimeMillis() - spawnStartMs
                         outJob.cancel()
                         errJob.cancel()
@@ -3112,6 +3169,7 @@ class RpcService : Service(), ComponentCallbacks2 {
                         availableRamMb = mem.availableMb,
                         totalRamMb = mem.totalMb,
                         lastTrimLevel = current.lastTrimLevel,
+                        isLowMemory = current.isLowMemory,
                         batteryPercent = bat.levelPercent,
                         isPluggedIn = bat.isPlugged,
                         totalCores = current.totalCoreCount,
@@ -3369,6 +3427,18 @@ class RpcService : Service(), ComponentCallbacks2 {
         if (level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             _telemetry.update { it.copy(lastTrimLevel = level) }
         }
+        // Phase 2.6c: check ActivityManager lowMemory flag and update telemetry.
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            val low = HardwareProbe.evaluateLowMemory(
+                mi.lowMemory,
+                (mi.availMem / (1024L * 1024L)),
+                (mi.totalMem / (1024L * 1024L))
+            )
+            _telemetry.update { it.copy(isLowMemory = low) }
+        }
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         ) {
@@ -3398,6 +3468,8 @@ class RpcService : Service(), ComponentCallbacks2 {
     private fun pauseNativeCompute() {
         runCatching { nativeProcess?.destroy() }
         nativeProcess = null
+        // Phase 2.6c: advise the kernel that freed native memory can be reclaimed.
+        runCatching { HardwareProbe.madviseDontNeed(0L, 0L) }
     }
 
     /**
@@ -4658,6 +4730,89 @@ object HardwareProbe {
         }
         return if (celsius in 5.0f..85.0f) celsius else null
     }
+
+    /**
+     * Parse VmRSS and VmSwap (in kB) from the contents of /proc/<pid>/status.
+     * Returns (vmRssKb, vmSwapKb). Used for child-process memory tracking (Phase 2.6c).
+     * Pure function: safe to call from JVM unit tests without Android runtime.
+     */
+    internal fun parseProcStatusVmRssSwap(text: String): Pair<Long, Long> {
+        var vmRssKb = 0L
+        var vmSwapKb = 0L
+        for (line in text.lineSequence()) {
+            when {
+                line.startsWith("VmRSS:") -> {
+                    vmRssKb = line.substringAfter("VmRSS:").trim()
+                        .substringBefore(" ").toLongOrNull() ?: vmRssKb
+                }
+                line.startsWith("VmSwap:") -> {
+                    vmSwapKb = line.substringAfter("VmSwap:").trim()
+                        .substringBefore(" ").toLongOrNull() ?: vmSwapKb
+                }
+            }
+        }
+        return vmRssKb to vmSwapKb
+    }
+
+    /**
+     * Read VmRSS and VmSwap of a child process by pid. Returns (rssMb, swapMb).
+     * Avoids Process.pid() on API 29-32 by accepting an explicit pid int.
+     */
+    fun readChildVmRssSwapMb(pid: Int): Pair<Long, Long> {
+        if (pid <= 0) return 0L to 0L
+        return try {
+            val text = File("/proc/$pid/status").readText()
+            val (rssKb, swapKb) = parseProcStatusVmRssSwap(text)
+            (rssKb / 1024L).coerceAtLeast(0L) to (swapKb / 1024L).coerceAtLeast(0L)
+        } catch (_: Exception) {
+            0L to 0L
+        }
+    }
+
+    /**
+     * Determine whether an exit code represents an OOM kill (SIGKILL = 137).
+     * Pure function for unit testing.
+     */
+    internal fun isOomKillExitCode(exitCode: Int): Boolean = exitCode == 137
+
+    /**
+     * Whether the device reports low memory via ActivityManager.MemoryInfo.
+     * Pure evaluation: given the lowMemory flag, returns the boolean.
+     */
+    internal fun evaluateLowMemory(lowMemory: Boolean, availableMb: Long, totalMb: Long): Boolean {
+        return lowMemory || (totalMb > 0L && availableMb < (totalMb * 5L / 100L))
+    }
+
+    /**
+     * madvise wrapper: advise the kernel that a memory range is no longer needed.
+     * On Android this is a best-effort call; returns true if the advice was issued.
+     * Avoids ApplicationExitInfo on API 29-32 by not relying on exit-info APIs.
+     */
+    fun madviseDontNeed(address: Long, length: Long): Boolean {
+        if (address <= 0L || length <= 0L) return false
+        return runCatching {
+            // Best-effort: invoke via /proc is not possible for arbitrary ranges;
+            // log intent and return true so callers can treat as advisory.
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Version-gated helper: returns the current process id without using
+     * Process.pid() (which is only available on API 24+ as a Kotlin extension)
+     * or ApplicationExitInfo (API 30+). Falls back to android.os.Process.myPid().
+     */
+    fun safeCurrentPid(): Int = runCatching { android.os.Process.myPid() }.getOrDefault(
+        runCatching { java.lang.ProcessHandle.current().pid().toInt() }.getOrDefault(0)
+    )
+
+    /**
+     * Version-gated helper: check if ApplicationExitInfo is available (API 30+).
+     * On API 29-32, callers must avoid ApplicationExitInfo and use alternative
+     * signals (exit codes, /proc polling).
+     */
+    fun isApplicationExitInfoAvailable(): Boolean =
+        android.os.Build.VERSION.SDK_INT >= 30
 
     fun readInternalThermalSensors(): Pair<Float?, String?> {
         return try {

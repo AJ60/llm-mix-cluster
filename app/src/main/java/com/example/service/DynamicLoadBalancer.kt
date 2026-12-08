@@ -14,6 +14,8 @@ data class LoadBalanceInput(
     val availableRamMb: Long = 4096L,
     val totalRamMb: Long = 8192L,
     val lastTrimLevel: Int = 0,
+    val isLowMemory: Boolean = false,
+    val childVmRssMb: Long = 0L,
     val batteryPercent: Int = 100,
     val isPluggedIn: Boolean = true,
     val totalCores: Int = 8,
@@ -301,7 +303,7 @@ object DynamicLoadBalancer {
         var ramReason = ""
 
         when {
-            safeAvailRamMb < RAM_CRITICAL_TIER_MB || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+            safeAvailRamMb < RAM_CRITICAL_TIER_MB || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || input.isLowMemory -> {
                 ramMaxThreads = 1
                 ramMaxCtx = 512
                 ramLoadScale = 0.0f
