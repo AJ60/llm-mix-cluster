@@ -820,8 +820,6 @@ data class DeviceTelemetryState(
     val swapTotalMb: Long = 0L,
     val swapFreeMb: Long = 0L,
     val ramBoostBonusMb: Long = 0L,
-    val childVmRssMb: Long = 0L,
-    val childVmSwapMb: Long = 0L,
     val isLowMemory: Boolean = false,
     val ramBoostEnabled: Boolean = true,
     val ramBoostTier: String = "None",
@@ -1005,15 +1003,6 @@ class RpcService : Service(), ComponentCallbacks2 {
             if (_telemetry.value.nativeGpuDeviceActive) {
                 _telemetry.update { it.copy(nativeGpuDeviceActive = false) }
             }
-        }
-
-        /**
-         * Phase 2.6c: refresh child-process VmRSS/VmSwap telemetry from /proc.
-         * Uses an explicit pid (not Process.pid()) for API 29-32 compatibility.
-         */
-        internal fun refreshChildMemoryTelemetry(pid: Int) {
-            val (rssMb, swapMb) = HardwareProbe.readChildVmRssSwapMb(pid)
-            _telemetry.update { it.copy(childVmRssMb = rssMb, childVmSwapMb = swapMb) }
         }
 
         internal fun readFully(input: InputStream, buffer: ByteArray): Boolean {
@@ -3363,9 +3352,6 @@ class RpcService : Service(), ComponentCallbacks2 {
                 }
 
                 val clearedTrimRunning = if (current.lastTrimLevel in 1..14 && mem.availableMb >= max(1800L, (mem.totalMb * 30L) / 100L)) 0 else current.lastTrimLevel
-                // Phase 2.6c: refresh child process VmRSS/VmSwap telemetry from /proc.
-                val childPid = nativeProcessPid
-                if (childPid > 0) refreshChildMemoryTelemetry(childPid)
                 _telemetry.update {
                     it.copy(
                         totalRamMb = mem.totalMb,
@@ -4735,44 +4721,6 @@ object HardwareProbe {
             else -> raw / 10.0f
         }
         return if (celsius in 5.0f..85.0f) celsius else null
-    }
-
-    /**
-     * Parse VmRSS and VmSwap (in kB) from the contents of /proc/<pid>/status.
-     * Returns (vmRssKb, vmSwapKb). Used for child-process memory tracking (Phase 2.6c).
-     * Pure function: safe to call from JVM unit tests without Android runtime.
-     */
-    internal fun parseProcStatusVmRssSwap(text: String): Pair<Long, Long> {
-        var vmRssKb = 0L
-        var vmSwapKb = 0L
-        for (line in text.lineSequence()) {
-            when {
-                line.startsWith("VmRSS:") -> {
-                    vmRssKb = line.substringAfter("VmRSS:").trim()
-                        .substringBefore(" ").toLongOrNull() ?: vmRssKb
-                }
-                line.startsWith("VmSwap:") -> {
-                    vmSwapKb = line.substringAfter("VmSwap:").trim()
-                        .substringBefore(" ").toLongOrNull() ?: vmSwapKb
-                }
-            }
-        }
-        return vmRssKb to vmSwapKb
-    }
-
-    /**
-     * Read VmRSS and VmSwap of a child process by pid. Returns (rssMb, swapMb).
-     * Avoids Process.pid() on API 29-32 by accepting an explicit pid int.
-     */
-    fun readChildVmRssSwapMb(pid: Int): Pair<Long, Long> {
-        if (pid <= 0) return 0L to 0L
-        return try {
-            val text = File("/proc/$pid/status").readText()
-            val (rssKb, swapKb) = parseProcStatusVmRssSwap(text)
-            (rssKb / 1024L).coerceAtLeast(0L) to (swapKb / 1024L).coerceAtLeast(0L)
-        } catch (_: Exception) {
-            0L to 0L
-        }
     }
 
     /**

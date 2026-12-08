@@ -39,26 +39,6 @@ class RpcServiceWorkerTest {
     }
 
     @Test
-    fun `parseProcStatusVmRssSwap extracts VmRSS and VmSwap from proc status`() {
-        val text = """
-            Name:   rpc_server
-            VmRSS:     123456 kB
-            VmSwap:     7890 kB
-            Threads: 4
-        """.trimIndent()
-        val (rssKb, swapKb) = HardwareProbe.parseProcStatusVmRssSwap(text)
-        assertEquals(123456L, rssKb)
-        assertEquals(7890L, swapKb)
-    }
-
-    @Test
-    fun `parseProcStatusVmRssSwap returns zeros when fields missing`() {
-        val (rssKb, swapKb) = HardwareProbe.parseProcStatusVmRssSwap("Name: foo\nThreads: 1\n")
-        assertEquals(0L, rssKb)
-        assertEquals(0L, swapKb)
-    }
-
-    @Test
     fun `isOomKillExitCode detects 137`() {
         assertTrue(HardwareProbe.isOomKillExitCode(137))
         assertFalse(HardwareProbe.isOomKillExitCode(0))
