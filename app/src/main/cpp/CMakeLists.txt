@@ -206,6 +206,24 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
     # Populate without MakeAvailable: we add only the ggml subproject manually below.
     FetchContent_Populate(llama_cpp)
 
+    # Guard against upstream ggml-rpc dereferencing host process pointers inside
+    # GGML_OP_CUSTOM op_params (ggml_internal_op_id) during remote supports_op checks
+    # on hybrid models (e.g. Qwen4 / Qwen3.5 GatedDeltaNet).
+    set(_ggml_rpc_cpp "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-rpc/ggml-rpc.cpp")
+    if(EXISTS "${_ggml_rpc_cpp}")
+        file(READ "${_ggml_rpc_cpp}" _ggml_rpc_src)
+        string(REPLACE "\r\n" "\n" _ggml_rpc_src "${_ggml_rpc_src}")
+        string(REPLACE
+            "        response[i] = ggml_backend_dev_supports_op(dev, created[it->second]);"
+            "        const struct ggml_tensor * node_op = created[it->second];\n        response[i] = (node_op->op == GGML_OP_CUSTOM) ? 0 : ggml_backend_dev_supports_op(dev, node_op);"
+            _ggml_rpc_src "${_ggml_rpc_src}")
+        string(FIND "${_ggml_rpc_src}" "node_op->op == GGML_OP_CUSTOM" _rpc_custom_guard_idx)
+        if(_rpc_custom_guard_idx EQUAL -1)
+            message(FATAL_ERROR "ggml-rpc GGML_OP_CUSTOM pointer guard patch did not land")
+        endif()
+        file(WRITE "${_ggml_rpc_cpp}" "${_ggml_rpc_src}")
+    endif()
+
     if(SILICA_WITH_VULKAN)
         set(_ggml_vk_cpp "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.cpp")
         if(EXISTS "${_ggml_vk_cpp}")
