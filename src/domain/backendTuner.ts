@@ -36,6 +36,7 @@ export const ALLOWED_STOCK_LLAMA_CPP_FLAGS = new Set([
   '-ot',
   '-t',
   '--threads',
+  '-tb',
   '--threads-batch',
   '-b',
   '--batch-size',
@@ -46,9 +47,17 @@ export const ALLOWED_STOCK_LLAMA_CPP_FLAGS = new Set([
   '--cache-ram',
   '-cram',
   '-lm',
+  '--load-mode',
+  '-lzm',
+  '--lazy-mode',
+  '--moe-cache-mib',
+  '--moe-cache-cpu-share',
   '--mlock',
+  '--spec-type',
+  '--spec-draft-n-max',
+  '--spec-ngram-simple-size-m',
+  '--spec-ngram-mod-n-max',
   '--model-draft',
-  '--draft-max',
   '--lookup-cache-static',
   '--ctx-shift',
   '-np',
@@ -229,7 +238,7 @@ export function createDefaultBackendTuningConfig(
     kvCacheQuant: model.sizeMb > 12000 || model.totalParamsB >= 14 ? 'q8_0' : 'f16',
     enableFlashAttn: !isNativeTernary,
     moeCpuOffload: model.architecture === 'MoE',
-    windowsNoMmap: model.sizeMb <= 20000,
+    windowsNoMmap: !(model.lazyEngramMb && model.lazyEngramMb > 0) && model.sizeMb <= 20000,
     linuxMlock: false,
     linuxNumaInterleave: true,
     enableContextShift: true,
@@ -239,7 +248,11 @@ export function createDefaultBackendTuningConfig(
     manualTensorSplit: '',
     speculativeMode: model.hasNativeMtp ? 'native_mtp' : 'off',
     draftModelPath: '',
-    draftMaxTokens: 8,
+    draftMaxTokens: model.hasNativeMtp ? 3 : 8,
+    lazyMode: model.lazyEngramMb && model.lazyEngramMb > 0 ? 'on' : undefined,
+    moeCacheMib: null,
+    moeCacheCpuShare: null,
+    threadsBatch: null,
     cacheReuse: 256,
     kvUnified: true,
     noKvOffload: null, // auto (-nkvo on <=4GB GPUs at >=8K ctx or f16 KV)
@@ -374,7 +387,19 @@ export function buildTunedOsBackendProfile(
     cliFlags.push('-ot ".ffn_.*_exps.=CPU"');
   }
   if (plan.useNoMmap) {
-    cliFlags.push('-lm', 'none');
+    cliFlags.push('-lm none');
+    if (config.lazyMode || (model.lazyEngramMb && model.lazyEngramMb > 0)) {
+      cliFlags.push(`-lzm ${config.lazyMode ?? 'on'}`);
+    }
+  } else if (config.lazyMode || (model.lazyEngramMb && model.lazyEngramMb > 0)) {
+    cliFlags.push('-lm mmap');
+    cliFlags.push(`-lzm ${config.lazyMode ?? 'on'}`);
+  }
+  if (config.moeCacheMib && config.moeCacheMib > 0 && config.moeCpuOffload && model.architecture === 'MoE') {
+    cliFlags.push(`--moe-cache-mib ${config.moeCacheMib}`);
+    if (config.moeCacheCpuShare !== null && config.moeCacheCpuShare !== undefined) {
+      cliFlags.push(`--moe-cache-cpu-share ${config.moeCacheCpuShare.toFixed(2)}`);
+    }
   }
   if (workerRpcAddrs.length > 0) {
     cliFlags.push(`--rpc ${workerRpcAddrs.join(',')}`);
@@ -388,9 +413,15 @@ export function buildTunedOsBackendProfile(
   if ((config.cacheReuse ?? 256) > 0 && workerRpcAddrs.length === 0) {
     cliFlags.push(`--cache-reuse ${config.cacheReuse ?? 256}`);
   }
-  if (config.speculativeMode === 'external_draft' && config.draftModelPath?.trim()) {
+  if (config.speculativeMode === 'native_mtp' && workerRpcAddrs.length === 0) {
+    cliFlags.push('--spec-type draft-mtp');
+    cliFlags.push(`--spec-draft-n-max ${config.draftMaxTokens ?? 3}`);
+  } else if (config.speculativeMode === 'prompt_lookup') {
+    cliFlags.push('--spec-type ngram-simple');
+    cliFlags.push(`--spec-ngram-simple-size-m ${config.draftMaxTokens ?? 8}`);
+  } else if (config.speculativeMode === 'external_draft' && config.draftModelPath?.trim()) {
     cliFlags.push(`--model-draft "${config.draftModelPath.trim()}"`);
-    cliFlags.push(`--draft-max ${config.draftMaxTokens ?? 8}`);
+    cliFlags.push(`--spec-draft-n-max ${config.draftMaxTokens ?? 8}`);
   }
 
   const envVars: Array<{ key: string; value: string; reason: string }> = isWindows

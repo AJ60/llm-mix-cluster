@@ -361,7 +361,24 @@ impl EngineSupervisor {
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "-lm" => {
-                    // Drop `-lm <mode>` -> default mmap loading.
+                    // Keep `-lm mmap` (required by `--lazy-mode on` for NVMe engram streaming),
+                    // but drop non-mmap modes (`none`, `dio`, `mlock`) back to mmap on retry.
+                    if let Some(mode) = iter.next() {
+                        if mode == "mmap" {
+                            out.push(arg);
+                            out.push(mode);
+                        } else {
+                            changed = true;
+                        }
+                    } else {
+                        changed = true;
+                    }
+                }
+                "--moe-cache-mib"
+                | "--moe-cache-cpu-share"
+                | "--spec-type"
+                | "--spec-draft-n-max"
+                | "--model-draft" => {
                     let _ = iter.next();
                     changed = true;
                 }
@@ -1269,6 +1286,36 @@ mod tests {
             "-nkvo",
         ]);
         assert!(EngineSupervisor::safe_retry_args(&args).is_none());
+    }
+
+    #[test]
+    fn safe_retry_keeps_mmap_and_strips_strata_cache_and_spec() {
+        let args = owned(&[
+            "-c",
+            "8192",
+            "-ctk",
+            "f16",
+            "-ctv",
+            "f16",
+            "--kv-unified",
+            "-nkvo",
+            "-lm",
+            "mmap",
+            "-lzm",
+            "on",
+            "--moe-cache-mib",
+            "512",
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft-n-max",
+            "3",
+        ]);
+        let out = EngineSupervisor::safe_retry_args(&args).expect("should strip cache/spec");
+        assert!(out.windows(2).any(|w| w[0] == "-lm" && w[1] == "mmap"));
+        assert!(out.windows(2).any(|w| w[0] == "-lzm" && w[1] == "on"));
+        assert!(!out.iter().any(|a| a == "--moe-cache-mib"));
+        assert!(!out.iter().any(|a| a == "--spec-type"));
+        assert!(validate_stock_llama_cpp_flags(&out).is_ok());
     }
 
     #[test]

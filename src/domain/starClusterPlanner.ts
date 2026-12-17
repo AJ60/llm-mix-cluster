@@ -686,8 +686,15 @@ export function planStarCluster(
   });
 
   const imatrixScratchMb = isIMatrix && model.totalParamsB >= 50 ? Math.round(model.sizeMb * 0.04) : 0;
+  const rawLazyEngramMb = Math.max(0, model.lazyEngramMb ?? 0);
+  const lazyModeEffective =
+    effectiveConfig.lazyMode ?? (rawLazyEngramMb > 0 ? 'on' : undefined);
+  const lazyEngramStreamed = rawLazyEngramMb > 0 && lazyModeEffective !== 'off';
+  const residentModelSizeMb = lazyEngramStreamed
+    ? Math.max(64, model.sizeMb - rawLazyEngramMb)
+    : model.sizeMb;
   const neededMb = Math.round(
-    model.sizeMb +
+    residentModelSizeMb +
       imatrixScratchMb +
       totalKvCacheMb +
       (effectiveMmproj ? model.mmprojSizeMb ?? 512 : 0)
@@ -1393,20 +1400,37 @@ export function planStarCluster(
   if (effectiveConfig.slotSavePath?.trim()) cliArgs.push('--slot-save-path', effectiveConfig.slotSavePath.trim());
   if (effectiveConfig.contBatching !== false) cliArgs.push('--cont-batching');
   if ((effectiveConfig.cacheReuse ?? 256) > 0) cliArgs.push('--cache-reuse', String(effectiveConfig.cacheReuse ?? 256));
-  if (useNoMmap) cliArgs.push('-lm', 'none');
+  if (useNoMmap) {
+    cliArgs.push('-lm', 'none');
+    if (lazyModeEffective) {
+      cliArgs.push('-lzm', lazyModeEffective);
+    }
+  } else if (lazyModeEffective) {
+    cliArgs.push('-lm', 'mmap', '-lzm', lazyModeEffective);
+  }
   // Smart MoE Placement: Only emit blanket `-ot .ffn_.*_exps.=CPU` when offloading full-model attention (`cliNgl >= model.layers`)
   // or GPU-only 0-offload fallback. When `cliNgl < model.layers`, omitting blanket `.ffn_.*_exps.=CPU` keeps full MoE layers
   // (attention + experts) intact inside CUDA0 and RPC0, eliminating ~700 cross-bus graph splits/token and putting both GPUs/workers to work.
   if (effectiveConfig.moeCpuOffload && model.architecture === 'MoE' && (cliNgl === 0 || cliNgl >= model.layers)) {
     cliArgs.push('-ot', '.ffn_.*_exps.=CPU');
+    if (effectiveConfig.moeCacheMib && effectiveConfig.moeCacheMib > 0) {
+      cliArgs.push('--moe-cache-mib', String(effectiveConfig.moeCacheMib));
+      if (effectiveConfig.moeCacheCpuShare !== null && effectiveConfig.moeCacheCpuShare !== undefined) {
+        cliArgs.push('--moe-cache-cpu-share', effectiveConfig.moeCacheCpuShare.toFixed(2));
+      }
+    }
   }
   if (workerRpcs.length > 0) cliArgs.push('--rpc', workerRpcs.join(','));
   if (cliTensorSplitCsv && (activeWorkers.length > 0 || tensorSplit.length > 1)) {
     cliArgs.push('--tensor-split', cliTensorSplitCsv);
   }
-  if (effectiveConfig.speculativeMode === 'external_draft' && effectiveConfig.draftModelPath?.trim()) {
+  if (effectiveConfig.speculativeMode === 'native_mtp' && workerRpcs.length === 0) {
+    cliArgs.push('--spec-type', 'draft-mtp', '--spec-draft-n-max', String(effectiveConfig.draftMaxTokens ?? 3));
+  } else if (effectiveConfig.speculativeMode === 'prompt_lookup') {
+    cliArgs.push('--spec-type', 'ngram-simple', '--spec-ngram-simple-size-m', String(effectiveConfig.draftMaxTokens ?? 8));
+  } else if (effectiveConfig.speculativeMode === 'external_draft' && effectiveConfig.draftModelPath?.trim()) {
     cliArgs.push('--model-draft', effectiveConfig.draftModelPath.trim());
-    cliArgs.push('--draft-max', String(effectiveConfig.draftMaxTokens ?? 8));
+    cliArgs.push('--spec-draft-n-max', String(effectiveConfig.draftMaxTokens ?? 8));
   }
 
   const computePlanHash = (input: string): string => {
@@ -1495,6 +1519,7 @@ export function planStarCluster(
     recommendedUbatchSize: effectiveUbatch,
     overallThermalState,
     estimatedClusterTokPerSec: Number(additiveTok.toFixed(1)),
+    lazyEngramMb: rawLazyEngramMb,
     activeParamsPerTokenB: model.activeParamsB,
     totalParamsB: model.totalParamsB,
     nodes: evaluated,

@@ -367,6 +367,7 @@ export interface GgufModelPreset {
   mmprojPath?: string | null;
   mmprojSizeMb?: number;
   masterPinnedOverheadMb?: number;
+  lazyEngramMb?: number;
   perLayerProfiles?: LayerMemoryProfile[];
 }
 
@@ -713,6 +714,7 @@ export interface StarClusterPlan {
   overallThermalState: ThermalState;
   planExplanation?: string;
   estimatedClusterTokPerSec: number;
+  lazyEngramMb?: number;
   activeParamsPerTokenB: number;
   totalParamsB: number;
   nodes: PlannedStarNode[];
@@ -768,6 +770,10 @@ export interface BackendTuningConfig {
   executionTopology?: ExecutionTopology;
   routerMode?: boolean;
   modelsDir?: string;
+  lazyMode?: 'on' | 'auto' | 'off';
+  moeCacheMib?: number | null;
+  moeCacheCpuShare?: number | null;
+  threadsBatch?: number | null;
   mmprojPath?: string;
   binaryPath?: string;
 }

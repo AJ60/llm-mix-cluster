@@ -341,6 +341,10 @@ pub fn canonical_load_config_key(key: &str) -> &str {
         "execution_topology" => "executionTopology",
         "router_mode" => "routerMode",
         "models_dir" => "modelsDir",
+        "lazy_mode" => "lazyMode",
+        "moe_cache_mib" => "moeCacheMib",
+        "moe_cache_cpu_share" => "moeCacheCpuShare",
+        "threads_batch" => "threadsBatch",
         "mmproj_path" => "mmprojPath",
         "binary_path" => "binaryPath",
         "windows_accelerator" => "windowsAccelerator",
@@ -487,6 +491,7 @@ pub fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
         "mmprojPath": card.mmproj_path,
         "mmprojSizeMb": card.mmproj_size_mb,
         "masterPinnedOverheadMb": card.master_pinned_overhead_mb,
+        "lazyEngramMb": card.lazy_engram_mb,
         "perLayerProfiles": per_layer_profiles,
     })
 }

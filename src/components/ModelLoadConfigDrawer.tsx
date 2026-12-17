@@ -400,7 +400,7 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                   />
                 </label>
                 <label className="space-y-1 block">
-                  <span className="text-slate-600 dark:text-slate-400">--draft-max</span>
+                  <span className="text-slate-600 dark:text-slate-400">--spec-draft-n-max</span>
                   <input
                     type="number"
                     min={1}
@@ -412,6 +412,44 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 </label>
               </div>
             )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1 block">
+                <span className="text-slate-600 dark:text-slate-400">
+                  NVMe Lazy Engram Mode (-lzm)
+                </span>
+                <select
+                  value={config.lazyMode ?? 'auto'}
+                  onChange={(e) =>
+                    onUpdateConfig({ lazyMode: e.target.value as 'on' | 'auto' | 'off' })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="on">On (Stream PLE from NVMe via mmap)</option>
+                  <option value="auto">Auto (&gt;4 GiB lazy tensors)</option>
+                  <option value="off">Off (Pin in host RAM)</option>
+                </select>
+              </label>
+              <label className="space-y-1 block">
+                <span className="text-slate-600 dark:text-slate-400">
+                  Strata MoE VRAM Cache (--moe-cache-mib)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={8192}
+                  step={128}
+                  placeholder="Auto (0 on <=4GB GPUs)"
+                  value={config.moeCacheMib ?? ''}
+                  onChange={(e) =>
+                    onUpdateConfig({
+                      moeCacheMib: e.target.value === '' ? null : Number(e.target.value),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
+                />
+              </label>
+            </div>
           </div>
 
           {/* Long-Agent & Vision Paths */}

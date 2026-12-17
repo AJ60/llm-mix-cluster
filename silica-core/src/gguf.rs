@@ -53,6 +53,8 @@ pub struct GgufModelCard {
     pub mmproj_path: Option<String>,
     pub mmproj_size_mb: f64,
     pub master_pinned_overhead_mb: f64,
+    #[serde(default)]
+    pub lazy_engram_mb: f64,
     pub per_layer_profiles: Vec<LayerFootprint>,
     pub estimated_params_b: f64,
     pub active_params_b: f64,
@@ -340,6 +342,45 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<(PathBuf, f64)> {
     best.map(|(_, p, mb)| (p, mb))
 }
 
+/// Auto-detects an external companion PLE/engram file in `<dir>/engram/` or `<dir>`
+/// (for split GGUFs where `per_layer_token_embd` was moved into `engram/*.gguf*`).
+pub fn find_companion_engram(model_path: &Path) -> Option<(PathBuf, f64)> {
+    let dir = model_path.parent()?;
+    let candidates = [dir.join("engram"), dir.to_path_buf()];
+    let mut best: Option<(i32, PathBuf, f64)> = None;
+    for search_dir in candidates {
+        let Ok(entries) = fs::read_dir(&search_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            let is_gguf_like = lower.ends_with(".gguf") || lower.ends_with(".gguf_file");
+            if is_gguf_like && lower.contains("engram") {
+                let size_mb = entry
+                    .metadata()
+                    .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                let score = if path.parent() == Some(dir.join("engram").as_path()) {
+                    20
+                } else {
+                    10
+                };
+                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                    best = Some((score, path, size_mb));
+                }
+            }
+        }
+    }
+    best.map(|(_, p, mb)| (p, mb))
+}
+
 /// Detects llama.cpp / HuggingFace split GGUF filenames like
 /// `Model-00001-of-00002.gguf` and returns all sibling shard paths in order.
 fn collect_split_gguf_paths(path: &Path) -> Vec<PathBuf> {
@@ -398,6 +439,8 @@ struct TensorAccumulator {
     layer_attn_bytes: Vec<f64>,
     layer_ffn_bytes: Vec<f64>,
     master_pinned_bytes: f64,
+    lazy_engram_bytes: f64,
+    saw_nextn_tensor: bool,
     saw_ternary_tensor: bool,
     quant_label: String,
 }
@@ -409,6 +452,8 @@ impl TensorAccumulator {
             layer_attn_bytes: vec![0.0f64; block_count],
             layer_ffn_bytes: vec![0.0f64; block_count],
             master_pinned_bytes: 0.0f64,
+            lazy_engram_bytes: 0.0f64,
+            saw_nextn_tensor: false,
             saw_ternary_tensor: false,
             quant_label,
         }
@@ -444,6 +489,18 @@ impl TensorAccumulator {
                 self.quant_label = tlabel.to_string();
             }
             let tensor_bytes = elems as f64 * bpe;
+            if tname.contains(".nextn.") || tname.starts_with("nextn.") || tname.contains(".mtp.") {
+                self.saw_nextn_tensor = true;
+            }
+            if tname.contains("per_layer_token_embd")
+                || (tname.contains("per_layer_") && !tname.starts_with("blk."))
+                || (!tname.starts_with("blk.") && tname.contains("engram"))
+            {
+                // Per-layer embeddings (PLE / engram) stream lazily from NVMe via `--lazy-mode on`
+                // rather than pinning host RAM alongside core transformer weights.
+                self.lazy_engram_bytes += tensor_bytes;
+                continue;
+            }
 
             if let Some(rest) = tname.strip_prefix("blk.") {
                 if let Some((idx_str, suffix)) = rest.split_once('.') {
@@ -558,10 +615,15 @@ pub fn inspect_gguf_file(
     let expert_used_count = get_u32(&format!("{}.expert_used_count", arch)).unwrap_or(0);
     let context_length = get_u32(&format!("{}.context_length", arch)).unwrap_or(8192);
     let has_chat_template = kv_map.contains_key("tokenizer.chat_template");
-    let has_native_mtp = get_u32(&format!("{}.nextn_predict_layers", arch)).unwrap_or(0) > 0
+    let kv_native_mtp = get_u32(&format!("{}.nextn_predict_layers", arch)).unwrap_or(0) > 0
         || kv_map
             .keys()
             .any(|k| k.contains("nextn") || k.contains("mtp"));
+    let explicit_key_dim = get_u32(&format!("{}.attention.key_length", arch))
+        .max(get_u32(&format!("{}.attention.value_length", arch)));
+    let full_attn_interval = get_u32(&format!("{}.full_attention_interval", arch))
+        .unwrap_or(1)
+        .max(1);
 
     let (vocab_size, vocab_hash) = match kv_map.get("tokenizer.ggml.tokens") {
         Some(GgufValue::ArraySummary { len, hash }) => (*len as u32, format!("{:016x}", hash)),
@@ -633,6 +695,14 @@ pub fn inspect_gguf_file(
     let layer_attn_bytes = acc.layer_attn_bytes;
     let layer_ffn_bytes = acc.layer_ffn_bytes;
     let master_pinned_bytes = acc.master_pinned_bytes;
+    let has_native_mtp = kv_native_mtp || acc.saw_nextn_tensor;
+    let lazy_engram_mb = if acc.lazy_engram_bytes > 0.0 {
+        acc.lazy_engram_bytes / (1024.0 * 1024.0)
+    } else if let Some((_, mb)) = find_companion_engram(path) {
+        mb
+    } else {
+        0.0
+    };
     let saw_ternary_tensor = acc.saw_ternary_tensor;
     let quant_label = acc.quant_label;
 
@@ -650,18 +720,22 @@ pub fn inspect_gguf_file(
         None => (None, 0.0),
     };
 
-    // Exact per-layer GQA KV cache formula: 2 (K+V) * head_count_kv * head_dim * ctx * kv_bytes
-    let head_dim = if head_count > 0 {
-        embedding_length as f64 / head_count as f64
-    } else {
-        128.0
-    };
+    // Exact per-layer GQA KV cache formula: 2 (K+V) * head_count_kv * head_dim * ctx * kv_bytes,
+    // scaled per-layer when hybrid architectures use `full_attention_interval > 1`.
+    let head_dim = explicit_key_dim.map(|d| d as f64).unwrap_or_else(|| {
+        if head_count > 0 {
+            embedding_length as f64 / head_count as f64
+        } else {
+            128.0
+        }
+    });
     let kv_bpe = kv_bytes_per_elem(kv_quant);
     let eff_ctx = target_context.min(context_length.max(4096)) as f64;
     let per_layer_kv_mb =
         (2.0 * head_count_kv as f64 * head_dim * eff_ctx * kv_bpe) / (1024.0 * 1024.0);
 
-    let fallback_layer_mb = (file_size_mb * 0.90) / block_count as f64;
+    let active_resident_mb = (file_size_mb - acc.lazy_engram_bytes / (1024.0 * 1024.0)).max(64.0);
+    let fallback_layer_mb = (active_resident_mb * 0.90) / block_count as f64;
     let mut per_layer_profiles = Vec::with_capacity(block_count as usize);
     let exact_tensor_table =
         kv_count <= 4096 && parsed_tensors == expected_total_tensors && expected_total_tensors > 0;
@@ -677,12 +751,22 @@ pub fn inspect_gguf_file(
             } else {
                 (fallback_layer_mb * 0.34, fallback_layer_mb * 0.66)
             };
+        let layer_kv_mb = if full_attn_interval > 1 {
+            if (i + 1) % (full_attn_interval as usize) == 0 {
+                per_layer_kv_mb
+            } else {
+                // Recurrent/linear-attention layers hold compact fixed state rather than O(ctx) KV.
+                2.0
+            }
+        } else {
+            per_layer_kv_mb
+        };
         per_layer_profiles.push(LayerFootprint {
             layer_index: i as u32,
             attention_weight_mb: attn_mb,
             ffn_or_expert_weight_mb: ffn_mb,
             total_weight_mb: attn_mb + ffn_mb,
-            kv_cache_mb: per_layer_kv_mb,
+            kv_cache_mb: layer_kv_mb,
             is_moe_layer: arch_mode == ModelArchMode::MoE && ffn_mb > attn_mb * 1.5,
         });
     }
@@ -690,7 +774,7 @@ pub fn inspect_gguf_file(
     let master_pinned_overhead_mb = if parsed_tensors > 0 && master_pinned_bytes > 0.0 {
         (master_pinned_bytes / (1024.0 * 1024.0)) + mmproj_size_mb
     } else {
-        (file_size_mb * 0.08).max(96.0) + mmproj_size_mb
+        (active_resident_mb * 0.08).max(96.0) + mmproj_size_mb
     };
 
     let estimated_params_b = ((file_size_mb * 1024.0 * 1024.0) / 0.58) / 1e9;
@@ -725,6 +809,7 @@ pub fn inspect_gguf_file(
         mmproj_path,
         mmproj_size_mb,
         master_pinned_overhead_mb,
+        lazy_engram_mb,
         per_layer_profiles,
         estimated_params_b,
         active_params_b,
@@ -1034,6 +1119,65 @@ mod tests {
             card.file_size_mb > 2.9,
             "expected sum of both shards >2.9 MB, got {}",
             card.file_size_mb
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separates_per_layer_token_embd_engram_from_pinned_overhead() {
+        let dir = std::env::temp_dir().join(format!(
+            "silica-engram-gguf-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes()); // 3 tensors
+        buf.extend_from_slice(&4u64.to_le_bytes()); // 4 KVs
+        write_gguf_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(&mut buf, "qwen4exp");
+        write_gguf_str(&mut buf, "qwen4exp.block_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        write_gguf_str(&mut buf, "qwen4exp.expert_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&64u32.to_le_bytes());
+        write_gguf_str(&mut buf, "qwen4exp.full_attention_interval");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+
+        // Tensor 1: token_embd (F32 = 4 B/elem => 16 MB)
+        for (tname, dims, ttype) in [
+            ("token_embd.weight", (2048u64, 2048u64), 0u32),
+            ("per_layer_token_embd.weight", (2048u64, 65536u64), 0u32),
+            ("blk.0.nextn.eh_proj.weight", (2048u64, 2048u64), 0u32),
+        ] {
+            write_gguf_str(&mut buf, tname);
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&dims.0.to_le_bytes());
+            buf.extend_from_slice(&dims.1.to_le_bytes());
+            buf.extend_from_slice(&ttype.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let path = dir.join("Qwen4-Test-IQ4_XS.gguf");
+        fs::write(&path, buf).unwrap();
+
+        let card = inspect_gguf_file(&path, 8192, "q8_0").expect("should parse engram gguf");
+        assert!(card.has_native_mtp, "nextn tensor must detect Native MTP");
+        assert!(
+            (card.lazy_engram_mb - 512.0).abs() < 1.0,
+            "per_layer_token_embd should be tracked in lazy_engram_mb (~512 MB), got {}",
+            card.lazy_engram_mb
+        );
+        assert!(
+            card.master_pinned_overhead_mb < 32.0,
+            "engram must not inflate master_pinned_overhead_mb, got {}",
+            card.master_pinned_overhead_mb
         );
         let _ = fs::remove_dir_all(&dir);
     }
