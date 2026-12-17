@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import csv
 import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -147,6 +149,7 @@ def start_master():
     if not binary.exists():
         raise RuntimeError(f"clusterd not built: {binary}")
     env = os.environ.copy()
+    env.setdefault("SILICA_DISABLE_ADB_AUTO_CONNECT", "1")
     if not env.get("SILICA_LLAMA_SERVER_BINARY"):
         found = shutil.which("llama-server")
         if found:
@@ -171,11 +174,19 @@ def adb_devices():
         output = subprocess.run(["adb", "devices"], capture_output=True, text=True, check=True).stdout
     except Exception:
         return []
-    return [
+    raw_targets = [
         line.split()[0]
         for line in output.splitlines()[1:]
         if line.strip().endswith("device")
     ]
+    by_hw = {}
+    for target in raw_targets:
+        res = subprocess.run(["adb", "-s", target, "shell", "getprop", "ro.serialno"], capture_output=True, text=True)
+        hw = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else target
+        existing = by_hw.get(hw)
+        if existing is None or (":" not in target and ":" in existing):
+            by_hw[hw] = target
+    return list(by_hw.values())
 
 
 def adb(serial, *args, check=True):
@@ -185,10 +196,11 @@ def adb(serial, *args, check=True):
     return result.stdout.strip()
 
 
-def start_workers(handshake_only=False):
-    serials = adb_devices()[:10]
+def start_workers(handshake_only=False, serials=None):
+    serials = (serials if serials is not None else adb_devices())[:10]
+    base_port = int(os.environ.get("SILICA_BASE_RPC_PORT", "50055"))
     for index, serial in enumerate(serials):
-        control_port = 50055 + index
+        control_port = base_port + index
         ggml_rpc_port = control_port + 1000
         adb(serial, "reverse", f"tcp:{MASTER_PORT}", f"tcp:{MASTER_PORT}")
         adb(serial, "forward", f"tcp:{control_port}", f"tcp:{control_port}")
@@ -275,12 +287,13 @@ def _is_excluded_path(path):
     return False
 
 
-def wait_workers(expected, timeout=60, settle_timeout=12):
+def wait_workers(expected, timeout=90, settle_timeout=12, require_native=True):
     deadline = time.time() + timeout
     workers = []
     while time.time() < deadline:
         count, workers = worker_count()
-        if count >= expected:
+        native_ready = all(w.get("native_rpc_ready") for w in workers)
+        if count >= expected and (not require_native or native_ready):
             break
         time.sleep(1)
     if expected <= 0 or len(workers) < expected:
@@ -293,7 +306,8 @@ def wait_workers(expected, timeout=60, settle_timeout=12):
     while time.time() < settle_deadline:
         time.sleep(1.5)
         count, current = worker_count()
-        if count >= expected:
+        native_ready = all(w.get("native_rpc_ready") for w in current)
+        if count >= expected and (not require_native or native_ready):
             workers = current
             if all((w.get("pkt_loss_pct") or 0.0) <= 0.1 for w in workers):
                 clean_polls += 1
@@ -379,12 +393,13 @@ def wait_upstream(timeout=120):
     raise RuntimeError(f"llama-server did not become healthy: {last_error}")
 
 
-def chat_once(prompt, max_tokens=64, timeout=300):
+def chat_once(prompt, max_tokens=64, timeout=300, seed=42):
     payload = {
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,
+        "seed": seed,
     }
     request = urllib.request.Request(
         BASE_URL + "/v1/chat/completions",
@@ -403,10 +418,17 @@ def chat_once(prompt, max_tokens=64, timeout=300):
     msg = (result.get("choices") or [{}])[0].get("message") or {}
     predicted_tps = timings.get("predicted_per_second")
     prompt_tps = timings.get("prompt_per_second")
+    prompt_n = int(timings.get("prompt_n") or prompt_tokens)
+    predicted_n = int(timings.get("predicted_n") or completion_tokens)
     return {
         "elapsed_s": round(elapsed, 3),
         "completion_tokens": completion_tokens,
         "prompt_tokens": prompt_tokens,
+        "prompt_n": prompt_n,
+        "prompt_ms": round(float(timings["prompt_ms"]), 2) if timings.get("prompt_ms") is not None else None,
+        "predicted_n": predicted_n,
+        "predicted_ms": round(float(timings["predicted_ms"]), 2) if timings.get("predicted_ms") is not None else None,
+        "cache_n": int(timings["cache_n"]) if timings.get("cache_n") is not None else None,
         "tokens_per_s": round(float(predicted_tps), 2)
         if predicted_tps
         else (round(completion_tokens / elapsed, 2) if elapsed > 0 else 0.0),
@@ -417,12 +439,80 @@ def chat_once(prompt, max_tokens=64, timeout=300):
     }
 
 
-def chat_stream(prompt, max_tokens=64, timeout=300):
+def validate_workers_ready(expected, workers, require_native=True):
+    """Return an error when the benchmark would otherwise proceed under-provisioned.
+
+    Reloading with fewer than the requested workers silently produces a master-only
+    plan, which is not the topology being measured.
+    """
+    if expected <= 0:
+        return None
+    if len(workers) < expected:
+        return f"only {len(workers)}/{expected} workers registered"
+    if require_native:
+        pending = [
+            str(w.get("node_id") or w.get("nodeId") or "unknown")
+            for w in workers
+            if not w.get("native_rpc_ready") and not w.get("nativeRpcReady")
+        ]
+        if pending:
+            return f"workers not native RPC ready: {', '.join(pending)}"
+    return None
+
+
+def validate_rpc_consistency(planned_worker_layers, cli_args, fallback_active):
+    """Return reasons a distributed plan was silently loaded master-only.
+
+    `/api/cluster/plan` is a preview. If a worker prepare/verify step fails, the
+    master can reload a master-only fallback plan while the preview still lists
+    worker layers. Without a fallback flag the report looks like a successful
+    distributed run; require the loaded CLI and the flag to agree.
+    """
+    issues = []
+    has_rpc = "--rpc" in cli_args
+    if planned_worker_layers > 0 and not has_rpc and not fallback_active:
+        issues.append(
+            f"plan assigns {planned_worker_layers} worker layers but loaded CLI has no --rpc "
+            "and rpcFallbackActive is false"
+        )
+    if has_rpc and planned_worker_layers == 0:
+        issues.append("loaded CLI has --rpc but the plan assigns no worker layers")
+    return issues
+
+
+def validate_agentic_run(run, target_prompt_tokens):
+    """Return human-readable reasons a long-context run did not actually execute.
+
+    llama-server can return HTTP 200 with an empty stream (e.g. prompt rejected by the
+    cache/KV path) or an inline SSE error event before `[DONE]`, which previously
+    landed in the report as `0 tok/s` instead of a failure. Treat stream errors and
+    missing usage/prompt accounting as stage failures.
+    """
+    issues = []
+    stream_error = run.get("error")
+    if stream_error:
+        issues.append(f"stream error: {stream_error}")
+    completion = int(run.get("completion_tokens") or 0)
+    prompt_n = int(run.get("prompt_n") or 0)
+    if completion <= 0:
+        issues.append("no completion tokens")
+    minimum_prompt = max(1, int(target_prompt_tokens * 0.5))
+    if prompt_n < minimum_prompt:
+        issues.append(
+            f"prompt_n {prompt_n} below half of target {target_prompt_tokens}"
+        )
+    if completion > 0 and run.get("ttft_s") is None:
+        issues.append("no TTFT reported")
+    return issues
+
+
+def chat_stream(prompt, max_tokens=64, timeout=300, seed=42):
     payload = {
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,
+        "seed": seed,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -438,6 +528,13 @@ def chat_stream(prompt, max_tokens=64, timeout=300):
     prompt_tokens = 0
     predicted_tps = None
     prompt_tps = None
+    prompt_ms = None
+    predicted_ms = None
+    prompt_n = None
+    predicted_n = None
+    cache_n = None
+    stream_error = None
+    text_parts = []
     with LOCAL_OPENER.open(request, timeout=timeout) as response:
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -450,10 +547,21 @@ def chat_stream(prompt, max_tokens=64, timeout=300):
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            err_obj = chunk.get("error")
+            if err_obj:
+                if isinstance(err_obj, dict):
+                    code = err_obj.get("code")
+                    msg = err_obj.get("message") or json.dumps(err_obj)
+                    stream_error = f"{code}: {msg}" if code else str(msg)
+                else:
+                    stream_error = str(err_obj)
             choices = chunk.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
-                if first_token_s is None and (delta.get("content") or delta.get("reasoning_content")):
+                piece = delta.get("content") or ""
+                if piece:
+                    text_parts.append(piece)
+                if first_token_s is None and (piece or delta.get("reasoning_content")):
                     first_token_s = time.perf_counter() - start
             usage = chunk.get("usage") or {}
             completion_tokens = max(completion_tokens, int(usage.get("completion_tokens", 0)))
@@ -463,17 +571,42 @@ def chat_stream(prompt, max_tokens=64, timeout=300):
                 predicted_tps = float(timings["predicted_per_second"])
             if timings.get("prompt_per_second"):
                 prompt_tps = float(timings["prompt_per_second"])
+            if timings.get("prompt_ms") is not None:
+                prompt_ms = float(timings["prompt_ms"])
+            if timings.get("predicted_ms") is not None:
+                predicted_ms = float(timings["predicted_ms"])
+            if timings.get("prompt_n") is not None:
+                prompt_n = int(timings["prompt_n"])
+            if timings.get("predicted_n") is not None:
+                predicted_n = int(timings["predicted_n"])
+            if timings.get("cache_n") is not None:
+                cache_n = int(timings["cache_n"])
     total_s = time.perf_counter() - start
+    usage_source = "timings" if predicted_n else ("usage" if completion_tokens else "missing")
+    if completion_tokens <= 0 and text_parts:
+        # Some llama-server builds omit the final usage/timings chunk on long streams.
+        # Count streamed content chunks so a real generation is not reported as zero,
+        # and label the estimate explicitly instead of silently trusting it.
+        completion_tokens = len(text_parts)
+        usage_source = "stream_chunks"
     return {
         "ttft_s": round(first_token_s, 3) if first_token_s is not None else None,
         "total_s": round(total_s, 3),
         "completion_tokens": completion_tokens,
         "prompt_tokens": prompt_tokens,
+        "prompt_n": prompt_n if prompt_n is not None else prompt_tokens,
+        "prompt_ms": round(prompt_ms, 2) if prompt_ms is not None else None,
+        "predicted_n": predicted_n if predicted_n is not None else completion_tokens,
+        "predicted_ms": round(predicted_ms, 2) if predicted_ms is not None else None,
+        "cache_n": cache_n,
         "tokens_per_s": round(predicted_tps, 2)
         if predicted_tps
         else (round(completion_tokens / total_s, 2) if total_s > 0 else 0.0),
         "wall_tokens_per_s": round(completion_tokens / total_s, 2) if total_s > 0 else 0.0,
         "prompt_per_s": round(prompt_tps, 2) if prompt_tps else None,
+        "usage_source": usage_source,
+        "error": stream_error,
+        "text_preview": "".join(text_parts)[:240],
     }
 
 
@@ -502,15 +635,46 @@ def inspect_model(path):
     }
 
 
-def benchmark_config(model_path, config, agentic_long_context=False, agentic_targets=None):
-    wait_engine_stopped(timeout=30)
-    if config.get("use_server_defaults"):
-        payload = {"model": str(model_path)}
-        if config.get("contextLength") and config["contextLength"] != 4096:
-            payload["config"] = {"contextLength": config["contextLength"]}
-    else:
-        payload = {"model": str(model_path), "config": config}
+def capture_cluster_telemetry():
+    _, state = http_json("/api/cluster/state", timeout=8)
+    _, hardware = http_json("/api/cluster/hardware", timeout=8)
+    state = state if isinstance(state, dict) else {}
+    hardware = hardware if isinstance(hardware, dict) else {}
+    workers_by_id = {
+        w.get("node_id"): w for w in (hardware.get("verifiedWorkers") or []) if w.get("node_id")
+    }
+    plan = state.get("plan") or {}
+    engine_status = state.get("engineStatus") or {}
+    nodes = []
+    for node in plan.get("nodes", []):
+        nid = node.get("nodeId")
+        hw = workers_by_id.get(nid, {})
+        nodes.append(
+            {
+                "node_id": nid,
+                "label": node.get("label"),
+                "os_type": node.get("osType"),
+                "temp_c": node.get("tempC") if node.get("tempC") is not None else hw.get("temp_c"),
+                "thermal_status": node.get("thermalStatus"),
+                "available_ram_mb": node.get("availableRamMb")
+                if node.get("availableRamMb") is not None
+                else hw.get("available_ram_mb"),
+                "swap_free_mb": hw.get("swap_free_mb"),
+                "worker_vm_swap_mb": hw.get("worker_vm_swap_mb"),
+                "allocated_layers": node.get("allocatedLayers"),
+                "allocated_mb": node.get("allocatedMb"),
+                "recent_lmk_kill": hw.get("recent_lmk_kill"),
+            }
+        )
+    return {
+        "rpc_fallback_active": bool(engine_status.get("rpcFallbackActive")),
+        "nodes": nodes,
+    }
+
+
+def reload_and_wait(payload, config_name):
     started = time.perf_counter()
+    meta = {}
     status, reload_result = http_json("/api/engine/reload?wait=true", payload, method="POST", timeout=300)
 
     if status in (409, 503) and isinstance(reload_result, dict) and reload_result.get("jobId"):
@@ -522,27 +686,185 @@ def benchmark_config(model_path, config, agentic_long_context=False, agentic_tar
     if status == 200 and isinstance(reload_result, dict) and reload_result.get("status") == "running" and reload_result.get("jobId"):
         ok, job = wait_reload_job(reload_result["jobId"], timeout=240)
         if not ok:
-            return {"config": config["name"], "error": job}
+            return None, {"config": config_name, "error": job}, {}
 
     if status != 200 or not reload_result.get("ok"):
-        return {"config": config["name"], "error": reload_result}
+        return None, {"config": config_name, "error": reload_result}, {}
+    if isinstance(reload_result, dict):
+        meta = {
+            "degraded_fallback": bool(reload_result.get("degradedFallback")),
+            "degraded_reason": reload_result.get("degradedReason"),
+            "rolled_back": bool(reload_result.get("rolledBack")),
+            "reload_cli_args": reload_result.get("cliArgs") or [],
+        }
     try:
         wait_upstream()
     except Exception as exc:
-        return {"config": config["name"], "error": str(exc)}
-    load_s = round(time.perf_counter() - started, 2)
+        return None, {"config": config_name, "error": str(exc)}, meta
+    return round(time.perf_counter() - started, 2), None, meta
+
+
+def run_thermal_soak(soak_minutes, interval_secs, max_gen_tokens, seed, csv_path):
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    lock = threading.Lock()
+    stop_event = threading.Event()
+    started = time.perf_counter()
+    deadline = started + soak_minutes * 60.0
+    turn_state = {"idx": 0, "tok_per_s": 0.0, "prompt_per_s": 0.0}
+
+    def sample_once():
+        snap = capture_cluster_telemetry()
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        elapsed_s = round(time.perf_counter() - started, 1)
+        with lock:
+            t_idx = turn_state["idx"]
+            t_tps = turn_state["tok_per_s"]
+            t_ptps = turn_state["prompt_per_s"]
+            for node in snap["nodes"]:
+                rows.append(
+                    {
+                        "timestamp": now_iso,
+                        "elapsed_s": elapsed_s,
+                        "node_id": node.get("node_id"),
+                        "label": node.get("label"),
+                        "os_type": node.get("os_type"),
+                        "temp_c": node.get("temp_c"),
+                        "thermal_status": node.get("thermal_status"),
+                        "available_ram_mb": node.get("available_ram_mb"),
+                        "swap_free_mb": node.get("swap_free_mb"),
+                        "worker_vm_swap_mb": node.get("worker_vm_swap_mb"),
+                        "allocated_layers": node.get("allocated_layers"),
+                        "turn_idx": t_idx,
+                        "tok_per_s": t_tps,
+                        "prompt_per_s": t_ptps,
+                        "rpc_fallback_active": snap["rpc_fallback_active"],
+                    }
+                )
+
+    def sampler_loop():
+        while not stop_event.is_set() and time.perf_counter() < deadline:
+            try:
+                sample_once()
+            except Exception:
+                pass
+            stop_event.wait(max(1.0, interval_secs))
+
+    sampler = threading.Thread(target=sampler_loop, daemon=True)
+    sampler.start()
+    soak_turns = []
+    try:
+        while time.perf_counter() < deadline:
+            res = chat_once(PROMPT, max_tokens=max_gen_tokens, timeout=300, seed=seed)
+            with lock:
+                turn_state["idx"] += 1
+                turn_state["tok_per_s"] = res.get("tokens_per_s") or 0.0
+                turn_state["prompt_per_s"] = res.get("prompt_per_s") or 0.0
+            soak_turns.append(
+                {
+                    "turn": turn_state["idx"],
+                    "tokens_per_s": res.get("tokens_per_s"),
+                    "prompt_per_s": res.get("prompt_per_s"),
+                    "completion_tokens": res.get("completion_tokens"),
+                }
+            )
+    finally:
+        stop_event.set()
+        sampler.join(timeout=5)
+        try:
+            sample_once()
+        except Exception:
+            pass
+
+    fieldnames = [
+        "timestamp",
+        "elapsed_s",
+        "node_id",
+        "label",
+        "os_type",
+        "temp_c",
+        "thermal_status",
+        "available_ram_mb",
+        "swap_free_mb",
+        "worker_vm_swap_mb",
+        "allocated_layers",
+        "turn_idx",
+        "tok_per_s",
+        "prompt_per_s",
+        "rpc_fallback_active",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return {"csv": str(csv_path), "samples": len(rows), "turns": len(soak_turns), "turn_metrics": soak_turns}
+
+
+def benchmark_config(
+    model_path,
+    config,
+    agentic_long_context=False,
+    agentic_targets=None,
+    seed=42,
+    max_gen_tokens=128,
+    short_prompt_tokens=0,
+    warm_reload=False,
+    soak_minutes=0.0,
+    soak_interval_secs=5.0,
+    soak_csv=None,
+    chat_timeout=600,
+):
+    wait_engine_stopped(timeout=30)
+    if config.get("use_server_defaults"):
+        payload = {"model": str(model_path)}
+        if config.get("contextLength") and config["contextLength"] != 4096:
+            payload["config"] = {"contextLength": config["contextLength"]}
+    else:
+        payload = {"model": str(model_path), "config": config}
+    load_s, err, load_meta = reload_and_wait(payload, config["name"])
+    if err is not None:
+        return err
+    warm_load_s = None
+    warm_load_meta = {}
+    if warm_reload:
+        wait_engine_stopped(timeout=30)
+        warm_load_s, warm_err, warm_load_meta = reload_and_wait(payload, config["name"])
+        if warm_err is not None:
+            return warm_err
     _, state = http_json("/api/cluster/state", timeout=10)
     plan = state.get("plan") or {}
     engine_status = state.get("engineStatus") or {}
     planned_cli_args = plan.get("cliArgs") or []
     actual_cli_args = engine_status.get("cliArgs") or planned_cli_args
+    planned_worker_layers = sum(
+        int(n.get("allocatedLayers") or n.get("allocated_layers") or 0)
+        for n in plan.get("nodes", [])
+        if not n.get("isMaster") and n.get("role") != "Master"
+    )
+    load_validation_errors = validate_rpc_consistency(
+        planned_worker_layers,
+        actual_cli_args,
+        bool(engine_status.get("rpcFallbackActive")),
+    )
+    if load_meta.get("degraded_fallback"):
+        load_validation_errors.append(
+            "reload degraded to master-only: "
+            + str(load_meta.get("degraded_reason") or "no reason returned")
+        )
     actual_ctx = extract_cli_flag(actual_cli_args, "-c")
     effective_ctx = int(actual_ctx or plan.get("effectiveContext") or config.get("contextLength") or 4096)
+    short_prompt = (
+        build_agentic_long_prompt(short_prompt_tokens)
+        if short_prompt_tokens and short_prompt_tokens > 0
+        else PROMPT
+    )
     agentic_runs = []
+    agentic_failures = []
+    soak_summary = None
     try:
-        chat_once(PROMPT, max_tokens=32)
-        measured = [chat_once(PROMPT, max_tokens=64) for _ in range(2)]
-        streamed = chat_stream(PROMPT, max_tokens=64)
+        chat_once(short_prompt, max_tokens=min(32, max_gen_tokens), timeout=chat_timeout, seed=seed)
+        measured = [chat_once(short_prompt, max_tokens=max_gen_tokens, timeout=chat_timeout, seed=seed) for _ in range(2)]
+        streamed = chat_stream(short_prompt, max_tokens=max_gen_tokens, timeout=chat_timeout, seed=seed)
         if agentic_long_context:
             if agentic_targets:
                 targets = sorted({
@@ -561,28 +883,54 @@ def benchmark_config(model_path, config, agentic_long_context=False, agentic_tar
             for target_tok in targets:
                 print(f"    agentic ~{target_tok} tok (eff_ctx={effective_ctx})...", flush=True)
                 long_prompt = build_agentic_long_prompt(target_tok)
-                res = chat_stream(long_prompt, max_tokens=192, timeout=900)
+                res = chat_stream(long_prompt, max_tokens=max(max_gen_tokens, 192), timeout=900, seed=seed)
                 res["target_prompt_tokens"] = target_tok
+                issues = validate_agentic_run(res, target_tok)
+                res["validation_errors"] = issues
+                if issues:
+                    agentic_failures.append({"target_prompt_tokens": target_tok, "issues": issues})
                 agentic_runs.append(res)
+        if soak_minutes and soak_minutes > 0 and soak_csv is not None:
+            print(f"    thermal soak {soak_minutes:.1f} min -> {soak_csv.name}...", flush=True)
+            soak_summary = run_thermal_soak(
+                soak_minutes,
+                soak_interval_secs,
+                max_gen_tokens,
+                seed,
+                soak_csv,
+            )
         error = None
     except Exception as exc:
         measured = []
         streamed = {}
         error = str(exc)
+    telemetry_snapshot = capture_cluster_telemetry()
     total_completion = sum(item["completion_tokens"] for item in measured)
     total_elapsed = sum(item["elapsed_s"] for item in measured)
     prompt_speeds = [item["prompt_per_s"] for item in measured if item.get("prompt_per_s")]
+    predicted_speeds = [item["tokens_per_s"] for item in measured if item.get("tokens_per_s")]
     return {
         "config": config["name"],
         "settings": config,
+        "seed": seed,
         "load_s": load_s,
+        "warm_load_s": warm_load_s,
+        "load_meta": load_meta,
+        "warm_load_meta": warm_load_meta,
         "measured": measured,
         "stream": streamed,
         "agentic_long_context": agentic_runs,
+        "agentic_validation_failures": agentic_failures,
+        "soak": soak_summary,
+        "telemetry_snapshot": telemetry_snapshot,
         "prompt_per_s": round(sum(prompt_speeds) / len(prompt_speeds), 2) if prompt_speeds else (streamed.get("prompt_per_s") or 0.0),
-        "tokens_per_s": round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0,
+        "tokens_per_s": round(sum(predicted_speeds) / len(predicted_speeds), 2)
+        if predicted_speeds
+        else (round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0),
+        "wall_tokens_per_s": round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0,
         "error": error,
         "actual_cli_args": actual_cli_args,
+        "load_validation_errors": load_validation_errors,
         "rpc_fallback_active": bool(engine_status.get("rpcFallbackActive")),
         "rpc_fallback_reason": engine_status.get("rpcFallbackReason"),
         "plan": {
@@ -600,13 +948,21 @@ def benchmark_config(model_path, config, agentic_long_context=False, agentic_tar
             "tier_allocations": plan.get("tierAllocations", []),
             "nodes": [
                 {
+                    "node_id": node.get("nodeId"),
                     "label": node.get("label"),
                     "role": node.get("role"),
+                    "osType": node.get("osType"),
+                    "os_type": node.get("osType"),
                     "allocated_layers": node.get("allocatedLayers"),
                     "layer_start": node.get("layerStart"),
                     "layer_end": node.get("layerEnd"),
                     "share_pct": node.get("sharePct"),
+                    "safe_ram_mb": node.get("safeRamMb"),
+                    "allocated_mb": node.get("allocatedMb"),
                     "kv_cache_mb": node.get("kvCacheMb"),
+                    "estimatedTokPerSec": node.get("estimatedTokPerSec"),
+                    "estimated_tok_per_s": node.get("estimatedTokPerSec"),
+                    "pruned": node.get("pruned"),
                     "rtt_ms": node.get("rttMs"),
                     "bandwidth_mbps": node.get("bandwidthMbps"),
                     "pkt_loss_pct": node.get("pktLossPct"),
@@ -719,6 +1075,8 @@ def markdown_report(report):
             if item.get("rpc_fallback_active"):
                 reason = item.get("rpc_fallback_reason") or "master-only fallback"
                 lines.append(f"- RPC fallback: active ({reason})")
+            for error in item.get("load_validation_errors") or []:
+                lines.append(f"- LOAD VALIDATION FAILURE: {error}")
             lines.append(f"- KV cache total: {item['plan']['kv_cache_total_mb']:.1f} MB; safe pool: {item['plan']['total_safe_pool_mb']:.0f} MB; model need: {item['plan']['needed_mb']:.0f} MB")
             lines.append(f"- Measured runs: {json.dumps(item['measured'])}")
             lines.append(f"- Stream: {json.dumps(item['stream'])}")
@@ -729,7 +1087,7 @@ def markdown_report(report):
                 lines.append("  | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
                 for run in item["agentic_long_context"]:
                     lines.append(
-                        f"  | {run.get('target_prompt_tokens', '-')} | {run.get('prompt_tokens', '-')} | "
+                        f"  | {run.get('target_prompt_tokens', '-')} | {run.get('prompt_n', run.get('prompt_tokens', '-'))} | "
                         f"{run.get('completion_tokens', '-')} | {run.get('ttft_s', '-')} | "
                         f"{run.get('prompt_per_s', '-')} | {run.get('tokens_per_s', '-')} | {run.get('total_s', '-')} |"
                     )
@@ -767,6 +1125,14 @@ def main():
     parser.add_argument("--config", action="append", default=[], help="Config name filter (repeatable)")
     parser.add_argument("--agentic-long-context", action="store_true", help="Run long-context agentic prompt benchmarks")
     parser.add_argument("--agentic-targets", default="", help="Comma-separated prompt token targets (e.g. 2048,4096,8192)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic sampler seed (default 42)")
+    parser.add_argument("--max-gen-tokens", type=int, default=128, help="Generated tokens per measured prompt (default 128)")
+    parser.add_argument("--short-prompt-tokens", type=int, default=0, help="If >0, build a synthetic prompt of N target tokens instead of the 1-line prompt")
+    parser.add_argument("--chat-timeout", type=int, default=600, help="Per-request HTTP chat timeout in seconds (default 600)")
+    parser.add_argument("--warm-reload", action="store_true", help="Reload each config twice to compare cold vs warm (-c) load times")
+    parser.add_argument("--soak-minutes", type=float, default=0.0, help="Run continuous thermal/memory soak after benchmark suite")
+    parser.add_argument("--soak-interval-secs", type=float, default=5.0, help="Soak CSV telemetry poll interval (default 5s)")
+    parser.add_argument("--soak-csv", default="", help="Optional CSV path for soak samples (default reports/soak-thermal-memory.csv)")
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
     BASE_URL = args.base_url.rstrip("/")
@@ -774,6 +1140,11 @@ def main():
     agentic_targets = [
         int(x.strip()) for x in args.agentic_targets.split(",") if x.strip().isdigit()
     ]
+    soak_csv_path = (
+        pathlib.Path(args.soak_csv)
+        if args.soak_csv.strip()
+        else (pathlib.Path(args.output_dir) / "soak-thermal-memory.csv")
+    )
 
     output_dir = pathlib.Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -786,7 +1157,15 @@ def main():
         wait_engine_stopped(timeout=30)
         if not args.skip_workers:
             serials = start_workers(handshake_only=args.handshake_only)
-            wait_workers(len(serials))
+            ready_workers = wait_workers(
+                len(serials), require_native=not args.handshake_only
+            )
+            worker_error = validate_workers_ready(
+                len(serials), ready_workers, require_native=not args.handshake_only
+            )
+            if worker_error:
+                print(f"Worker startup failed: {worker_error}", file=sys.stderr)
+                return 1
 
         hardware_snapshot = http_json("/api/cluster/hardware", timeout=10)[1]
         initial_workers = hardware_snapshot.get("verifiedWorkers", [])
@@ -819,6 +1198,14 @@ def main():
                             config,
                             agentic_long_context=args.agentic_long_context,
                             agentic_targets=agentic_targets or None,
+                            seed=args.seed,
+                            max_gen_tokens=args.max_gen_tokens,
+                            short_prompt_tokens=args.short_prompt_tokens,
+                            warm_reload=args.warm_reload,
+                            soak_minutes=args.soak_minutes,
+                            soak_interval_secs=args.soak_interval_secs,
+                            soak_csv=soak_csv_path if (args.soak_minutes > 0 and index == 0) else None,
+                            chat_timeout=args.chat_timeout,
                         )
                     )
                 except Exception as exc:

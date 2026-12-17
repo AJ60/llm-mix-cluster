@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path
-        name="pdf_reports"
-        path="pdf_reports/" />
-    <files-path
-        name="csv_datasets"
-        path="csv_datasets/" />
+        name="private_models"
+        path="private_models/" />
 </paths>

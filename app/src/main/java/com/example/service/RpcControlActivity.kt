@@ -3,7 +3,9 @@ package com.example.service
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.util.Log
 
 class RpcControlActivity : Activity() {
@@ -13,9 +15,23 @@ class RpcControlActivity : Activity() {
         private const val MAX_SECRET_LENGTH = 256
         private val TRUSTED_EXTERNAL_CALLERS = setOf("com.android.shell", "android")
 
+        internal fun isTrustedLauncher(
+            launchedUid: Int?,
+            launchedPkg: String?,
+            selfUid: Int,
+            selfPkg: String
+        ): Boolean {
+            if (launchedUid != null) {
+                return launchedUid == selfUid ||
+                    launchedUid == Process.SHELL_UID ||
+                    launchedUid == Process.SYSTEM_UID
+            }
+            if (launchedPkg.isNullOrBlank()) return false
+            return launchedPkg == selfPkg || launchedPkg in TRUSTED_EXTERNAL_CALLERS
+        }
+
         internal fun isTrustedCallerPackage(callerPkg: String?, selfPkg: String): Boolean {
-            if (callerPkg.isNullOrBlank()) return true
-            return callerPkg == selfPkg || callerPkg in TRUSTED_EXTERNAL_CALLERS
+            return isTrustedLauncher(null, callerPkg, -1, selfPkg)
         }
 
         internal fun isValidRpcPort(port: Int): Boolean {
@@ -40,9 +56,18 @@ class RpcControlActivity : Activity() {
 
         // Block third-party apps from spoofing worker configuration while keeping
         // in-app launches and `adb shell am start` headless automation working.
-        val callerPkg = callingPackage ?: referrer?.host
-        if (!isTrustedCallerPackage(callerPkg, packageName)) {
-            Log.w(TAG, "Rejected untrusted RpcControlActivity caller: $callerPkg")
+        val launchedUid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { launchedFromUid }.getOrNull()?.takeIf { it >= 0 }
+        } else {
+            null
+        }
+        val launchedPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { launchedFromPackage }.getOrNull() ?: callingPackage ?: referrer?.host
+        } else {
+            callingPackage ?: referrer?.host
+        }
+        if (!isTrustedLauncher(launchedUid, launchedPkg, Process.myUid(), packageName)) {
+            Log.w(TAG, "Rejected untrusted RpcControlActivity caller: uid=$launchedUid pkg=$launchedPkg")
             finish()
             return
         }
@@ -93,6 +118,12 @@ class RpcControlActivity : Activity() {
             putExtra(RpcService.EXTRA_CLUSTER_SECRET, clusterSecret)
             if (rawApiToken != null) {
                 putExtra(RpcService.EXTRA_API_TOKEN, rawApiToken)
+            }
+            if (incoming.hasExtra(RpcService.EXTRA_USB_ONLY)) {
+                putExtra(
+                    RpcService.EXTRA_USB_ONLY,
+                    incoming.getBooleanExtra(RpcService.EXTRA_USB_ONLY, true)
+                )
             }
             putExtra(
                 RpcService.EXTRA_FORCE_EMBEDDED_RPC,

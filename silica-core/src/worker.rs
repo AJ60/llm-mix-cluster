@@ -7,10 +7,8 @@
 
 use crate::discovery::{discover_master_udp, WorkerRegisterRequest};
 use crate::hardware::probe_real_host_hardware;
-use crate::planner::{
-    node_os_from_host, safe_ram_cap_mb_for_os, NodeOs, WorkerLoadPhase, WorkerLoadState,
-    SAFE_RAM_PERCENT_DEFAULT,
-};
+use crate::memory_policy::{node_os_from_host, safe_ram_cap_mb_for_os, SAFE_RAM_PERCENT_DEFAULT};
+use crate::planner::{NodeOs, WorkerLoadPhase, WorkerLoadState};
 use axum::{
     extract::{Request, State},
     http::{header, StatusCode},
@@ -471,6 +469,19 @@ fn apply_unload(state: &mut WorkerLoadState, native_ready: bool, reason: Option<
     state.updated_at_ms = now_ms();
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn worker_control_auth(
     State(state): State<WorkerControlState>,
     request: Request,
@@ -482,7 +493,7 @@ async fn worker_control_auth(
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|token| token == expected)
+            .map(|token| constant_time_str_eq(token.trim(), expected))
             .unwrap_or(false);
         if !authorized {
             return (
@@ -793,13 +804,17 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         );
     }
 
-    let safe_cap_mb = safe_ram_cap_mb_for_os(
+    let raw_cap = safe_ram_cap_mb_for_os(
         worker_os,
         hw.total_ram_mb,
         hw.available_ram_mb,
         SAFE_RAM_PERCENT_DEFAULT,
-    )
-    .max(256.0) as u64;
+    );
+    let safe_cap_mb = if worker_os == NodeOs::Android {
+        raw_cap as u64
+    } else {
+        raw_cap.max(256.0) as u64
+    };
     let mut rpc_child = spawn_rpc(&opts, hw.big_cores, safe_cap_mb);
     let mut paused = false;
     let (mut measured_tflops, mut calibration_score) = calibrate_compute_tflops(hw.big_cores);
@@ -831,6 +846,17 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let api_token = std::env::var("CLUSTER_API_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty());
+    let bind_is_loopback = opts
+        .bind_host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or_else(|_| opts.bind_host.eq_ignore_ascii_case("localhost"));
+    if !bind_is_loopback && api_token.is_none() {
+        return Err(format!(
+            "Refusing to bind non-loopback worker control/RPC on {} without CLUSTER_API_TOKEN.",
+            opts.bind_host
+        ));
+    }
     let advertise_ip = if opts.bind_host == "0.0.0.0" {
         local_ip_for_master(&master_ip)
     } else {
@@ -964,13 +990,17 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     .map(|c| matches!(c.try_wait(), Ok(None)))
                     .unwrap_or(false);
                 native_rpc_state.store(live_child, Ordering::Relaxed);
-                let fresh_cap = safe_ram_cap_mb_for_os(
+                let raw_fresh = safe_ram_cap_mb_for_os(
                     worker_os,
                     snap.total_ram_mb,
                     snap.available_ram_mb,
                     SAFE_RAM_PERCENT_DEFAULT,
-                )
-                .max(256.0);
+                );
+                let fresh_cap = if worker_os == NodeOs::Android {
+                    raw_fresh
+                } else {
+                    raw_fresh.max(256.0)
+                };
                 *safe_cap_state.write().await = fresh_cap;
                 let current_load_state = load_state.read().await.clone();
 

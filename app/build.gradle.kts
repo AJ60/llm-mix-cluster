@@ -11,7 +11,7 @@ plugins {
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
-  ndkVersion = "26.1.10909125"
+  ndkVersion = "27.3.13750724"
 
   defaultConfig {
     applicationId = "com.aistudio.clusterlab.kxmpzq"
@@ -38,7 +38,24 @@ android {
           "-DSILICA_WITH_GGML=$silicaWithGgml",
           "-DSILICA_WITH_VULKAN=$silicaWithVulkan",
         )
-        targets += listOf("rpc_server_probe", "rpc_server_exec", "rpc_server_exec_v82")
+        val cmakeTargets = mutableListOf("rpc_server_probe", "rpc_server_exec")
+        if (silicaWithGgml) {
+          cmakeTargets += listOf(
+            "llama",
+            "silica_standalone_jni",
+            "ggml",
+            "ggml-base",
+            "ggml-rpc",
+            "ggml-cpu-android_armv8.0_1",
+            "ggml-cpu-android_armv8.2_1",
+            "ggml-cpu-android_armv8.2_2",
+            "ggml-cpu-android_armv8.6_1"
+          )
+          if (silicaWithVulkan) {
+            cmakeTargets += "ggml-vulkan"
+          }
+        }
+        targets += cmakeTargets
       }
     }
   }
@@ -47,6 +64,10 @@ android {
     cmake {
       path = file("src/main/cpp/CMakeLists.txt")
       version = "3.22.1"
+      if (System.getProperty("os.name").lowercase().contains("windows")) {
+        // Keep KleidiAI .S/.o FetchContent paths under Windows 260-char MAX_PATH.
+        buildStagingDirectory = file("${System.getProperty("user.home")}/.scxx")
+      }
     }
   }
   packaging {
@@ -55,6 +76,7 @@ android {
       // librpc_server_exec*.so directly (Android W^X blocks exec from app data dir, and
       // extractNativeLibs=false skips unpacking .so binaries from base.apk).
       useLegacyPackaging = true
+      excludes += setOf("**/libggml-cpu-android_armv9*.so")
     }
   }
 
@@ -180,4 +202,8 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
+}
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
 }

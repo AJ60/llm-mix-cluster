@@ -14,6 +14,10 @@
 
 use crate::gguf::{GgufModelCard, LayerFootprint, ModelArchMode};
 use crate::history::LearnedProfile;
+pub use crate::memory_policy::{
+    android_safe_ram_cap_mb, clamp_safe_ram_percent, desktop_safe_ram_cap_mb,
+    effective_available_ram_mb, SAFE_RAM_PERCENT_DEFAULT,
+};
 use crate::speculative::SpeculativeMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -150,6 +154,14 @@ pub struct LiveNodeInput {
     /// Worker-reported Android physical-RAM ceiling percent (clamped 25..=50 by the registry).
     #[serde(default)]
     pub safe_ram_percent_override: Option<u32>,
+    #[serde(default)]
+    pub worker_vm_swap_mb: f64,
+    #[serde(default)]
+    pub recent_lmk_kill: bool,
+    /// Android worker's own spawn-gate cap (`localMaxSafeCapMb`). The planner must never
+    /// plan a shard above it: `/worker/prepare` rejects `expectedMb > min(requested, local)`.
+    #[serde(default)]
+    pub reported_safe_cap_mb: f64,
 }
 
 fn serialize_manual_tensor_split<S>(
@@ -197,6 +209,16 @@ where
         }
         None => None,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTopology {
+    #[default]
+    Auto,
+    SoloMaster,
+    ShardedRpcLayer,
+    ReplicaPool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +279,12 @@ pub struct ModelLoadConfig {
     pub ubatch_size: u32,
     #[serde(alias = "enableJinja")]
     pub enable_jinja: bool,
+    #[serde(default, alias = "executionTopology")]
+    pub execution_topology: ExecutionTopology,
+    #[serde(default, alias = "routerMode")]
+    pub router_mode: bool,
+    #[serde(default, alias = "modelsDir")]
+    pub models_dir: Option<String>,
 }
 
 impl ModelLoadConfig {
@@ -339,6 +367,9 @@ impl Default for ModelLoadConfig {
             batch_size: 1024,
             ubatch_size: 256,
             enable_jinja: true,
+            execution_topology: ExecutionTopology::Auto,
+            router_mode: false,
+            models_dir: None,
         }
     }
 }
@@ -370,9 +401,6 @@ pub struct PlannedNodeAllocation {
     pub handoff_count: u32,
     pub estimated_handoff_ms: f64,
     pub native_rpc_ready: bool,
-    /// Telemetry only: OEM RAM Boost/zram never contributes to `safe_cap_mb` or `vram_safe_mb`.
-    #[serde(default)]
-    pub ram_boost_mb: f64,
     #[serde(default)]
     pub ram_boost_tier: Option<String>,
     #[serde(default)]
@@ -427,8 +455,6 @@ pub struct TierAllocation {
     pub alloc_mb: f64,
     pub safe_cap_mb: f64,
     pub tensor_split_pct: f64,
-    /// Telemetry only: reported for display, never added to any memory cap.
-    pub ram_boost_mb: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,6 +497,8 @@ pub struct ClusterPlanOutput {
     pub worker_endpoints: Vec<String>,
     #[serde(default)]
     pub invariant_errors: Vec<String>,
+    #[serde(default)]
+    pub estimated_cluster_tok_per_sec: f64,
     pub nodes: Vec<PlannedNodeAllocation>,
     pub cli_args: Vec<String>,
     #[serde(default, rename = "planExplanation")]
@@ -598,80 +626,10 @@ pub fn validate_plan_invariants(
     }
 }
 
-/// Physical-RAM policy bounds shared by the planner, the Rust worker spawn gate and the
-/// Android worker's `SILICA_SAFE_CAP_MB` spawn gate (`DynamicLoadBalancer.androidSpawnSafeCapMb`).
-pub const SAFE_RAM_PERCENT_MIN: u32 = 25;
-pub const SAFE_RAM_PERCENT_MAX: u32 = 50;
-pub const SAFE_RAM_PERCENT_DEFAULT: u32 = 45;
-
-pub fn clamp_safe_ram_percent(percent: u32) -> u32 {
-    percent.clamp(SAFE_RAM_PERCENT_MIN, SAFE_RAM_PERCENT_MAX)
-}
-
-/// Android: (<= pct% of physical MemTotal) AND (<= 80% MemAvailable minus a small OS reserve).
-/// zram/RAM-Boost is deliberately excluded: a resident shard must fit in physical RAM.
-pub fn android_safe_ram_cap_mb(
-    total_ram_mb: f64,
-    available_ram_mb: f64,
-    safe_ram_percent: u32,
-) -> f64 {
-    let pct = clamp_safe_ram_percent(safe_ram_percent) as f64;
-    let reserve = 256.0_f64.min(available_ram_mb * 0.15);
-    let avail_cap = (available_ram_mb * 0.80 - reserve).max(0.0);
-    let total_cap = (total_ram_mb * pct / 100.0).max(0.0);
-    avail_cap.min(total_cap)
-}
-
-/// Desktop/edge: OS headroom (85% of available or total minus an 18% / 768 MB reserve).
-pub fn desktop_safe_ram_cap_mb(os: NodeOs, total_ram_mb: f64, available_ram_mb: f64) -> f64 {
-    match os {
-        NodeOs::Windows => {
-            let reserve = (total_ram_mb * 0.22).max(2048.0);
-            (available_ram_mb - reserve * 0.35)
-                .min((total_ram_mb - reserve).max(0.0))
-                .max(0.0)
-        }
-        _ => {
-            let reserve = (total_ram_mb * 0.18).max(768.0);
-            (available_ram_mb * 0.85)
-                .min((total_ram_mb - reserve).max(0.0))
-                .max(0.0)
-        }
-    }
-}
-
-/// NodeOs-branched safe physical RAM cap: the single policy every spawn gate uses.
-pub fn safe_ram_cap_mb_for_os(
-    os: NodeOs,
-    total_ram_mb: f64,
-    available_ram_mb: f64,
-    safe_ram_percent: u32,
-) -> f64 {
-    match os {
-        NodeOs::Android => {
-            android_safe_ram_cap_mb(total_ram_mb, available_ram_mb, safe_ram_percent)
-        }
-        _ => desktop_safe_ram_cap_mb(os, total_ram_mb, available_ram_mb),
-    }
-}
-
-/// Maps a host probe (`os_name`/`arch`) to the `NodeOs` branch used for the RAM policy.
-pub fn node_os_from_host(os_name: &str, arch: &str) -> NodeOs {
-    match os_name.to_ascii_lowercase().as_str() {
-        "android" => NodeOs::Android,
-        "windows" => NodeOs::Windows,
-        "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
-        "webgpu" => NodeOs::WebGPU,
-        // The Linux probe reports `os_name = "linux"` on Android too; trust the target.
-        _ if cfg!(target_os = "android") => NodeOs::Android,
-        _ if arch == "aarch64" || arch == "arm" => NodeOs::EdgeArm,
-        _ => NodeOs::Linux,
-    }
-}
-
 /// Evaluates non-root safe physical memory cap:
-/// - Android: <= `safe_ram_percent_override` (clamped 25..=50, default 45) of physical MemTotal
-///   AND <= 80% MemAvailable (ignoring zram).
+/// - Android: <= `safe_ram_percent_override` (clamped 25..=50, default 45) of physical MemTotal,
+///   <= 80% MemAvailable minus reserve, AND <= MemAvailable - 512 MB (0 when avail <= 768 MB).
+///   Credits `load_state.resident_shard_mb` during live replans so loaded workers stay stable.
 /// - Windows/Linux/EdgeARM: respects OS headroom (85% of available, total minus reserve).
 pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
     let (thermal_state, scale) = match node.os {
@@ -699,19 +657,41 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
         }
     };
 
+    let eff_avail_mb = effective_available_ram_mb(
+        node.is_master,
+        node.total_ram_mb,
+        node.available_ram_mb,
+        node.load_state.as_ref(),
+    );
+    let resident_credit_mb = (eff_avail_mb - node.available_ram_mb.max(0.0)).max(0.0);
+
     let (raw_ram_cap, raw_vram_cap) = match node.os {
         NodeOs::Android => {
             let phys_cap = android_safe_ram_cap_mb(
                 node.total_ram_mb,
-                node.available_ram_mb,
+                eff_avail_mb,
                 node.safe_ram_percent_override
                     .unwrap_or(SAFE_RAM_PERCENT_DEFAULT),
             );
+            // The device computes its own spawn gate at service start and rejects
+            // `expectedMb > min(requested, localMaxSafeCapMb)`. Honor that reported cap
+            // so a plan is never emitted that the worker is guaranteed to reject.
+            let reported_cap = node.reported_safe_cap_mb.max(0.0);
+            let phys_cap = if reported_cap > 0.0 {
+                phys_cap.min(reported_cap)
+            } else {
+                phys_cap
+            };
             // RAM-Boost/zram is telemetry only: a resident worker shard must fit in
             // physical RAM, otherwise the Android process is LMK-killed mid-load.
-            let vram_cap = if node.vram_free_mb > 0.0 {
+            let vram_cap = if phys_cap > 0.0 && node.vram_free_mb > 0.0 {
+                let eff_vram_free = if node.vram_total_mb > 0.0 {
+                    (node.vram_free_mb + resident_credit_mb).min(node.vram_total_mb)
+                } else {
+                    node.vram_free_mb + resident_credit_mb
+                };
                 let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
-                (node.vram_free_mb - vram_reserve).clamp(0.0, phys_cap)
+                (eff_vram_free - vram_reserve).clamp(0.0, phys_cap)
             } else {
                 0.0
             };
@@ -719,8 +699,7 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Windows => {
-            let ram_cap =
-                desktop_safe_ram_cap_mb(NodeOs::Windows, node.total_ram_mb, node.available_ram_mb);
+            let ram_cap = desktop_safe_ram_cap_mb(NodeOs::Windows, node.total_ram_mb, eff_avail_mb);
             // Windows WDDM VRAM cliff protection: reserve 12% or 512MB minimum on Windows GPUs.
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.12).max(512.0);
@@ -731,8 +710,7 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             (ram_cap, vram_cap)
         }
         NodeOs::Linux | NodeOs::EdgeArm | NodeOs::WebGPU => {
-            let ram_cap =
-                desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, node.available_ram_mb);
+            let ram_cap = desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, eff_avail_mb);
             let vram_cap = if node.vram_free_mb > 0.0 {
                 let vram_reserve = (node.vram_total_mb * 0.08).max(256.0);
                 (node.vram_free_mb - vram_reserve).max(0.0)
@@ -777,18 +755,28 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
         "-nkvo",
         "--slot-save-path",
         "-ot",
+        "--override-tensor",
+        "-ncmoe",
+        "--n-cpu-moe",
         "-t",
         "-b",
         "-ub",
         "--cont-batching",
         "--cache-reuse",
+        "--cache-ram",
+        "-cram",
         "-lm",
+        "--load-mode",
         "-dev",
+        "--spec-type",
+        "--spec-draft-n-max",
         "--model-draft",
         "--draft-max",
         "--lookup-cache-static",
         "-np",
         "--parallel",
+        "--models-dir",
+        "--models-max",
         "--threads-batch",
         "--reasoning-budget",
         "--no-reasoning-preserve",
@@ -1166,11 +1154,6 @@ pub fn compute_cluster_plan(
             handoff_count: 0,
             estimated_handoff_ms: 0.0,
             native_rpc_ready: node.native_rpc_ready,
-            ram_boost_mb: if node.ram_boost_enabled {
-                node.ram_boost_bonus_mb.max(0.0)
-            } else {
-                0.0
-            },
             ram_boost_tier: node.ram_boost_tier.clone(),
             secondary_cpu_rpc_addr: node
                 .secondary_cpu_rpc_port
@@ -1340,7 +1323,12 @@ pub fn compute_cluster_plan(
         && worker_indices
             .iter()
             .all(|&idx| evaluated[idx].0.vram_total_mb <= 0.0);
-    let dynamic_worker_fraction = if total_model_need_mb > master_cap_mb && worker_tier_count > 0 {
+    let dynamic_worker_fraction = if matches!(
+        cfg.execution_topology,
+        ExecutionTopology::SoloMaster | ExecutionTopology::ReplicaPool
+    ) {
+        0.0
+    } else if total_model_need_mb > master_cap_mb && worker_tier_count > 0 {
         master_overflow_ratio
     } else if has_discrete_gpu
         && total_model_need_mb <= master_cap_mb
@@ -1599,36 +1587,128 @@ pub fn compute_cluster_plan(
                 / 10.0;
         }
     }
+    let estimate_pipeline = |allocs: &[PlannedNodeAllocation]| -> (f64, Vec<f64>) {
+        let model_gb = if card.arch_mode == ModelArchMode::MoE && card.active_params_b > 0.0 {
+            (card.active_params_b * 0.55).max(0.5)
+        } else {
+            (card.file_size_mb / 1024.0).max(0.4)
+        };
+        let kv_gb = (total_kv_mb / 1024.0).max(0.0);
+        let hidden_dim = card.embedding_length.max(1024) as f64;
+        let mut total_ms = 0.0;
+        let mut stage_tps = vec![0.0; allocs.len()];
+        for &idx in &ordered_indices {
+            let layers = allocs[idx].layer_count;
+            if layers == 0 {
+                continue;
+            }
+            let node = evaluated[idx].0;
+            let f_i = layers as f64 / total_layers.max(1) as f64;
+            let eta_base = if node.is_master
+                && (node.vram_total_mb > 0.0 || node.local_gpus.iter().any(|g| g.is_discrete))
+            {
+                0.65
+            } else if node.os == NodeOs::Android {
+                let q = card.quant_label.to_ascii_uppercase();
+                let kleidiai_accel = q.starts_with("Q4_0")
+                    || q.starts_with("Q8_0")
+                    || q.starts_with("F32")
+                    || q.starts_with("F16");
+                if node.compute_tflops >= 1.0 && kleidiai_accel {
+                    0.30
+                } else {
+                    // Generic NEON fallback for non-KleidiAI quants (Q2_0, IQ*, Q3_K, TQ*)
+                    0.12
+                }
+            } else {
+                0.35
+            };
+            let ema_mult = learned
+                .and_then(|l| l.node_efficiency.get(&node.node_id).copied())
+                .unwrap_or(1.0)
+                .clamp(0.25, 2.0);
+            let eta_i = (eta_base * ema_mult).clamp(0.05, 1.8);
+            let tau_i = match allocs[idx].thermal_state {
+                ThermalState::Cool => 1.0,
+                ThermalState::Warn => 0.85,
+                ThermalState::Shed25 => 0.50,
+                ThermalState::EmergencyOffload => 0.05,
+            };
+            let compute_ms =
+                ((model_gb + kv_gb) * f_i / (node.mem_bw_gbps.max(10.0) * eta_i * tau_i)) * 1000.0;
+            let remote_ms = if node.is_master {
+                0.0
+            } else {
+                3.0 * node.rtt_p95_ms.max(0.1)
+                    + (2.0 * hidden_dim * 4.0 * 8.0) / (node.bandwidth_mbps.max(1.0) * 1000.0)
+            };
+            let node_ms = (compute_ms + remote_ms).max(0.5);
+            total_ms += node_ms;
+            stage_tps[idx] = ((1000.0 / node_ms) * 100.0).round() / 100.0;
+        }
+        let cluster_tps = if total_ms > 0.0 {
+            (1000.0 / total_ms).clamp(0.1, 120.0)
+        } else {
+            0.1
+        };
+        (((cluster_tps * 100.0).round() / 100.0), stage_tps)
+    };
+
+    let (mut estimated_cluster_tok_per_sec, mut stage_tps) = estimate_pipeline(&allocations);
+    let mut auto_pruned_for_speed = false;
+    if cfg.execution_topology == ExecutionTopology::Auto
+        && manual_override.is_none()
+        && worker_indices
+            .iter()
+            .any(|&i| allocations[i].layer_count > 0)
+    {
+        let master_fast_tier_mb = if allocations[master_idx].vram_safe_mb > 0.0 {
+            allocations[master_idx].vram_safe_mb
+        } else {
+            allocations[master_idx].safe_cap_mb
+        };
+        if master_fast_tier_mb >= total_model_need_mb * 1.15 && card.file_size_mb <= 3500.0 {
+            let mut solo_allocs = allocations.clone();
+            solo_allocs[master_idx].layer_count = total_layers;
+            solo_allocs[master_idx].layer_start = Some(0);
+            solo_allocs[master_idx].layer_end = Some(total_layers.saturating_sub(1));
+            solo_allocs[master_idx].alloc_mb = total_model_need_mb;
+            solo_allocs[master_idx].kv_cache_mb = total_kv_mb;
+            solo_allocs[master_idx].handoff_count = 0;
+            solo_allocs[master_idx].estimated_handoff_ms = 0.0;
+            solo_allocs[master_idx].tensor_split_pct = 100.0;
+            for &wi in &worker_indices {
+                solo_allocs[wi].layer_count = 0;
+                solo_allocs[wi].layer_start = None;
+                solo_allocs[wi].layer_end = None;
+                solo_allocs[wi].alloc_mb = 0.0;
+                solo_allocs[wi].kv_cache_mb = 0.0;
+                solo_allocs[wi].handoff_count = 0;
+                solo_allocs[wi].estimated_handoff_ms = 0.0;
+                solo_allocs[wi].tensor_split_pct = 0.0;
+                solo_allocs[wi].prune_reason =
+                    Some("Auto-pruned for speed (Master fast tier fits solo)".to_string());
+            }
+            let (solo_tps, solo_stage) = estimate_pipeline(&solo_allocs);
+            if estimated_cluster_tok_per_sec < solo_tps * 0.95 {
+                allocations = solo_allocs;
+                tensor_split.clear();
+                for &idx in &ordered_indices {
+                    tensor_split.push(allocations[idx].tensor_split_pct);
+                }
+                estimated_cluster_tok_per_sec = solo_tps;
+                stage_tps = solo_stage;
+                auto_pruned_for_speed = true;
+            }
+        }
+    }
+    for &idx in &ordered_indices {
+        allocations[idx].estimated_tok_per_sec = stage_tps[idx];
+    }
     let estimated_handoff_ms: f64 = ordered_indices
         .iter()
         .map(|&i| allocations[i].estimated_handoff_ms)
         .sum();
-
-    let active_gb = (card.active_params_b * 0.58).max(0.8);
-    let bw_efficiency = match card.arch_mode {
-        ModelArchMode::MoE => 1.15,
-        ModelArchMode::Ternary => 0.95,
-        ModelArchMode::Dense => 0.85,
-    };
-    let bottleneck_bw = ordered_indices
-        .iter()
-        .filter(|&&i| allocations[i].layer_count > 0)
-        .map(|&i| evaluated[i].0.mem_bw_gbps.max(12.0))
-        .fold(f64::INFINITY, f64::min);
-    let bottleneck_bw = if bottleneck_bw.is_finite() {
-        bottleneck_bw
-    } else {
-        12.0
-    };
-    let handoff_penalty = 1.0 / (1.0 + estimated_handoff_ms / 40.0);
-    let pipeline_tok = (bottleneck_bw / active_gb) * bw_efficiency * handoff_penalty;
-    for &idx in &ordered_indices {
-        let node = evaluated[idx].0;
-        let base_tok = (node.mem_bw_gbps.max(12.0) / active_gb) * bw_efficiency;
-        let share = (allocations[idx].tensor_split_pct / 100.0).max(0.05);
-        allocations[idx].estimated_tok_per_sec =
-            (base_tok * share).min(pipeline_tok).clamp(1.0, 240.0);
-    }
 
     let tensor_split_csv = tensor_split
         .iter()
@@ -1638,7 +1718,9 @@ pub fn compute_cluster_plan(
 
     let rpc_endpoints: Vec<String> = ordered_indices
         .iter()
-        .filter_map(|&i| allocations[i].rpc_addr.clone())
+        .copied()
+        .filter(|&i| !allocations[i].pruned && allocations[i].layer_count > 0)
+        .filter_map(|i| allocations[i].rpc_addr.clone())
         .collect();
     let rpc_endpoints_csv = if rpc_endpoints.is_empty() {
         None
@@ -1705,7 +1787,11 @@ pub fn compute_cluster_plan(
         && card.file_size_mb >= 9000.0;
     let master_local_gpus = &evaluated[master_idx].0.local_gpus;
     let has_discrete_gpu = master_local_gpus.iter().any(|g| g.is_discrete);
-    let dgpu_moe_assist = cfg.gpu_assist || (cfg.moe_cpu_offload && has_discrete_gpu);
+    // Low-VRAM large MoE: CPU-only + `-ot .ffn_.*_exps.=CPU` measured faster than partial
+    // Vulkan offload (7.24 vs 4.96-5.24 tok/s on RTX 3050 4 GB), so GPU assist is opt-in
+    // via `gpu_assist` instead of being implied by `moe_cpu_offload`.
+    let dgpu_moe_assist =
+        cfg.gpu_assist || (cfg.moe_cpu_offload && has_discrete_gpu && !low_vram_large_moe);
     let auto_ngl = if low_vram_large_moe && dgpu_moe_assist {
         let moe_layer_mb = if cfg.moe_cpu_offload && avg_attn_weight_mb > 0.0 {
             avg_attn_weight_mb.max(96.0)
@@ -1781,9 +1867,10 @@ pub fn compute_cluster_plan(
                 // available unless gpu_assist is explicitly enabled, avoiding DDR4 contention and
                 // FlashAttention fallback that halves Q2_0/MoE throughput.
                 0.0
-            } else if low_vram_large_moe && !cfg.gpu_assist {
+            } else if low_vram_large_moe {
                 // Skip integrated GPU (e.g. Vulkan0 AMD Radeon) on low-VRAM large MoE models
-                // so shared system RAM is preserved for CPU-offloaded MoE experts (-ot .ffn_.*_exps.=CPU).
+                // even with explicit gpu_assist: shared system RAM is needed for CPU-offloaded
+                // MoE experts (-ot .ffn_.*_exps.=CPU), and a dGPU remains the only useful tier.
                 0.0
             } else {
                 let dev_free = if dev.free_mb > 0.0 {
@@ -1880,7 +1967,6 @@ pub fn compute_cluster_plan(
             layers: u32,
             alloc_mb: f64,
             safe_cap_mb: f64,
-            ram_boost_mb: f64,
             rpc_endpoint: Option<String>,
         }
         let mut offload_targets: Vec<OffloadTarget> = Vec::new();
@@ -1905,7 +1991,6 @@ pub fn compute_cluster_plan(
                 layers,
                 alloc_mb: layers as f64 * avg_layer_cost_mb,
                 safe_cap_mb: *safe_mb,
-                ram_boost_mb: 0.0,
                 rpc_endpoint: None,
             });
         }
@@ -1972,7 +2057,6 @@ pub fn compute_cluster_plan(
                     safe_cap_mb: (alloc.safe_cap_mb + alloc.vram_safe_mb
                         - node.secondary_cpu_safe_cap_mb)
                         .max(gpu_mb),
-                    ram_boost_mb: alloc.ram_boost_mb,
                     rpc_endpoint: Some(primary_ep),
                 });
                 next_rpc_idx += 1;
@@ -1986,7 +2070,6 @@ pub fn compute_cluster_plan(
                     layers: cpu_layers,
                     alloc_mb: cpu_mb,
                     safe_cap_mb: node.secondary_cpu_safe_cap_mb.max(cpu_mb),
-                    ram_boost_mb: 0.0,
                     rpc_endpoint: Some(cpu_ep),
                 });
                 next_rpc_idx += 1;
@@ -2009,7 +2092,6 @@ pub fn compute_cluster_plan(
                     layers: alloc.layer_count,
                     alloc_mb: alloc.alloc_mb,
                     safe_cap_mb: alloc.safe_cap_mb + alloc.vram_safe_mb,
-                    ram_boost_mb: alloc.ram_boost_mb,
                     rpc_endpoint: Some(primary_ep),
                 });
                 next_rpc_idx += 1;
@@ -2087,7 +2169,6 @@ pub fn compute_cluster_plan(
                 safe_cap_mb: t.safe_cap_mb,
                 tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round()
                     / 10.0,
-                ram_boost_mb: 0.0,
             });
             cursor_layer += t.layers;
         }
@@ -2109,7 +2190,6 @@ pub fn compute_cluster_plan(
                 tensor_split_pct: (master_cpu_layers as f64 / total_alloc_layers * 100.0 * 10.0)
                     .round()
                     / 10.0,
-                ram_boost_mb: 0.0,
             });
             cursor_layer += master_cpu_layers;
         }
@@ -2131,7 +2211,6 @@ pub fn compute_cluster_plan(
                 safe_cap_mb: t.safe_cap_mb,
                 tensor_split_pct: (t.layers as f64 / total_alloc_layers * 100.0 * 10.0).round()
                     / 10.0,
-                ram_boost_mb: t.ram_boost_mb,
             });
             cursor_layer += t.layers;
         }
@@ -2263,7 +2342,10 @@ pub fn compute_cluster_plan(
     if cfg.cont_batching {
         cli_args.push("--cont-batching".to_string());
     }
-    if cfg.cache_reuse > 0 {
+    // `--cache-ram 0` (below, for RPC plans) disables prompt caching, and llama-server
+    // documents `--cache-reuse` as requiring prompt caching. Do not emit a dead flag.
+    let prompt_cache_disabled = rpc_endpoints_csv.is_some();
+    if cfg.cache_reuse > 0 && !prompt_cache_disabled {
         cli_args.push("--cache-reuse".to_string());
         cli_args.push(cfg.cache_reuse.to_string());
     }
@@ -2271,6 +2353,12 @@ pub fn compute_cluster_plan(
         cli_args.push("--kv-unified".to_string());
         cli_args.push("-np".to_string());
         cli_args.push("1".to_string());
+    }
+    if prompt_cache_disabled {
+        // Upstream llama.cpp Issue #26128: prompt RAM caching with RPC backends can crash
+        // on idle-slot save/load (`GGML_ASSERT(tensor->data != NULL)`).
+        cli_args.push("--cache-ram".to_string());
+        cli_args.push("0".to_string());
     }
     if auto_nkvo {
         cli_args.push("-nkvo".to_string());
@@ -2289,12 +2377,25 @@ pub fn compute_cluster_plan(
         cli_args.push("-ot".to_string());
         cli_args.push(".ffn_.*_exps.=CPU".to_string());
     }
-    if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
-        if let Some(ref draft) = cfg.draft_model_path {
-            cli_args.push("--model-draft".to_string());
-            cli_args.push(draft.clone());
+    match cfg.speculative_mode {
+        SpeculativeMode::Off => {}
+        SpeculativeMode::NativeMtp => {
+            cli_args.push("--spec-type".to_string());
+            cli_args.push("draft-mtp".to_string());
+        }
+        SpeculativeMode::PromptLookupNgram => {
+            cli_args.push("--spec-type".to_string());
+            cli_args.push("ngram-simple".to_string());
             cli_args.push("--draft-max".to_string());
-            cli_args.push(cfg.draft_max_tokens.to_string());
+            cli_args.push(cfg.draft_max_tokens.max(1).to_string());
+        }
+        SpeculativeMode::ExternalDraft => {
+            if let Some(ref draft) = cfg.draft_model_path {
+                cli_args.push("--model-draft".to_string());
+                cli_args.push(draft.clone());
+                cli_args.push("--draft-max".to_string());
+                cli_args.push(cfg.draft_max_tokens.to_string());
+            }
         }
     }
 
@@ -2395,9 +2496,17 @@ pub fn compute_cluster_plan(
         topology_fingerprint,
         worker_endpoints,
         invariant_errors: Vec::new(),
+        estimated_cluster_tok_per_sec,
         nodes: allocations,
         cli_args,
         plan_explanation: String::new(),
+    };
+    let standby_note = if auto_pruned_for_speed {
+        " Auto-pruned slow RPC workers because Master fast tier fits solo; switch to ReplicaPool for parallel multi-client throughput."
+    } else if cfg.execution_topology == ExecutionTopology::ReplicaPool {
+        " ReplicaPool active: run independent parallel model replicas across qualifying nodes."
+    } else {
+        ""
     };
     if let Err(errors) = validate_plan_invariants(&plan, card.block_count) {
         fits_safely = false;
@@ -2420,13 +2529,15 @@ pub fn compute_cluster_plan(
         "Streaming"
     };
     plan.plan_explanation = format!(
-        "Safe pool {:.0} MB for {:.0} MB model need; effective context {} tokens; fit verdict {}; overflow {:.0} MB; degraded fallback: {}.",
+        "Safe pool {:.0} MB for {:.0} MB model need; effective context {} tokens; fit verdict {}; overflow {:.0} MB; est {:.2} tok/s; degraded fallback: {}.{}",
         plan.total_safe_pool_mb,
         plan.total_model_need_mb,
         plan.effective_context,
         fit_verdict,
         plan.overflow_mb,
-        plan.degraded_reason.as_deref().unwrap_or("none")
+        plan.estimated_cluster_tok_per_sec,
+        plan.degraded_reason.as_deref().unwrap_or("none"),
+        standby_note
     );
     plan
 }
@@ -2757,6 +2868,36 @@ mod tests {
     }
 
     #[test]
+    fn android_worker_reported_spawn_cap_bounds_planned_shard() {
+        // The device rejects `expectedMb > min(requested, localMaxSafeCapMb)`. A planner that
+        // only recomputes from live MemAvailable can over-allocate and force a master-only
+        // fallback, so the reported spawn cap must bound the plan.
+        let card = sample_card(40, 150.0, ModelArchMode::Dense, None);
+        let mut redmi = android_worker("redmi", 4096.0, LinkTransport::UsbC, 2.0, 31.0);
+        redmi.available_ram_mb = 3000.0;
+        redmi.reported_safe_cap_mb = 1289.0;
+        let plan = compute_cluster_plan(
+            &card,
+            &[master_node(8_000.0, 0.0), redmi],
+            &ModelLoadConfig::default(),
+            None,
+        );
+        let redmi_alloc = plan.nodes.iter().find(|n| n.node_id == "redmi").unwrap();
+        assert!(
+            redmi_alloc.safe_cap_mb <= 1289.0 + 1e-6,
+            "reported spawn cap ignored: {}",
+            redmi_alloc.safe_cap_mb
+        );
+        assert!(
+            redmi_alloc.alloc_mb <= redmi_alloc.safe_cap_mb + redmi_alloc.vram_safe_mb + 1e-6,
+            "planned shard {} exceeds reported cap {}",
+            redmi_alloc.alloc_mb,
+            redmi_alloc.safe_cap_mb + redmi_alloc.vram_safe_mb
+        );
+        assert!(validate_plan_invariants(&plan, card.block_count).is_ok());
+    }
+
+    #[test]
     fn workers_with_capacity_receive_multiple_layers_not_one() {
         // Two Android workers with 2.4 GB safe cap and ~700 MB per layer (weight + KV)
         // have room for three layers each. They must not be starved to one layer just
@@ -3061,6 +3202,38 @@ mod tests {
     }
 
     #[test]
+    fn low_vram_large_moe_cpu_offload_does_not_imply_vulkan_assist() {
+        // Hardware A/B: CPU-only + CPU-offloaded experts 7.24 tok/s vs partial Vulkan
+        // 4.96-5.24 tok/s on a 4 GB RTX 3050. `moe_cpu_offload` alone must not turn on
+        // GPU assist for a large low-VRAM MoE.
+        let parsed = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (16302 MiB, 15486 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 Laptop GPU (3962 MiB, 3367 MiB free)\n",
+            32093.0,
+        );
+        let card = sample_card(24, 599.2, ModelArchMode::MoE, None);
+        let mut master = master_node(32093.0, 4096.0);
+        master.local_gpus = parsed;
+        let cfg = ModelLoadConfig::for_card(&card);
+        assert!(cfg.moe_cpu_offload);
+        assert!(!cfg.gpu_assist);
+        let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        let ngl = plan
+            .cli_args
+            .windows(2)
+            .find(|pair| pair[0] == "-ngl")
+            .expect("-ngl flag");
+        assert_eq!(ngl[1], "0", "large MoE must default to CPU-only");
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-dev" && pair[1] == "none"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|pair| pair[0] == "-ot" && pair[1] == ".ffn_.*_exps.=CPU"));
+    }
+
+    #[test]
     fn gpu_assist_enables_conservative_partial_offload_for_large_moe() {
         let card = sample_card(24, 575.0, ModelArchMode::MoE, None);
         let config = ModelLoadConfig {
@@ -3343,8 +3516,7 @@ mod tests {
 
         let samsung_alloc = plan.nodes.iter().find(|n| n.node_id == "samsung").unwrap();
         assert!(!samsung_alloc.pruned);
-        // RAM-Boost/zram stays telemetry: it must never inflate the physical memory caps.
-        assert!(samsung_alloc.ram_boost_mb >= 1499.0);
+        // RAM-Boost/zram stays telemetry: it must never inflate physical memory caps or layer placement.
         assert!(
             samsung_alloc.safe_cap_mb <= 7299.0 * 0.50 + 0.5,
             "Android safe cap {} must stay within the 50% physical ceiling",
@@ -3353,9 +3525,12 @@ mod tests {
         let mut samsung_unboosted = samsung.clone();
         samsung_unboosted.ram_boost_enabled = false;
         samsung_unboosted.ram_boost_bonus_mb = 0.0;
+        let mut redmi_unboosted = redmi.clone();
+        redmi_unboosted.ram_boost_enabled = false;
+        redmi_unboosted.ram_boost_bonus_mb = 0.0;
         let plan_unboosted = compute_cluster_plan(
             &card,
-            &[master.clone(), samsung_unboosted, redmi.clone()],
+            &[master.clone(), samsung_unboosted, redmi_unboosted],
             &ModelLoadConfig {
                 gpu_assist: true,
                 ..Default::default()
@@ -3368,16 +3543,24 @@ mod tests {
             .find(|n| n.node_id == "samsung")
             .unwrap();
         assert_eq!(
-            samsung_unboosted_alloc.ram_boost_mb, 0.0,
-            "disabled boost must report no bonus"
-        );
-        assert_eq!(
             samsung_alloc.safe_cap_mb, samsung_unboosted_alloc.safe_cap_mb,
             "RAM-Boost must not change the RAM safe cap"
         );
         assert_eq!(
             samsung_alloc.vram_safe_mb, samsung_unboosted_alloc.vram_safe_mb,
             "RAM-Boost must not change the VRAM safe cap"
+        );
+        assert_eq!(
+            samsung_alloc.layer_count, samsung_unboosted_alloc.layer_count,
+            "RAM-Boost must not alter worker layer count"
+        );
+        assert_eq!(
+            samsung_alloc.layer_start, samsung_unboosted_alloc.layer_start,
+            "RAM-Boost must not alter layer_start"
+        );
+        assert_eq!(
+            samsung_alloc.layer_end, samsung_unboosted_alloc.layer_end,
+            "RAM-Boost must not alter layer_end"
         );
     }
 
@@ -3442,7 +3625,7 @@ mod tests {
     }
 
     #[test]
-    fn large_moe_vulkan_caps_ubatch_to_16() {
+    fn large_moe_skips_shared_ram_igpu_even_with_gpu_assist() {
         let mut card = sample_card(24, 599.2, ModelArchMode::MoE, None);
         card.file_size_mb = 14381.0;
         let mut master = master_node(32768.0, 4096.0);
@@ -3458,19 +3641,21 @@ mod tests {
             compute_cluster_plan(&card, &[master.clone()], &ModelLoadConfig::default(), None);
         assert_eq!(default_plan.device_list_arg.as_deref(), Some("none"));
 
-        // With explicit gpu_assist on an iGPU-only Vulkan0 device, -ub is clamped to 16.
+        // Even with explicit gpu_assist, a shared-RAM iGPU stays off for a large MoE:
+        // the RAM is needed for CPU-offloaded experts, and there is no dedicated VRAM tier.
         let cfg = ModelLoadConfig {
             ubatch_size: 512,
             gpu_assist: true,
             ..Default::default()
         };
         let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        assert_eq!(plan.device_list_arg.as_deref(), Some("none"));
         let ub = plan
             .cli_args
             .windows(2)
             .find(|pair| pair[0] == "-ub")
             .expect("-ub flag");
-        assert_eq!(ub[1], "16");
+        assert_eq!(ub[1], "512");
     }
 
     #[test]
@@ -3494,9 +3679,11 @@ mod tests {
         samsung.rpc_port = 50056;
         samsung.ggml_rpc_port = Some(51056);
 
-        let cfg = ModelLoadConfig::for_card(&card);
+        let mut cfg = ModelLoadConfig::for_card(&card);
         assert_eq!(cfg.context_length, 4096);
         assert_eq!(cfg.ubatch_size, 16);
+        // Partial Vulkan offload for a 14.4 GB MoE is opt-in: CPU-only measured faster.
+        cfg.gpu_assist = true;
 
         let plan = compute_cluster_plan(&card, &[master, redmi, samsung], &cfg, None);
         // Vulkan1 (RTX 3050 dGPU) must be selected and Vulkan0 (AMD Radeon iGPU) must be skipped.
@@ -3660,6 +3847,46 @@ mod tests {
             (ram_cap + vram_cap - expected_total).abs() < 1e-6,
             "Android unified RAM double-counted: ram={ram_cap}, vram={vram_cap}, expected={expected_total}"
         );
+    }
+
+    #[test]
+    fn tight_available_ram_prevents_400mb_shed_loop_and_live_replan_credits_resident_shard() {
+        for avail in [600.0, 768.0, 800.0, 900.0, 1000.0, 1100.0] {
+            let mut worker = android_worker("redmi", 4096.0, LinkTransport::WifiLan, 12.0, 31.0);
+            worker.available_ram_mb = avail;
+            worker.vram_total_mb = 0.0;
+            worker.vram_free_mb = 0.0;
+            worker.safe_ram_percent_override = Some(50);
+            let (ram_cap, vram_cap, _) = compute_safe_caps(&worker);
+            let total_cap = ram_cap + vram_cap;
+            if avail <= 768.0 {
+                assert_eq!(total_cap, 0.0, "avail={avail} must defer allocation");
+            } else {
+                assert!(
+                    avail - total_cap >= 512.0 - 1e-6,
+                    "avail={avail} left only {} MB post-load (< 512 MB reserve)",
+                    avail - total_cap
+                );
+            }
+        }
+
+        // Loaded worker with 1500 MB resident keeps stable safe cap on subsequent heartbeats.
+        let mut loaded = android_worker("samsung", 7299.0, LinkTransport::UsbC, 2.0, 31.0);
+        loaded.vram_total_mb = 7299.0;
+        loaded.vram_free_mb = 3100.0;
+        loaded.available_ram_mb = 3100.0;
+        let (pre_ram, pre_vram, _) = compute_safe_caps(&loaded);
+
+        loaded.available_ram_mb = 1600.0;
+        loaded.vram_free_mb = 1600.0;
+        loaded.load_state = Some(WorkerLoadState {
+            phase: WorkerLoadPhase::Ready,
+            resident_shard_mb: 1500.0,
+            ..Default::default()
+        });
+        let (post_ram, post_vram, _) = compute_safe_caps(&loaded);
+        assert!((post_ram - pre_ram).abs() < 1e-6);
+        assert!((post_vram - pre_vram).abs() < 1e-6);
     }
 
     #[test]
@@ -3868,5 +4095,106 @@ mod tests {
             summary,
             plan.rpc_endpoints_csv
         );
+    }
+
+    #[test]
+    fn additive_latency_model_and_auto_prune_prevent_slowdown_predictions() {
+        // 1. 27B ternary / Q2_0 (7.37 GB) across RTX 3050 + 2 ADB phones must stay realistic (< 1.0 tok/s)
+        let mut ternary = sample_card(64, 115.0, ModelArchMode::Dense, None);
+        ternary.file_size_mb = 7370.0;
+        ternary.quant_label = "Q2_0".to_string();
+        let mut master = master_node(32093.0, 4096.0);
+        master.mem_bw_gbps = 180.0;
+        let mut p1 = android_worker("phone-1", 8192.0, LinkTransport::UsbC, 22.0, 32.0);
+        p1.mem_bw_gbps = 28.0;
+        let mut p2 = android_worker("phone-2", 4096.0, LinkTransport::UsbC, 25.0, 32.0);
+        p2.mem_bw_gbps = 22.0;
+        let sharded_plan = compute_cluster_plan(
+            &ternary,
+            &[master.clone(), p1.clone(), p2.clone()],
+            &ModelLoadConfig {
+                execution_topology: ExecutionTopology::ShardedRpcLayer,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(
+            sharded_plan.estimated_cluster_tok_per_sec < 1.0,
+            "27B 3-node ADB pipeline must not over-predict: {}",
+            sharded_plan.estimated_cluster_tok_per_sec
+        );
+
+        // 2. Small 1.5B model on 4 GB VRAM Master auto-prunes slow ADB workers in Auto mode
+        let small = sample_card(24, 50.0, ModelArchMode::Dense, None);
+        let auto_plan =
+            compute_cluster_plan(&small, &[master, p1, p2], &ModelLoadConfig::default(), None);
+        assert!(auto_plan.worker_endpoints.is_empty());
+        assert!(!auto_plan.cli_args.iter().any(|a| a == "--rpc"));
+        assert!(auto_plan.plan_explanation.contains("ReplicaPool"));
+    }
+
+    #[test]
+    fn speculative_modes_emit_valid_stock_llama_cpp_flags() {
+        let card = sample_card(24, 100.0, ModelArchMode::Dense, None);
+        let master = master_node(16384.0, 8192.0);
+        for mode in [
+            SpeculativeMode::Off,
+            SpeculativeMode::NativeMtp,
+            SpeculativeMode::PromptLookupNgram,
+            SpeculativeMode::ExternalDraft,
+        ] {
+            let cfg = ModelLoadConfig {
+                speculative_mode: mode,
+                draft_model_path: if mode == SpeculativeMode::ExternalDraft {
+                    Some("draft.gguf".to_string())
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
+            let plan = compute_cluster_plan(&card, std::slice::from_ref(&master), &cfg, None);
+            assert!(
+                validate_stock_llama_cpp_flags(&plan.cli_args).is_ok(),
+                "mode {:?} produced invalid flags: {:?}",
+                mode,
+                plan.cli_args
+            );
+            assert!(
+                !plan
+                    .cli_args
+                    .windows(2)
+                    .any(|w| w[0] == "-sm" && (w[1] == "mtp" || w[1] == "ngram")),
+                "invalid -sm speculative flag emitted"
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_plan_disables_prompt_ram_cache_to_avoid_issue_26128() {
+        let card = sample_card(40, 150.0, ModelArchMode::Dense, None);
+        let nodes = vec![
+            master_node(8_000.0, 0.0),
+            android_worker("w1", 8_192.0, LinkTransport::UsbC, 2.0, 32.0),
+        ];
+
+        let cfg = ModelLoadConfig {
+            kv_unified: false,
+            ..Default::default()
+        };
+        let rpc_plan = compute_cluster_plan(&card, &nodes, &cfg, None);
+        assert!(rpc_plan.rpc_endpoints_csv.is_some());
+        assert!(rpc_plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "--cache-ram" && w[1] == "0"));
+        assert!(
+            !rpc_plan.cli_args.iter().any(|a| a == "--cache-reuse"),
+            "cache-reuse is inert when cache-ram=0"
+        );
+        assert!(validate_stock_llama_cpp_flags(&rpc_plan.cli_args).is_ok());
+
+        let local_only = compute_cluster_plan(&card, &[master_node(8_000.0, 0.0)], &cfg, None);
+        assert!(local_only.rpc_endpoints_csv.is_none());
+        assert!(!local_only.cli_args.iter().any(|a| a == "--cache-ram"));
     }
 }

@@ -770,7 +770,7 @@ fun SilicaCommandScreen(
                         }
                     }
 
-                    // RAM-Boost (Extended RAM / Swap) & Dual GPU+CPU Worker Switches
+                    // OEM RAM Boost (OS-managed swap telemetry only — never triggers cap expansion) & Dual GPU+CPU Split
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -778,25 +778,33 @@ fun SilicaCommandScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
-                                text = "OEM RAM Boost (${tel.ramBoostTier})",
+                                text = if (tel.swapTotalMb >= 512L) {
+                                    "OEM RAM Boost (${tel.ramBoostTier}, telemetry only)"
+                                } else {
+                                    "OEM RAM Boost (telemetry only)"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
                                 text = if (tel.swapTotalMb >= 512L) {
-                                    "${tel.swapFreeMb} / ${tel.swapTotalMb} MB swap available — telemetry only, never counted toward the safe cap"
+                                    "${tel.swapFreeMb} / ${tel.swapTotalMb} MB swap detected — never added to safe cap. Enable in OEM Settings on UFS devices to free physical MemAvailable; keep off on eMMC."
                                 } else {
-                                    "No Extended RAM / Swap detected on device"
+                                    "No Extended RAM / Swap detected — enable in OEM Settings on UFS devices to free physical MemAvailable; keep off on eMMC."
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = cs.onSurfaceVariant
                             )
                         }
-                        Switch(
-                            checked = tel.ramBoostEnabled,
-                            enabled = tel.swapTotalMb >= 512L,
-                            onCheckedChange = onToggleRamBoost
-                        )
+                        OutlinedButton(
+                            onClick = { com.example.service.HardwareProbe.openOemMemorySettings(context) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("open_oem_memory_settings")
+                        ) {
+                            Text("Settings", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
 
                     if (tel.vulkanProbePassed && tel.hasVulkan16BitStorage) {

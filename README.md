@@ -6,8 +6,9 @@ ClusterLab is a decentralized local AI cluster console. It coordinates distribut
 
 - **Canonical engine:** `silica-core/` builds `clusterd` (Rust/axum master + worker, port 3000, embedded UI from `../dist/`).
 - **Web UI:** React 19/Vite in `src/`, consumed by `clusterd` via `rust-embed`.
+- **Desktop shell:** `src-tauri/` (`silica-desktop` Tauri 2 tray app wrapping `clusterd` as a loopback sidecar).
 - **Android worker:** `app/` (Kotlin Compose service + CMake/NDK RPC worker).
-- **Python E2E:** `tests/` (namespace/QEMU multi-VM verification).
+- **Python E2E & benchmarks:** `tests/` (namespace/QEMU multi-VM verification, DTO parity, protocol vectors) and `scripts/` (`bench_stages.py`, `benchmark_local_models.py`, `preflight_local_hardware.py`).
 
 ## Development
 
@@ -36,7 +37,7 @@ Android (requires `ANDROID_HOME`):
 Python (CI-safe):
 
 ```bash
-python3 -m unittest tests.test_protocol_vectors -v
+python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass tests.test_benchmark_helpers -v
 ```
 
 ## Notes
@@ -44,7 +45,7 @@ python3 -m unittest tests.test_protocol_vectors -v
 - `clusterd` binds `127.0.0.1` by default; exposing it requires `CLUSTER_API_TOKEN`.
 - `CLUSTER_SECRET` drives the nonce-bound v11 handshake. The default/empty secret is refused for non-loopback binds and worker registration.
 - `rust-embed` compiles `../dist/` at build time, so build the client before `cargo build`.
-- `README.md` and `tests/README.md` previously contained stale pre-v2 notes; trust `package.json`, `ci.yml`, and `protocol.rs` for current contracts.
+- Trust `package.json`, `.github/workflows/ci.yml`, `silica-core/src/protocol.rs`, `silica-core/src/memory_policy.rs`, and `AGENTS.md` for current contracts and workflow details.
 
 ## License
 

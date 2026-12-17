@@ -98,7 +98,7 @@ async function handleServe(args: string[]) {
   console.log(`[*] Cluster Auth Key: ${secret.slice(0, 8)}... (keyed token)`);
   console.log(`[*] Web GUI & API: http://localhost:${port}`);
 
-  const child = spawn(binaryPath, ['--port', port], {
+  const child = spawn(binaryPath, ['--bind', '127.0.0.1', '--port', port], {
     stdio: 'inherit',
     env: {
       ...process.env,
@@ -118,16 +118,21 @@ async function handleRun(args: string[]) {
   const name = String(flags.name || `Node-${process.platform}-${process.pid}`);
   const secret = String(flags['cluster-key'] || 'clusterd-default-hmac-key');
 
+  const lanMode = Boolean(flags.lan);
+  const bindHost = lanMode ? '0.0.0.0' : '127.0.0.1';
+  if (lanMode && (!secret.trim() || secret === 'clusterd-default-hmac-key')) {
+    console.error('Refusing --lan with default or empty --cluster-key.');
+    process.exit(2);
+  }
+
   console.log(`========================================================================`);
   console.log(`[*] Starting Silica Worker Daemon: ${name}`);
   console.log(`[*] Target Master Hub: ${master}`);
-  console.log(`[*] RPC Listener     : 0.0.0.0:${port} (-c persistent tensor cache enabled)`);
+  console.log(`[*] RPC Listener     : ${bindHost}:${port} (-c persistent tensor cache enabled)`);
   console.log(`========================================================================`);
 
   // Detect local ggml-rpc-server binary
   const candidates = [
-    path.resolve(__dirname, '..', 'llama-b11429', 'ggml-rpc-server.exe'),
-    path.resolve(__dirname, '..', 'llama-b11429', 'ggml-rpc-server'),
     'ggml-rpc-server',
     'rpc-server',
   ];
@@ -146,8 +151,8 @@ async function handleRun(args: string[]) {
 
   let rpcChild: ReturnType<typeof spawn> | null = null;
   if (foundBin) {
-    console.log(`[*] Launching native ${path.basename(foundBin)} on port ${port} with -c cache...`);
-    rpcChild = spawn(foundBin, ['-H', '0.0.0.0', '-p', String(port), '-t', '4', '-c'], {
+    console.log(`[*] Launching native ${path.basename(foundBin)} on ${bindHost}:${port} with -c cache...`);
+    rpcChild = spawn(foundBin, ['-H', bindHost, '-p', String(port), '-t', '4', '-c'], {
       cwd: cacheStats.dir,
       stdio: 'inherit',
     });

@@ -6,7 +6,7 @@
       "scripts/benchmark_local_models.py: { filePath, contextLength, kvCacheQuant }"
     ],
     "rust": {
-      "source": "silica-core/src/main.rs",
+      "source": "silica-core/src/dto.rs",
       "struct": "InspectRequest"
     },
     "typescript": {
@@ -28,7 +28,7 @@
       "src/__tests__/clusterdE2e.test.ts: { model, config }"
     ],
     "rust": {
-      "source": "silica-core/src/main.rs",
+      "source": "silica-core/src/dto.rs",
       "struct": "ReloadModelRequest"
     },
     "typescript": {

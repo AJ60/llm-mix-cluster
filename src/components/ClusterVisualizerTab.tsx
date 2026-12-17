@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Cpu,
@@ -116,7 +116,11 @@ function formatRttMs(ms: number | null | undefined): string {
   return `${ms.toFixed(1)} ms`;
 }
 
-function classifyLatencyGrade(rttMs: number, pktLossPct: number): {
+function classifyLatencyGrade(
+  rttMs: number,
+  pktLossPct: number,
+  isWired = false
+): {
   grade: LatencyGrade;
   label: string;
 } {
@@ -124,7 +128,7 @@ function classifyLatencyGrade(rttMs: number, pktLossPct: number): {
     return { grade: 'DEGRADED', label: 'Contested / Rescue' };
   }
   if (rttMs > 6.0 || pktLossPct > 0.15) {
-    return { grade: 'ELEVATED', label: 'Elevated Wireless' };
+    return { grade: 'ELEVATED', label: isWired ? 'Elevated USB/Wired' : 'Elevated Wireless' };
   }
   if (rttMs <= 1.5 && pktLossPct === 0) {
     return { grade: 'ULTRA_LOW', label: 'Sub-1.5ms Wired' };
@@ -205,21 +209,28 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
   const [pingHistoryByNode, setPingHistoryByNode] = useState<Record<string, NodeRttHistory>>({});
   const [lastPingEpochMs, setLastPingEpochMs] = useState<number>(() => Date.now());
   const [coordinatorFetchRttMs, setCoordinatorFetchRttMs] = useState<number | null>(null);
+  const lastSampledTelemetryRef = useRef<{
+    liveHardware: LiveHardwareProbe | null;
+    connectedWorkers: ConnectedWorkerInfo[];
+  } | null>(null);
 
   const plannedSpeed =
     Number.isFinite(plan.estimatedClusterTokPerSec) && plan.estimatedClusterTokPerSec > 0
       ? plan.estimatedClusterTokPerSec
       : null;
 
-  const master = plan.nodes.find((n) => n.role === 'Master') ?? plan.nodes[0];
-  const rawWorkers = plan.nodes.filter(
-    (n) => n.role === 'Worker' && n.isConnected && (n.allocatedLayers ?? 0) > 0
+  const master = useMemo(
+    () => plan.nodes.find((n) => n.role === 'Master') ?? plan.nodes[0],
+    [plan.nodes]
   );
-  const standbyWorkers = plan.nodes.filter(
-    (n) => n.role === 'Worker' && (!n.isConnected || (n.allocatedLayers ?? 0) === 0)
+  const workers = useMemo<PlannedStarNode[]>(
+    () => plan.nodes.filter((n) => n.role === 'Worker' && n.isConnected && (n.allocatedLayers ?? 0) > 0),
+    [plan.nodes]
   );
-
-  const workers: PlannedStarNode[] = rawWorkers;
+  const standbyWorkers = useMemo<PlannedStarNode[]>(
+    () => plan.nodes.filter((n) => n.role === 'Worker' && (!n.isConnected || (n.allocatedLayers ?? 0) === 0)),
+    [plan.nodes]
+  );
 
   const activeNodes = useMemo(() => {
     return [master, ...workers].filter(Boolean);
@@ -248,65 +259,63 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
     return { byId, byEndpoint };
   }, [liveHardware]);
 
-  // Record genuinely observed RTT measurements without synthesizing waves or artificial jitter
+  // Record genuinely observed RTT measurements only when fresh hardware/worker telemetry arrives
   useEffect(() => {
     if (topologyWorkers.length === 0) return;
+    const prevSnapshot = lastSampledTelemetryRef.current;
+    const telemetryChanged =
+      prevSnapshot === null ||
+      prevSnapshot.liveHardware !== liveHardware ||
+      prevSnapshot.connectedWorkers !== connectedWorkers;
+    lastSampledTelemetryRef.current = { liveHardware, connectedWorkers };
+
     const nowMs = Date.now();
-    let recordedLiveSample = false;
+    const resolvedSamples = topologyWorkers.map((node) => {
+      const endpointKey = `${node.ip}:${node.rpcPort ?? 50052}`;
+      const hwDev =
+        hardwareDeviceLookup.byId.get(node.nodeId) ??
+        hardwareDeviceLookup.byEndpoint.get(endpointKey);
+      const cw = connectedWorkers.find(
+        (w) => w.nodeId === node.nodeId || `${w.ip}:${w.rpcPort}` === endpointKey
+      );
+      const hwRtt = hwDev ? Number(hwDev.rttMs) : Number.NaN;
+      const cwRtt = cw ? Number(cw.rttMs) : Number.NaN;
+      const planRtt = Number(node.rttMs);
+      if (Number.isFinite(hwRtt) && hwRtt > 0) {
+        return { nodeId: node.nodeId, rtt: hwRtt as number | null, source: 'live' as const };
+      }
+      if (Number.isFinite(cwRtt) && cwRtt > 0) {
+        return { nodeId: node.nodeId, rtt: cwRtt as number | null, source: 'live' as const };
+      }
+      return {
+        nodeId: node.nodeId,
+        rtt: Number.isFinite(planRtt) && planRtt > 0 ? planRtt : null,
+        source: 'estimated' as const,
+      };
+    });
 
     setPingHistoryByNode((prev) => {
       let next = prev;
-      for (const node of topologyWorkers) {
-        const endpointKey = `${node.ip}:${node.rpcPort ?? 50052}`;
-        const hwDev =
-          hardwareDeviceLookup.byId.get(node.nodeId) ??
-          hardwareDeviceLookup.byEndpoint.get(endpointKey);
-        const cw = connectedWorkers.find(
-          (w) => w.nodeId === node.nodeId || `${w.ip}:${w.rpcPort}` === endpointKey
-        );
-
-        const hwRtt = hwDev ? Number(hwDev.rttMs) : Number.NaN;
-        const cwRtt = cw ? Number(cw.rttMs) : Number.NaN;
-        const planRtt = Number(node.rttMs);
-
-        if (Number.isFinite(hwRtt) && hwRtt > 0) {
-          next = appendObservedRttSample(
-            next,
-            node.nodeId,
-            hwRtt,
-            nowMs,
-            'live',
-            DEFAULT_MAX_PING_SAMPLES
-          );
-          recordedLiveSample = true;
-        } else if (Number.isFinite(cwRtt) && cwRtt > 0) {
-          next = appendObservedRttSample(
-            next,
-            node.nodeId,
-            cwRtt,
-            nowMs,
-            'live',
-            DEFAULT_MAX_PING_SAMPLES
-          );
-          recordedLiveSample = true;
-        } else {
-          next = appendObservedRttSample(
-            next,
-            node.nodeId,
-            Number.isFinite(planRtt) && planRtt > 0 ? planRtt : null,
-            nowMs,
-            'estimated',
-            DEFAULT_MAX_PING_SAMPLES
-          );
+      for (const sample of resolvedSamples) {
+        if (!telemetryChanged && prev[sample.nodeId]) {
+          continue;
         }
+        next = appendObservedRttSample(
+          next,
+          sample.nodeId,
+          sample.rtt,
+          nowMs,
+          sample.source,
+          DEFAULT_MAX_PING_SAMPLES
+        );
       }
       return next;
     });
 
-    if (recordedLiveSample) {
+    if (telemetryChanged && resolvedSamples.some((s) => s.source === 'live')) {
       setLastPingEpochMs(nowMs);
     }
-  }, [topologyWorkers, hardwareDeviceLookup, connectedWorkers]);
+  }, [topologyWorkers, hardwareDeviceLookup, connectedWorkers, liveHardware]);
 
   const triggerLiveHardwarePing = useCallback(async () => {
     if (!onRefresh) return;
@@ -386,7 +395,8 @@ export const ClusterVisualizerTab: React.FC<ClusterVisualizerTabProps> = ({
 
       const { grade, label: gradeLabel } = classifyLatencyGrade(
         effectiveRttForHandoff ?? 1.5,
-        pktLossPct
+        pktLossPct,
+        laneInfo.category === 'wired_usb'
       );
 
       const bandwidthMeasured =

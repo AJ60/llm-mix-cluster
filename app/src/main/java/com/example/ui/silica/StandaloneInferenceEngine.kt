@@ -6,25 +6,69 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.example.service.HardwareProbe
 import com.example.service.RpcService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 
 /**
+ * Callback interface invoked from `libsilica_standalone_jni.so` as each generated token piece
+ * arrives; returning `false` cancels decoding promptly.
+ */
+interface NativeStreamCallback {
+    fun onToken(piece: String): Boolean
+}
+
+/**
+ * Direct JNI binding to `libsilica_standalone_jni.so` (`llama.cpp` v1.1.1 C API).
+ */
+object NativeStandaloneBridge {
+    @Volatile
+    var isNativeLoaded: Boolean = runCatching {
+        System.loadLibrary("silica_standalone_jni")
+        true
+    }.getOrDefault(false)
+        private set
+
+    external fun nativeLoadModel(
+        modelPath: String,
+        nativeLibDir: String,
+        nCtx: Int,
+        nThreads: Int
+    ): Boolean
+
+    external fun nativeGenerateStream(
+        prompt: String,
+        maxTokens: Int,
+        callback: NativeStreamCallback
+    ): String
+
+    external fun nativeCancel()
+
+    external fun nativeRelease()
+
+    fun releaseSafely() {
+        if (!isNativeLoaded) return
+        runCatching { nativeRelease() }
+    }
+}
+
+/**
  * Module 5: PrivateLLM-inspired 100% Local Standalone Mobile Inference Engine.
  *
- * When the Android device is disconnected from a Master hub, it operates seamlessly
- * as an offline local LLM engine for 1B-3B GGUF weights:
+ * When the Android device is disconnected from a Master hub, it operates as an in-process
+ * JNI local LLM engine for 1B-3B GGUF weights:
  *  - Zero telemetry, zero external network calls, zero logs written to public storage.
- *  - Strict LMKD memory guard: AllocatedMemory <= min(0.50 * TotalRAM, AvailableRAM - 512MB).
- *  - App-private encrypted-ready weight vault under Context.filesDir/private_models/.
+ *  - Strict LMKD memory guard: AllocatedMemory <= safeCapMb (<= 45% MemTotal default).
+ *  - App-private weight vault under Context.filesDir/private_models/.
  *  - Local SQLite chat history persistence scoped strictly to app-private storage.
  */
 data class StandaloneModelEntry(
@@ -186,35 +230,54 @@ class StandaloneInferenceEngine(private val context: Context) {
                 )
             )
         }
+        if (!NativeStandaloneBridge.isNativeLoaded) {
+            return Result.failure(
+                IllegalStateException("Native standalone runtime unavailable (libsilica_standalone_jni.so not loaded)")
+            )
+        }
+        val nativeDir = context.applicationContext.applicationInfo.nativeLibraryDir ?: ""
+        val threads = _state.value.threads.coerceIn(1, 8)
+        val ok = runCatching {
+            NativeStandaloneBridge.nativeLoadModel(entry.filePath, nativeDir, 4096, threads)
+        }.getOrDefault(false)
+        if (!ok) {
+            return Result.failure(
+                IllegalStateException("Native standalone runtime failed to initialize ${entry.name}")
+            )
+        }
         _state.update {
             it.copy(
                 offlineModeActive = true,
                 loadedModel = entry,
                 safeRamBudgetMb = mem.safeCapMb,
-                statusNote = "Standalone Private Mode: ${entry.name} (${entry.quant}) · Zero telemetry"
+                statusNote = "Standalone Private Mode: ${entry.name} (${entry.quant}) · Resident KV"
             )
         }
-        RpcService.logEngineEvent("Standalone offline model armed: ${entry.name} (${entry.sizeMb} MB)")
+        RpcService.logEngineEvent("Standalone offline model armed via JNI: ${entry.name} (${entry.sizeMb} MB)")
         return Result.success(entry)
     }
 
     /**
-     * Runs local on-device CLI/JNI OpenMP NEON inference strictly inside app-private storage,
+     * Runs in-process JNI llama.cpp v1.1.1 inference preserving KV cache across turns,
      * streaming tokens back as a Kotlin Flow and persisting history in local SQLite.
      */
-    fun streamPrivateCompletion(sessionId: String, prompt: String): Flow<String> = flow {
+    fun streamPrivateCompletion(sessionId: String, prompt: String, maxTokens: Int = 256): Flow<String> = callbackFlow {
         val loaded = _state.value.loadedModel
             ?: throw IllegalStateException("No local GGUF model loaded in standalone vault")
-        val nativeDir = context.applicationContext.applicationInfo.nativeLibraryDir ?: ""
-        val localCli = listOf(
-            File(nativeDir, "libllama_cli_exec.so"),
-            File(context.applicationContext.filesDir, "llama-cli"),
-            File("/data/local/tmp/llama-cli")
-        ).firstOrNull { it.exists() && it.canExecute() }
-            ?: throw IllegalStateException(
-                "Local ARM64 NEON binary (libllama_cli_exec.so) not installed — connect to Master or bundle ARM64 llama-cli"
+        val mem = HardwareProbe.readProcMemInfo()
+        if (loaded.sizeMb + 192L > mem.safeCapMb) {
+            throw IllegalStateException(
+                "Blocked by LMKD Zero-OOM Guard: ${loaded.sizeMb} MB + KV exceeds ${mem.safeCapMb} MB safe cap"
             )
+        }
+        if (!NativeStandaloneBridge.isNativeLoaded) {
+            throw IllegalStateException(
+                "Native standalone runtime unavailable (libsilica_standalone_jni.so not loaded)"
+            )
+        }
 
+        val nativeDir = context.applicationContext.applicationInfo.nativeLibraryDir ?: ""
+        val threads = _state.value.threads.coerceIn(1, 8)
         historyDb.appendMessage(sessionId, "user", prompt, 0.0)
         _state.update { it.copy(isGenerating = true) }
 
@@ -222,40 +285,59 @@ class StandaloneInferenceEngine(private val context: Context) {
         val fullOutput = StringBuilder()
         var tokenCount = 0
 
-        try {
-            val pb = ProcessBuilder(
-                localCli.absolutePath,
-                "-m", loaded.filePath,
-                "-t", _state.value.threads.toString(),
-                "-c", "4096",
-                "-n", "256",
-                "--no-display-prompt",
-                "-p", prompt
-            )
-            pb.environment()["LD_LIBRARY_PATH"] =
-                "$nativeDir:${pb.environment()["LD_LIBRARY_PATH"] ?: ""}"
-            val proc = pb.start()
-            proc.inputStream.bufferedReader().use { reader ->
-                val buf = CharArray(32)
-                var n = reader.read(buf)
-                while (n > 0) {
-                    val chunk = String(buf, 0, n)
-                    fullOutput.append(chunk)
-                    tokenCount += max(1, chunk.trim().split(Regex("\\s+")).size)
-                    emit(chunk)
-                    n = reader.read(buf)
+        val job = launch(Dispatchers.IO) {
+            try {
+                val modelReady = NativeStandaloneBridge.nativeLoadModel(loaded.filePath, nativeDir, 4096, threads)
+                if (!modelReady) {
+                    throw IllegalStateException("Native standalone model failed to open ${loaded.name}")
                 }
+                NativeStandaloneBridge.nativeGenerateStream(
+                    prompt = prompt,
+                    maxTokens = maxTokens,
+                    callback = object : NativeStreamCallback {
+                        override fun onToken(piece: String): Boolean {
+                            if (piece.isNotEmpty()) {
+                                fullOutput.append(piece)
+                                tokenCount += 1
+                                val sendRes = trySend(piece)
+                                if (sendRes.isClosed) {
+                                    return false
+                                }
+                            }
+                            return !isClosedForSend
+                        }
+                    }
+                )
+                close()
+            } catch (t: Throwable) {
+                close(t)
+            } finally {
+                val elapsedSec = max(0.05, (System.currentTimeMillis() - startedMs) / 1000.0)
+                val tokS = tokenCount / elapsedSec
+                if (fullOutput.isNotEmpty()) {
+                    historyDb.appendMessage(sessionId, "assistant", fullOutput.toString(), tokS)
+                }
+                _state.update { it.copy(isGenerating = false, lastTokPerSec = tokS) }
             }
-            proc.waitFor()
-        } finally {
-            val elapsedSec = max(0.05, (System.currentTimeMillis() - startedMs) / 1000.0)
-            val tokS = tokenCount / elapsedSec
-            if (fullOutput.isNotEmpty()) {
-                historyDb.appendMessage(sessionId, "assistant", fullOutput.toString(), tokS)
-            }
-            _state.update { it.copy(isGenerating = false, lastTokPerSec = tokS) }
+        }
+
+        awaitClose {
+            NativeStandaloneBridge.nativeCancel()
+            job.cancel()
         }
     }.flowOn(Dispatchers.IO)
+
+    fun releaseResources() {
+        NativeStandaloneBridge.releaseSafely()
+        _state.update {
+            it.copy(
+                offlineModeActive = false,
+                loadedModel = null,
+                isGenerating = false,
+                statusNote = "Standalone runtime released"
+            )
+        }
+    }
 
     fun loadHistory(sessionId: String): List<StandaloneChatMessage> =
         historyDb.loadSessionMessages(sessionId)

@@ -133,7 +133,9 @@ class RealContractTests(unittest.TestCase):
 
     def test_register_request_wires(self):
         fields = guard.rust_request_fields()
-        self.assertEqual(len(fields), 39)
+        self.assertEqual(len(fields), 41)
+        self.assertEqual(fields["worker_vm_swap_mb"]["wire"], "workerVmSwapMb")
+        self.assertEqual(fields["recent_lmk_kill"]["wire"], "recentLmkKill")
         self.assertEqual(fields["id"]["wire"], "workerId")
         self.assertEqual(fields["rpc_port"]["wire"], "rpcPort")
         self.assertEqual(fields["load_state"]["wire"], "loadState")

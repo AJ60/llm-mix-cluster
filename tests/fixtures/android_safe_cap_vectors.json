@@ -1,0 +1,72 @@
+[
+  {
+    "name": "tight_avail_600_returns_zero_to_prevent_shed_loop",
+    "totalRamMb": 4096,
+    "availableRamMb": 600,
+    "safeRamPercent": 50,
+    "expectedCapMb": 0
+  },
+  {
+    "name": "boundary_avail_768_returns_zero",
+    "totalRamMb": 4096,
+    "availableRamMb": 768,
+    "safeRamPercent": 50,
+    "expectedCapMb": 0
+  },
+  {
+    "name": "low_avail_800_preserves_512mb_post_load_headroom",
+    "totalRamMb": 4096,
+    "availableRamMb": 800,
+    "safeRamPercent": 50,
+    "expectedCapMb": 288
+  },
+  {
+    "name": "mid_tight_avail_1000_preserves_512mb_post_load_headroom",
+    "totalRamMb": 4096,
+    "availableRamMb": 1000,
+    "safeRamPercent": 50,
+    "expectedCapMb": 488
+  },
+  {
+    "name": "mid_tight_avail_1100_preserves_512mb_post_load_headroom",
+    "totalRamMb": 4096,
+    "availableRamMb": 1100,
+    "safeRamPercent": 50,
+    "expectedCapMb": 588
+  },
+  {
+    "name": "avail_2000_binds_on_80pct_avail_guard",
+    "totalRamMb": 7300,
+    "availableRamMb": 2000,
+    "safeRamPercent": 45,
+    "expectedCapMb": 1344
+  },
+  {
+    "name": "high_avail_6000_binds_on_45pct_default",
+    "totalRamMb": 7300,
+    "availableRamMb": 6000,
+    "safeRamPercent": 45,
+    "expectedCapMb": 3285
+  },
+  {
+    "name": "high_avail_5800_binds_on_50pct_max",
+    "totalRamMb": 8192,
+    "availableRamMb": 5800,
+    "safeRamPercent": 50,
+    "expectedCapMb": 4096
+  },
+  {
+    "name": "out_of_band_percent_95_clamped_to_50",
+    "totalRamMb": 8000,
+    "availableRamMb": 6000,
+    "safeRamPercent": 95,
+    "expectedCapMb": 4000
+  },
+  {
+    "name": "out_of_band_percent_5_clamped_to_25",
+    "totalRamMb": 8000,
+    "availableRamMb": 6000,
+    "safeRamPercent": 5,
+    "expectedCapMb": 2000
+  }
+]

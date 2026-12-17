@@ -566,6 +566,37 @@ int main() {
         assert(!rpc_opcode_dispatchable(static_cast<RpcOpcode>(999)));
     }
 
+    // 100. /proc/self/status parser & MADV_DONTNEED anonymous page release
+    {
+        using namespace silica;
+        const std::string sample =
+            "Name:\tlibrpc_server_exec\n"
+            "VmPeak:\t 1200456 kB\n"
+            "VmRSS:\t  524288 kB\n"
+            "VmSwap:\t   98304 kB\n";
+        const ProcSelfMemStatus parsed = parse_proc_self_status_text(sample);
+        assert(parsed.vm_rss_kb == 524288ULL);
+        assert(parsed.vm_swap_kb == 98304ULL);
+        assert(!release_anonymous_pages_dontneed(nullptr, 4096));
+#if defined(__linux__) || defined(__ANDROID__)
+        void* page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(page != MAP_FAILED);
+        std::memset(page, 0xAB, 4096);
+        assert(release_anonymous_pages_dontneed(page, 4096));
+        assert(::munmap(page, 4096) == 0);
+#endif
+    }
+
+    // 101. Loopback bind host classification helper
+    {
+        using namespace silica;
+        assert(is_loopback_bind_host("127.0.0.1"));
+        assert(is_loopback_bind_host("localhost"));
+        assert(is_loopback_bind_host(""));
+        assert(!is_loopback_bind_host("0.0.0.0"));
+        assert(!is_loopback_bind_host("192.168.1.22"));
+    }
+
     std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10/v11 handshake & BWPR socket tests passed!" << std::endl;
     return 0;
 }

@@ -350,7 +350,7 @@ pub fn analyze(
                     match thermal_policy {
                         "cooldown" => 40,
                         "balanced" => 35,
-                        _ => 50,
+                        _ => crate::memory_policy::SAFE_RAM_PERCENT_DEFAULT,
                     }
                 };
                 let ctx = if critical {

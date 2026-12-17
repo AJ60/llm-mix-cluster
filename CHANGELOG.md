@@ -2,6 +2,21 @@
 
 All notable changes to **ClusterLab** are documented in this file.
 
+## [Unreleased] - 2026-12-17
+
+### Security & Upstream
+- **Upstream `llama.cpp v1.1.1` lockstep pin:** Pinned `app/src/main/cpp/CMakeLists.txt` (`SHA256=fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b`), `scripts/setup_linux.sh`, `scripts/setup_termux_android.sh`, and runtime version verification in `silica-core/src/engine.rs` (mitigating CVE-2026-137567 and CVE-2026-137057).
+- **Android & Rust surface hardening:** `android:allowBackup="false"`, `RpcControlActivity` gated with `android:permission="android.permission.DUMP"` + fail-closed `launchedUid` check, non-loopback `+0/+1000/+2000` secret/token fail-closed guards + native `-A <peer_ip>` ACL in `rpc_server.cpp`, and atomic DNS-pinned streaming `fetch_url_handler` in `silica-core/src/tools.rs` & `routes/chat.rs`.
+
+### Performance & Architecture
+- **Android NDK r27 (`27.3.13750724`) & Multi-ISA CPU dispatch:** Built `GGML_BACKEND_DL=ON` + `GGML_CPU_ALL_VARIANTS=ON` + `GGML_CPU_KLEIDIAI=ON` with explicit preference loading (`armv8.6_1 -> armv8.2_2 -> armv8.2_1 -> armv8.0_1`, excluding SVE2 `armv9.0_1`), removed dead `libomp.so`, and added native `sched_setaffinity` big-core pinning and `libsilica_standalone_jni.so` for `StandaloneInferenceEngine`.
+- **Planner & Topologies:** Replaced `-sm mtp/ngram` with `--spec-type`, recalibrated `planner.rs` to additive sequential pipeline latency with an Auto-Prune gate for small models, added `ExecutionTopology::ReplicaPool` and `UpstreamPool` failover, and wired streaming `/v1/chat/completions` EMA telemetry into `history.rs`.
+- **Monolith Modularization & Safe Room Migration:** Split `silica-core/src/main.rs` (`dto`, `state`, `auth`, `routes/*`) and `RpcService.kt` (`service/rpc/*`) with full parity-guard preservation; replaced destructive Room migration with `MIGRATION_2_3`.
+
+### Verified (Physical Hardware — 2026-12-17)
+- **Physical NEON baseline (`reports/neon-baseline.json`) & Vulkan honesty gate:** Both `RZCT810AMVV` (Samsung `SM_G990E`) and `ab52c291` (`Redmi_Note_7_Pro`) dynamically load `libggml-cpu-android_armv8.2_2.so` (`ggml_rpc_device_type=CPU`), pass `llama-server --list-devices` over `ggml-rpc` v11.0.0 (`7299 MiB` & `3548 MiB`), and remain on `SILICA_VULKAN_RPC=false` (both GPUs expose Vulkan 1.1 only). `capture_neon_baseline.py` measured `8.18 tok/s` (`cpu-q8-4k`) on `Nanbeige4.3-3B-AD-IQ3_XXS.gguf`.
+- **USB-C ADB & Wi-Fi LAN:** Verified 5/5 two-phone fault-injection checks, USB-C `preflight_local_hardware.py --strict`, live 2-phone USB-C streaming completion (`48 tokens`), simultaneous USB+Wireless ADB `ro.serialno` deduplication, and pure Wi-Fi LAN `--bind 0.0.0.0` cluster execution with `+2000` Bearer 401 enforcement and live LAN streaming completion.
+
 ## [Unreleased] - 2026-12-01
 
 ### Added

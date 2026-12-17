@@ -129,8 +129,9 @@ object DynamicLoadBalancer {
 
     /**
      * Android physical-RAM spawn gate for `SILICA_SAFE_CAP_MB`, mirroring silica-core's
-     * `android_safe_ram_cap_mb`: <= pct% of physical MemTotal (25..50, default 45) and
-     * <= 80% MemAvailable minus a 256 MB OS reserve. zram/RAM-Boost never participates.
+     * `memory_policy::android_safe_ram_cap_mb`: <= pct% of physical MemTotal (25..50, default 45),
+     * <= 80% MemAvailable minus reserve, AND <= MemAvailable - 512 MB (returning 0 when
+     * MemAvailable <= 768 MB to eliminate the <400 MB shed oscillation loop).
      */
     fun androidSpawnSafeCapMb(
         totalRamMb: Long,
@@ -138,10 +139,15 @@ object DynamicLoadBalancer {
         requestedMb: Long,
         safeRamPercent: Int
     ): Long {
+        if (totalRamMb <= 0L || availableRamMb <= 768L) return 0L
         val pct = clampSafeRamPercent(safeRamPercent)
-        val totalCap = (totalRamMb.coerceAtLeast(1024L) * pct) / 100L
-        val availCap = max(256L, (availableRamMb.coerceAtLeast(256L) * 80L) / 100L - 256L)
-        return minOf(requestedMb, totalCap, availCap).coerceAtLeast(256L)
+        val totalCap = (totalRamMb * pct) / 100L
+        val reserve = min(256L, (availableRamMb * 15L) / 100L)
+        val avail80 = max(0L, (availableRamMb * 80L) / 100L - reserve)
+        val availFloor = max(0L, availableRamMb - 512L)
+        val physicalCap = minOf(totalCap, avail80, availFloor)
+        if (physicalCap <= 0L) return 0L
+        return min(requestedMb.coerceAtLeast(256L), physicalCap)
     }
 
     fun parseThermalStatusSeverity(label: String): Int {

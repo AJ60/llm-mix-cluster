@@ -11,12 +11,15 @@
 // =============================================================================
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -30,11 +33,14 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #endif
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <dlfcn.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -1498,31 +1504,363 @@ inline bool serve_v10_client(
     put_le32(reply_header + 4, length);
     const bool hdr_ok = write_all(client, reply_header, sizeof(reply_header));
     const bool body_ok = hdr_ok && write_all(client, payload.data(), payload.size());
+    std::vector<uint8_t>().swap(payload);
     trace.bwpr_echo_ok = body_ok;
     flush_debug();
     return true;
 }
 
+struct ProcSelfMemStatus {
+    uint64_t vm_rss_kb = 0;
+    uint64_t vm_swap_kb = 0;
+};
+
+/// Parses `/proc/self/status` (`VmRSS:` and `VmSwap:` in kB). Pure helper safe across API 29+.
+inline ProcSelfMemStatus parse_proc_self_status_text(const std::string& status_text) {
+    ProcSelfMemStatus out{};
+    std::istringstream stream(status_text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        const auto extract_kb = [](const std::string& src, const char* prefix) -> uint64_t {
+            const size_t prefix_len = std::strlen(prefix);
+            if (src.size() < prefix_len || src.compare(0, prefix_len, prefix) != 0) {
+                return 0;
+            }
+            size_t i = prefix_len;
+            while (i < src.size() && !std::isdigit(static_cast<unsigned char>(src[i]))) {
+                ++i;
+            }
+            uint64_t val = 0;
+            while (i < src.size() && std::isdigit(static_cast<unsigned char>(src[i]))) {
+                val = val * 10ULL + static_cast<uint64_t>(src[i] - '0');
+                ++i;
+            }
+            return val;
+        };
+        if (line.rfind("VmRSS:", 0) == 0) {
+            out.vm_rss_kb = extract_kb(line, "VmRSS:");
+        } else if (line.rfind("VmSwap:", 0) == 0) {
+            out.vm_swap_kb = extract_kb(line, "VmSwap:");
+        }
+    }
+    return out;
+}
+
+inline ProcSelfMemStatus read_proc_self_mem_status() {
+#if defined(__linux__) || defined(__ANDROID__)
+    std::ifstream in("/proc/self/status");
+    if (!in.is_open()) return ProcSelfMemStatus{};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return parse_proc_self_status_text(ss.str());
+#else
+    return ProcSelfMemStatus{};
+#endif
+}
+
+/// Deterministically returns anonymous pages in `[addr, addr + len_bytes)` back to Linux/zRAM.
+inline bool release_anonymous_pages_dontneed(void* addr, size_t len_bytes) {
+#if defined(__linux__) || defined(__ANDROID__)
+    if (addr == nullptr || len_bytes == 0) return false;
+    return ::madvise(addr, len_bytes, MADV_DONTNEED) == 0;
+#else
+    (void)addr;
+    (void)len_bytes;
+    return false;
+#endif
+}
+
+inline bool is_loopback_bind_host(const std::string& host) {
+    return host.empty() || host == "127.0.0.1" || host == "localhost" || host == "::1";
+}
+
 #if defined(SILICA_WITH_GGML)
+#if defined(__linux__) || defined(__ANDROID__)
+inline int pick_ephemeral_loopback_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int port = 0;
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+        socklen_t len = sizeof(addr);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+            port = ntohs(addr.sin_port);
+        }
+    }
+    ::close(fd);
+    return port;
+}
+
+inline void relay_socket_one_way(int src_fd, int dst_fd) {
+    char buf[16384];
+    while (true) {
+        const ssize_t n = ::recv(src_fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        size_t sent = 0;
+        while (sent < static_cast<size_t>(n)) {
+            const ssize_t w = ::send(dst_fd, buf + sent, static_cast<size_t>(n) - sent, MSG_NOSIGNAL);
+            if (w <= 0) return;
+            sent += static_cast<size_t>(w);
+        }
+    }
+    ::shutdown(dst_fd, SHUT_WR);
+}
+
+inline bool start_peer_acl_proxy(
+    const std::string& bind_host,
+    int public_port,
+    const std::string& allowed_peer_ip,
+    int backend_loopback_port
+) {
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) return false;
+    int yes = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(public_port));
+    if (bind_host == "0.0.0.0") {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1) {
+        ::close(listen_fd);
+        return false;
+    }
+    if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 16) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+
+    std::thread([listen_fd, allowed_peer_ip, backend_loopback_port]() {
+        while (true) {
+            sockaddr_in peer{};
+            socklen_t plen = sizeof(peer);
+            const int client_fd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
+            if (client_fd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            char ip_buf[INET_ADDRSTRLEN] = {};
+            const char* peer_str = ::inet_ntop(AF_INET, &peer.sin_addr, ip_buf, sizeof(ip_buf));
+            const std::string peer_ip = peer_str ? std::string(peer_str) : std::string();
+            if (peer_ip != allowed_peer_ip && peer_ip != "127.0.0.1") {
+                ::close(client_fd);
+                continue;
+            }
+            std::thread([client_fd, backend_loopback_port]() {
+                int nodelay = 1;
+                ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                const int up_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (up_fd < 0) {
+                    ::close(client_fd);
+                    return;
+                }
+                ::setsockopt(up_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                sockaddr_in up_addr{};
+                up_addr.sin_family = AF_INET;
+                up_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                up_addr.sin_port = htons(static_cast<uint16_t>(backend_loopback_port));
+                if (::connect(up_fd, reinterpret_cast<const sockaddr*>(&up_addr), sizeof(up_addr)) != 0) {
+                    ::close(up_fd);
+                    ::close(client_fd);
+                    return;
+                }
+                std::thread t_up([client_fd, up_fd]() { relay_socket_one_way(client_fd, up_fd); });
+                relay_socket_one_way(up_fd, client_fd);
+                t_up.join();
+                ::close(up_fd);
+                ::close(client_fd);
+            }).detach();
+        }
+        ::close(listen_fd);
+    }).detach();
+    return true;
+}
+#endif
+#endif
+
+#if defined(__linux__) || defined(__ANDROID__)
+inline std::string resolve_default_backend_dir(const char* argv0) {
+    if (const char* env_dir = std::getenv("SILICA_NATIVE_LIB_DIR")) {
+        if (env_dir[0] != '\0') {
+            return std::string(env_dir);
+        }
+    }
+    if (argv0 != nullptr && argv0[0] != '\0') {
+        std::filesystem::path p(argv0);
+        if (p.has_parent_path()) {
+            return p.parent_path().string();
+        }
+    }
+    char exe_buf[1024] = {};
+    const ssize_t len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (len > 0) {
+        exe_buf[len] = '\0';
+        std::filesystem::path p(exe_buf);
+        if (p.has_parent_path()) {
+            return p.parent_path().string();
+        }
+    }
+    return ".";
+}
+
+inline void apply_cpu_affinity_csv(const std::string& csv) {
+    if (csv.empty()) {
+        return;
+    }
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    int count = 0;
+    std::stringstream ss(csv);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        if (token.empty()) continue;
+        char* end = nullptr;
+        const long cpu = std::strtol(token.c_str(), &end, 10);
+        if (end != token.c_str() && *end == '\0' && cpu >= 0 && cpu < CPU_SETSIZE) {
+            CPU_SET(static_cast<int>(cpu), &mask);
+            ++count;
+        }
+    }
+    if (count <= 0) {
+        return;
+    }
+    if (::sched_setaffinity(0, sizeof(cpu_set_t), &mask) == 0) {
+        std::cout << "silica_cpu_affinity=" << csv << std::endl;
+    } else {
+        std::cerr << "[rpc] sched_setaffinity(" << csv << ") failed: "
+                  << std::strerror(errno) << std::endl;
+    }
+}
+#endif
+
+#if defined(SILICA_WITH_GGML)
+inline ggml_backend_reg_t load_best_android_cpu_backend(const std::string& lib_dir) {
+    // Explicit preference order skips android_armv9.0_1 (SVE2 prefill regression on 128-bit VL cores).
+    static const char* kCpuOrder[] = {
+        "libggml-cpu-android_armv8.6_1.so",
+        "libggml-cpu-android_armv8.2_2.so",
+        "libggml-cpu-android_armv8.2_1.so",
+        "libggml-cpu-android_armv8.0_1.so",
+        "libggml-cpu.so",
+    };
+    if (!lib_dir.empty()) {
+        for (const char* so_name : kCpuOrder) {
+            const std::string full_path = lib_dir + "/" + so_name;
+#if defined(__linux__) || defined(__ANDROID__)
+            if (::access(full_path.c_str(), R_OK) != 0) {
+                continue;
+            }
+#endif
+            ggml_backend_reg_t reg = ggml_backend_load(full_path.c_str());
+            if (reg != nullptr) {
+                std::cout << "ggml_cpu_variant=" << so_name << std::endl;
+                return reg;
+            }
+        }
+    }
+    ggml_backend_reg_t existing = ggml_backend_reg_by_name("CPU");
+    if (existing != nullptr) {
+        std::cout << "ggml_cpu_variant=builtin" << std::endl;
+        return existing;
+    }
+    return nullptr;
+}
+
 /// Serves ggml RPC on the best available device.
 /// Returns true only when that device is a GPU, i.e. when this process may advertise Vulkan.
 inline bool start_ggml_rpc_server(
     const std::string& host,
     int port,
     int threads,
-    bool gpu_backend_enabled
+    bool gpu_backend_enabled,
+    const std::string& allowed_peer_ip = "",
+    const std::string& backend_dir = ""
 ) {
     // Honor the requested bind address: USB/loopback workers pass 127.0.0.1 (reached via
-    // adb forward), Wi-Fi workers pass 0.0.0.0 so the master can reach them on the LAN.
+    // adb forward); LAN workers require an explicit -A <master-ip> peer ACL (unless
+    // SILICA_ALLOW_OPEN_RPC=1) and proxy allowed peers onto an internal loopback socket.
     const std::string bind_host = host.empty() ? "127.0.0.1" : host;
-    const std::string endpoint = bind_host + ":" + std::to_string(port);
+    const bool non_loopback = !is_loopback_bind_host(bind_host);
+    const char* allow_open_env = std::getenv("SILICA_ALLOW_OPEN_RPC");
+    const bool allow_open = (allow_open_env != nullptr && std::strcmp(allow_open_env, "1") == 0);
+    if (non_loopback && allowed_peer_ip.empty() && !allow_open) {
+        std::cerr << "[rpc] refusing non-loopback ggml-rpc bind on " << bind_host
+                  << " without -A <master-ip> peer ACL" << std::endl;
+        return false;
+    }
+    int ggml_port = port;
+    std::string ggml_bind_host = bind_host;
+#if defined(__linux__) || defined(__ANDROID__)
+    const bool use_acl_proxy = non_loopback && !allowed_peer_ip.empty();
+    if (use_acl_proxy) {
+        const int internal_port = pick_ephemeral_loopback_port();
+        if (internal_port <= 0) {
+            std::cerr << "[rpc] failed to allocate internal loopback port for peer ACL proxy" << std::endl;
+            return false;
+        }
+        ggml_bind_host = "127.0.0.1";
+        ggml_port = internal_port;
+    }
+#endif
+    const std::string endpoint = ggml_bind_host + ":" + std::to_string(ggml_port);
     const char* env_cache = std::getenv("XDG_CACHE_HOME");
-    const std::string cache_dir = (env_cache != nullptr && env_cache[0] != '\0')
+    std::string cache_dir = (env_cache != nullptr && env_cache[0] != '\0')
         ? std::string(env_cache) + "/ggml-rpc"
         : std::string();
+    if (!cache_dir.empty()) {
+        std::error_code cache_ec;
+        std::filesystem::create_directories(cache_dir, cache_ec);
+        if (cache_ec) {
+            std::cerr << "[rpc] warning: failed to create cache dir '" << cache_dir
+                      << "': " << cache_ec.message() << std::endl;
+            cache_dir.clear();
+        }
+    }
     const size_t worker_threads = static_cast<size_t>(std::max(1, threads));
 
-    ggml_backend_load_all();
+    load_best_android_cpu_backend(backend_dir);
+    ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+    if (rpc_reg == nullptr && !backend_dir.empty()) {
+        const std::string rpc_so = backend_dir + "/libggml-rpc.so";
+        rpc_reg = ggml_backend_load(rpc_so.c_str());
+        if (rpc_reg == nullptr) {
+            rpc_reg = ggml_backend_reg_by_name("RPC");
+        }
+    }
+    if (gpu_backend_enabled && !backend_dir.empty()) {
+        const std::string vk_so = backend_dir + "/libggml-vulkan.so";
+#if defined(__linux__) || defined(__ANDROID__)
+        if (::access(vk_so.c_str(), R_OK) == 0) {
+            ggml_backend_load(vk_so.c_str());
+        }
+#else
+        ggml_backend_load(vk_so.c_str());
+#endif
+    }
+
+    using StartServerFn = void (*)(const char*, const char*, size_t, size_t, ggml_backend_dev_t*);
+    using AddServerFn = ggml_backend_reg_t (*)(const char*);
+    StartServerFn start_server_fn = nullptr;
+    AddServerFn add_server_fn = nullptr;
+    if (rpc_reg != nullptr) {
+        start_server_fn = reinterpret_cast<StartServerFn>(
+            ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_start_server")
+        );
+        add_server_fn = reinterpret_cast<AddServerFn>(
+            ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_add_server")
+        );
+    }
+    if (start_server_fn == nullptr) {
+        std::cerr << "[rpc] libggml-rpc.so unavailable (backend_dir=" << backend_dir << ")" << std::endl;
+        std::cout << "ggml_rpc_device_type=none" << std::endl;
+        return false;
+    }
+
     // Expose the verified Vulkan GPU when the startup probe enabled it; otherwise fall back
     // to the CPU device. A single device keeps the master's per-node memory accounting
     // predictable, and mobile GPUs share system RAM anyway. Selection happens here, not in
@@ -1552,10 +1890,10 @@ inline bool start_ggml_rpc_server(
         return false;
     }
     std::cout << "ggml_rpc_device_type=" << (gpu_device ? "GPU" : "CPU") << std::endl;
-    std::thread([endpoint, cache_dir, worker_threads, device]() {
+    std::thread([start_server_fn, endpoint, cache_dir, worker_threads, device]() {
         // Lambda captures are const, but ggml takes a mutable dev handle.
         ggml_backend_dev_t served = device;
-        ggml_backend_rpc_start_server(
+        start_server_fn(
             endpoint.c_str(),
             cache_dir.empty() ? nullptr : cache_dir.c_str(),
             worker_threads,
@@ -1564,12 +1902,22 @@ inline bool start_ggml_rpc_server(
         );
     }).detach();
 
-    const std::string probe_endpoint = "127.0.0.1:" + std::to_string(port);
+    const std::string probe_endpoint = "127.0.0.1:" + std::to_string(ggml_port);
     for (int attempt = 0; attempt < 40; ++attempt) {
-        size_t free_mem = 0;
-        size_t total_mem = 0;
-        ggml_backend_rpc_get_device_memory(probe_endpoint.c_str(), 0, &free_mem, &total_mem);
-        if (total_mem > 0) {
+        bool ready = false;
+        if (add_server_fn != nullptr) {
+            ggml_backend_reg_t srv_reg = add_server_fn(probe_endpoint.c_str());
+            if (srv_reg != nullptr && ggml_backend_reg_dev_count(srv_reg) > 0) {
+                ready = true;
+            }
+        }
+        if (ready) {
+#if defined(__linux__) || defined(__ANDROID__)
+            if (use_acl_proxy && !start_peer_acl_proxy(bind_host, port, allowed_peer_ip, ggml_port)) {
+                std::cerr << "[rpc] failed to bind peer ACL proxy on " << bind_host << ":" << port << std::endl;
+                return false;
+            }
+#endif
             if (!cache_dir.empty()) {
                 const std::string marker = std::string(env_cache) + "/ggml_rpc_ready_" + std::to_string(port);
                 FILE* file = std::fopen(marker.c_str(), "w");
@@ -1790,16 +2138,31 @@ int main(int argc, char** argv) {
     bool force_cpu = (env_force_cpu != nullptr && std::strcmp(env_force_cpu, "1") == 0);
     bool debug_handshake = silica::is_handshake_debug_enabled();
     bool probe_only = false;
-    std::string host = "0.0.0.0";
+    std::string host = "127.0.0.1";
+    std::string allowed_peer_ip;
+    if (const char* env_peer = std::getenv("SILICA_ALLOWED_PEER_IP")) {
+        if (env_peer[0] != '\0') allowed_peer_ip = env_peer;
+    }
     int port = 50055;
     int ggml_rpc_port = 0;
     std::string secret = "clusterd-default-hmac-key";
+    std::string backend_dir;
+    std::string cpu_affinity_csv;
+#if defined(__linux__) || defined(__ANDROID__)
+    backend_dir = silica::resolve_default_backend_dir(argc > 0 ? argv[0] : nullptr);
+#endif
 
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "-t") == 0 || std::strcmp(argv[i], "--threads") == 0) && i + 1 < argc) {
             threads = std::max<int32_t>(1, std::atoi(argv[++i]));
         } else if ((std::strcmp(argv[i], "-H") == 0 || std::strcmp(argv[i], "--host") == 0) && i + 1 < argc) {
             host = argv[++i];
+        } else if ((std::strcmp(argv[i], "-A") == 0 || std::strcmp(argv[i], "--allow-peer") == 0) && i + 1 < argc) {
+            allowed_peer_ip = argv[++i];
+        } else if (std::strcmp(argv[i], "--backend-dir") == 0 && i + 1 < argc) {
+            backend_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--cpu-affinity") == 0 && i + 1 < argc) {
+            cpu_affinity_csv = argv[++i];
         } else if ((std::strcmp(argv[i], "-p") == 0 || std::strcmp(argv[i], "--port") == 0) && i + 1 < argc) {
             port = std::max(1, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--ggml-rpc-port") == 0 && i + 1 < argc) {
@@ -1827,6 +2190,24 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+#if defined(__linux__) || defined(__ANDROID__)
+    silica::apply_cpu_affinity_csv(cpu_affinity_csv);
+    // Self-report PID & /proc/self/status VmRSS/VmSwap so Kotlin never calls API-33+ Process.pid().
+    std::cout << "silica_child_pid=" << static_cast<long>(::getpid()) << std::endl;
+    std::atomic<bool> stop_proc_mem_telemetry{false};
+    std::thread([&stop_proc_mem_telemetry]() {
+        while (!stop_proc_mem_telemetry.load(std::memory_order_relaxed)) {
+            const silica::ProcSelfMemStatus mem = silica::read_proc_self_mem_status();
+            std::cout << "silica_proc_mem vmrss_kb=" << mem.vm_rss_kb
+                      << " vmswap_kb=" << mem.vm_swap_kb
+                      << " vmrss_mb=" << (mem.vm_rss_kb / 1024ULL)
+                      << " vmswap_mb=" << (mem.vm_swap_kb / 1024ULL)
+                      << std::endl;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        }
+    }).detach();
+#endif
+
     // Only a GPU device this process actually serves may be advertised on the wire.
     bool gpu_device_serving = false;
 #if defined(SILICA_WITH_GGML)
@@ -1835,7 +2216,9 @@ int main(int argc, char** argv) {
             host,
             ggml_rpc_port,
             threads > 0 ? threads : 4,
-            cfg.gpu_backend_enabled
+            cfg.gpu_backend_enabled,
+            allowed_peer_ip,
+            backend_dir
         );
     }
 #else
@@ -1856,6 +2239,10 @@ int main(int argc, char** argv) {
     if (std::getenv("SILICA_ARM_NEON_FASTPATH") != nullptr) flags |= (1U << 6);
     const uint8_t cores = static_cast<uint8_t>(std::max(1, cfg.cpu_threads));
 
-    return silica::run_v10_rpc_server(host, port, secret, safe_cap_mb, cores, flags, status, debug_handshake);
+    const int rc = silica::run_v10_rpc_server(host, port, secret, safe_cap_mb, cores, flags, status, debug_handshake);
+#if defined(__linux__) || defined(__ANDROID__)
+    stop_proc_mem_telemetry.store(true, std::memory_order_relaxed);
+#endif
+    return rc;
 }
 #endif

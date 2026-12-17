@@ -7,8 +7,6 @@
 
 # Keep Room database, entities, and DAOs
 -keep class com.example.data.ClusterLabDatabase { *; }
--keep class com.example.data.SavedDatasetEntity { *; }
--keep interface com.example.data.SavedDatasetDao { *; }
 
 # Keep Android service and FileProvider components
 -keep class com.example.service.RpcService { *; }

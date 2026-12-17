@@ -104,8 +104,8 @@ fi
 if need_install "cmake;3.22.1" "${SDK_ROOT}/cmake/3.22.1"; then
   PACKAGES+=("cmake;3.22.1")
 fi
-if need_install "ndk;26.1.10909125" "${SDK_ROOT}/ndk/26.1.10909125"; then
-  PACKAGES+=("ndk;26.1.10909125")
+if need_install "ndk;27.3.13750724" "${SDK_ROOT}/ndk/27.3.13750724"; then
+  PACKAGES+=("ndk;27.3.13750724")
 fi
 
 if [[ ${#PACKAGES[@]} -gt 0 ]]; then

@@ -5,7 +5,7 @@ import {
   DiagnosticCheck,
   DiagnosticReport,
   DiagnosticSeverity,
-} from '../types/clustering';
+} from '../types/starCluster';
 import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressure';
 import { probeWebGpu, webGpuHonestyBadge } from '../domain/webGpuProbe';
 import { labelUnavailable } from '../domain/deterministicReplay';

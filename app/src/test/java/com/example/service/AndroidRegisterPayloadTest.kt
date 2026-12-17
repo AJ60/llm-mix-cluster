@@ -97,7 +97,9 @@ class AndroidRegisterPayloadTest {
         ),
         cachedLayerStart = 16,
         cachedLayerEnd = 27,
-        cachedLayersAllPresent = true
+        cachedLayersAllPresent = true,
+        workerVmSwapMb = 12.0,
+        recentLmkKill = false
     )
 
     private val legacyCpuOnly = AndroidRegisterPayloadInputs(
@@ -190,6 +192,8 @@ class AndroidRegisterPayloadTest {
         assertEquals(27, map["cachedLayerEnd"])
         assertEquals(true, map["cachedLayersAllPresent"])
         assertEquals(45, map["safeRamPercentOverride"])
+        assertEquals(12.0, map["workerVmSwapMb"])
+        assertEquals(false, map["recentLmkKill"])
         assertTrue(map["loadState"] is Map<*, *>)
         assertTrue("no register field may be null on the wire", map.values.none { it == null })
     }

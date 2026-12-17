@@ -40,10 +40,11 @@
         </activity>
 
         <!-- Exported intentionally for `adb shell am start` headless worker provisioning;
-             caller package/referrer and intent extras are strictly validated in RpcControlActivity. -->
+             guarded by android.permission.DUMP (held by shell/system) and fail-closed UID/caller validation. -->
         <activity
             android:name=".service.RpcControlActivity"
             android:exported="true"
+            android:permission="android.permission.DUMP"
             android:excludeFromRecents="true"
             android:noHistory="true" />
 

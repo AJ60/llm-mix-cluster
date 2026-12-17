@@ -72,15 +72,21 @@ try {
         throw "APK not found at $apkPath. Run without -SkipBuild first."
     }
 
-    # 4. Enumerate connected ADB devices (up to 10)
-    Write-Host "`n[2/4] Enumerating Authorized USB Android Devices..." -ForegroundColor Yellow
+    # 4. Enumerate connected ADB devices (up to 10), deduplicating dual USB + wireless debugging entries
+    Write-Host "`n[2/4] Enumerating Authorized Android Devices..." -ForegroundColor Yellow
     $rawDevices = & $adbCmd devices
-    $serials = @()
+    $byHwSerial = [ordered]@{}
     foreach ($line in ($rawDevices -split "`r?`n" | Select-Object -Skip 1)) {
         if ($line -match "^(\S+)\s+device\s*$") {
-            $serials += $Matches[1]
+            $t = $Matches[1]
+            $hw = ((& $adbCmd -s $t shell getprop ro.serialno 2>$null) | Out-String).Trim()
+            if (-not $hw) { $hw = $t }
+            if (-not $byHwSerial.Contains($hw) -or (($t -notmatch ":") -and ($byHwSerial[$hw] -match ":"))) {
+                $byHwSerial[$hw] = $t
+            }
         }
     }
+    $serials = @($byHwSerial.Values)
     if ($serials.Count -eq 0) {
         throw "No authorized Android devices found via 'adb devices'. Enable USB Debugging and authorize this PC."
     }

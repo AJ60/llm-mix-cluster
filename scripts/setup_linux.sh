@@ -11,7 +11,7 @@ set -euo pipefail
 
 MODE="${1:-master}"
 PORT="${2:-8080}"
-LLAMA_TAG="${LLAMA_TAG:-v1.0.0}"
+LLAMA_TAG="${LLAMA_TAG:-v1.1.1}"
 INSTALL_DIR="${HOME}/.clusterlab"
 mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/models"
 
@@ -34,14 +34,14 @@ LLAMA_DIR="${INSTALL_DIR}/llama.cpp"
 if [[ ! -x "${INSTALL_DIR}/bin/llama-server" ]] || [[ ! -x "${INSTALL_DIR}/bin/rpc-server" ]]; then
   echo "[3/4] Building llama.cpp (${LLAMA_TAG}) with RPC support..."
   if [[ ! -d "${LLAMA_DIR}" ]]; then
-    git clone --depth 1 --branch "${LLAMA_TAG}" https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}" || \
-      git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
+    git clone --depth 1 --branch "${LLAMA_TAG}" https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
   fi
   cmake -S "${LLAMA_DIR}" -B "${LLAMA_DIR}/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_RPC=ON \
     -DGGML_BLAS=ON \
-    -DGGML_BLAS_VENDOR=OpenBLAS
+    -DGGML_BLAS_VENDOR=OpenBLAS \
+    -DLLAMA_BUILD_UI=OFF
   cmake --build "${LLAMA_DIR}/build" --target llama-server rpc-server -j"$(nproc)"
   cp -f "${LLAMA_DIR}/build/bin/llama-server" "${INSTALL_DIR}/bin/llama-server" || true
   cp -f "${LLAMA_DIR}/build/bin/rpc-server" "${INSTALL_DIR}/bin/rpc-server" || true

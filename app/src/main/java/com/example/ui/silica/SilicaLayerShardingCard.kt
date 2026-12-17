@@ -328,6 +328,31 @@ fun SilicaLayerShardingCard(
                     color = Color(0xFF10B981),
                     trackColor = cs.surfaceContainerHighest
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val vmSwapWarn = telemetry.workerVmSwapMb >= 32L
+                    Text(
+                        text = "MemAvail ${telemetry.availableRamMb} MB • SwapFree ${telemetry.swapFreeMb} MB • Child VmSwap ${telemetry.workerVmSwapMb} MB",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        color = if (vmSwapWarn) cs.error else cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (telemetry.recentLmkKill) {
+                        Text(
+                            text = "LMK -${telemetry.lmkBackoffStepCount * 5}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = cs.error
+                        )
+                    }
+                }
             }
 
             // 3. Real-time Node Activity & Compute Workload Graph

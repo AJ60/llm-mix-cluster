@@ -122,7 +122,9 @@ internal data class AndroidRegisterPayloadInputs(
     val loadState: Any? = null,
     val cachedLayerStart: Int? = null,
     val cachedLayerEnd: Int? = null,
-    val cachedLayersAllPresent: Boolean? = null
+    val cachedLayersAllPresent: Boolean? = null,
+    val workerVmSwapMb: Double = 0.0,
+    val recentLmkKill: Boolean = false
 ) {
     fun toMap(): LinkedHashMap<String, Any?> = LinkedHashMap<String, Any?>().apply {
         put("id", workerId)
@@ -190,6 +192,8 @@ internal data class AndroidRegisterPayloadInputs(
         controlPort?.takeIf { it in 1..65535 }?.let { put("controlPort", it) }
         put("workerLoadPhase", workerLoadPhase)
         put("verificationStatus", verificationStatus)
+        put("workerVmSwapMb", workerVmSwapMb)
+        put("recentLmkKill", recentLmkKill)
         loadState?.let { put("loadState", it) }
         cachedLayerStart?.let { put("cachedLayerStart", it) }
         cachedLayerEnd?.let { put("cachedLayerEnd", it) }

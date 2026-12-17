@@ -710,6 +710,46 @@ impl EngineSupervisor {
 
     /// Gracefully drains active generation turns, stops any running `llama-server`,
     /// validates stock `llama.cpp v1.0.0` flags, and spawns the new process.
+    pub fn build_router_mode_args(
+        models_dir: &str,
+        models_max: u32,
+        port: u16,
+        context_length: u32,
+    ) -> Vec<String> {
+        vec![
+            "--models-dir".to_string(),
+            models_dir.to_string(),
+            "--models-max".to_string(),
+            models_max.max(1).to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "-c".to_string(),
+            context_length.clamp(2048, 262144).to_string(),
+            "--cont-batching".to_string(),
+        ]
+    }
+
+    pub async fn hot_reload_router_mode(
+        &self,
+        binary: &str,
+        models_dir: &str,
+        models_max: u32,
+        context_length: u32,
+        drain_grace: Duration,
+    ) -> Result<EngineStatus, String> {
+        let args = Self::build_router_mode_args(models_dir, models_max, 8080, context_length);
+        self.hot_reload_llama_server(
+            binary,
+            args,
+            format!("router:{}", models_dir),
+            false,
+            drain_grace,
+        )
+        .await
+    }
+
     pub async fn hot_reload_llama_server(
         &self,
         binary: &str,
@@ -764,6 +804,7 @@ impl EngineSupervisor {
         has_mmproj: bool,
         policy: ReloadPolicy,
     ) -> Result<EngineStatus, String> {
+        verify_llama_server_version(binary)?;
         validate_stock_llama_cpp_flags(&cli_args)?;
 
         let _ = self
@@ -1072,6 +1113,56 @@ struct ReloadPolicy {
     rpc_fallback_reason: Option<String>,
 }
 
+/// Minimum patched `llama.cpp` sequential build (`v1.1.1` = b12977, fixing CVE-2026-137567 & CVE-2026-137057).
+pub const MIN_LLAMA_CPP_BUILD: u64 = 12977;
+
+pub fn parse_llama_server_build_number(version_output: &str) -> Option<u64> {
+    let lower = version_output.to_ascii_lowercase();
+    for marker in ["(build ", "build ", ": b", " b"] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(num) = digits.parse::<u64>() {
+                if num > 0 {
+                    return Some(num);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn verify_llama_server_version(binary: &str) -> Result<(), String> {
+    if std::env::var("SILICA_ALLOW_UNVERIFIED_LLAMA").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    if binary.ends_with(".py") {
+        return Ok(());
+    }
+    let out = Command::new(binary)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("Failed to invoke {} --version: {}", binary, e))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let build = parse_llama_server_build_number(&combined).ok_or_else(|| {
+        format!(
+            "Could not parse llama-server build number from `--version` output (set SILICA_ALLOW_UNVERIFIED_LLAMA=1 to override): {}",
+            combined.trim()
+        )
+    })?;
+    if build < MIN_LLAMA_CPP_BUILD {
+        return Err(format!(
+            "Refusing vulnerable llama-server build {} (< {} / v1.1.1); upgrade llama.cpp to v1.1.1+ or set SILICA_ALLOW_UNVERIFIED_LLAMA=1.",
+            build, MIN_LLAMA_CPP_BUILD
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,6 +1295,22 @@ mod tests {
     fn master_only_args_is_noop_without_rpc() {
         let args = owned(&["-m", "x.gguf", "-c", "4096"]);
         assert!(EngineSupervisor::master_only_args(&args).is_none());
+    }
+
+    #[test]
+    fn verifies_llama_server_build_number_parsing() {
+        assert_eq!(
+            parse_llama_server_build_number("version: 1.1.1-dev (build 13159, commit fad91a8ee)"),
+            Some(13159)
+        );
+        assert_eq!(
+            parse_llama_server_build_number("version: 12977 (abc123)"),
+            None
+        );
+        assert_eq!(
+            parse_llama_server_build_number("version: b12977 (abc123)"),
+            Some(12977)
+        );
     }
 
     #[test]

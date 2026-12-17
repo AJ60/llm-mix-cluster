@@ -10,7 +10,7 @@
 set -euo pipefail
 
 RPC_PORT="${RPC_PORT:-50052}"
-LLAMA_TAG="${LLAMA_TAG:-v1.0.0}"
+LLAMA_TAG="${LLAMA_TAG:-v1.1.1}"
 WORK_DIR="${HOME}/.clusterlab-worker"
 mkdir -p "${WORK_DIR}"
 
@@ -81,8 +81,7 @@ LLAMA_DIR="${WORK_DIR}/llama.cpp"
 if [[ ! -x "${LLAMA_DIR}/build/bin/rpc-server" ]]; then
   echo "[4/4] Building llama.cpp rpc-server (${LLAMA_TAG}) with 16 KB page alignment..."
   if [[ ! -d "${LLAMA_DIR}" ]]; then
-    git clone --depth 1 --branch "${LLAMA_TAG}" https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}" || \
-      git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
+    git clone --depth 1 --branch "${LLAMA_TAG}" https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
   fi
   cmake -S "${LLAMA_DIR}" -B "${LLAMA_DIR}/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \

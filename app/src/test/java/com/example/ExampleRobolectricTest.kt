@@ -12,6 +12,7 @@ import com.example.service.RpcService
 import com.example.service.TensorCacheManager
 import com.example.service.WorkerRunState
 import com.example.ui.components.ClusterQrCodec
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -137,5 +138,80 @@ class ExampleRobolectricTest {
         val snap = RpcService.telemetry.value
         assertTrue(snap.legacyGraphicsMode)
         assertEquals(ComputeBackend.ARM_V8_0_NEON, snap.activeBackend)
+    }
+
+    @Test
+    fun `StandaloneInferenceEngine refuses execution without JNI instead of simulating tokens`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = com.example.ui.silica.StandaloneInferenceEngine(context)
+        val modelFile = java.io.File(context.filesDir, "private_models/tiny-test.gguf")
+        modelFile.parentFile?.mkdirs()
+        modelFile.writeBytes(ByteArray(1024))
+        val entry = com.example.ui.silica.StandaloneModelEntry(
+            id = "tiny-test",
+            name = "tiny-test",
+            filePath = modelFile.absolutePath,
+            sizeMb = 1L,
+            quant = "Q4_0",
+            fitsSafeBudget = true
+        )
+        val loadRes = engine.loadStandaloneModel(entry)
+        assertTrue("Expected failure when JNI lib is absent on JVM", loadRes.isFailure)
+        assertTrue(loadRes.exceptionOrNull()?.message?.contains("unavailable") == true)
+    }
+
+    @Test
+    fun `ClusterLabDatabase MIGRATION_2_3 preserves chats and peers while dropping saved_datasets`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v2_v3_test.db"
+        context.deleteDatabase(dbName)
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        // Seed exact Room v2 schema & user data before upgrading
+        val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `saved_datasets` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL)"
+        )
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `silica_chat_sessions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `modelId` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL)"
+        )
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `silica_chat_messages` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` INTEGER NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, `modelId` TEXT NOT NULL, `tokPerSec` REAL NOT NULL, `latencyMs` INTEGER NOT NULL, `activeNodes` INTEGER NOT NULL, `isError` INTEGER NOT NULL, `createdAtMs` INTEGER NOT NULL, FOREIGN KEY(`sessionId`) REFERENCES `silica_chat_sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )"
+        )
+        rawDb.execSQL("CREATE INDEX IF NOT EXISTS `index_silica_chat_messages_sessionId` ON `silica_chat_messages` (`sessionId`)")
+        rawDb.execSQL(
+            "CREATE TABLE IF NOT EXISTS `silica_saved_peers` (`address` TEXT NOT NULL, `label` TEXT NOT NULL, `role` TEXT NOT NULL, `lastLatencyMs` INTEGER NOT NULL, `addedAtMs` INTEGER NOT NULL, PRIMARY KEY(`address`))"
+        )
+        rawDb.execSQL("INSERT INTO saved_datasets (id, name) VALUES (1, 'legacy-2d-csv')")
+        rawDb.execSQL("INSERT INTO silica_chat_sessions (id, title, modelId, createdAtMs, updatedAtMs) VALUES (42, 'Local Chat', 'qwen4', 1000, 2000)")
+        rawDb.execSQL("INSERT INTO silica_chat_messages (id, sessionId, role, content, modelId, tokPerSec, latencyMs, activeNodes, isError, createdAtMs) VALUES (7, 42, 'user', 'Hello', 'qwen4', 0.0, 0, 1, 0, 1500)")
+        rawDb.execSQL("INSERT INTO silica_saved_peers (address, label, role, lastLatencyMs, addedAtMs) VALUES ('192.168.1.22:50055', 'S21FE', 'WORKER', 5, 1000)")
+        rawDb.version = 2
+        rawDb.close()
+
+        val roomDb = androidx.room.Room.databaseBuilder(
+            context,
+            com.example.data.ClusterLabDatabase::class.java,
+            dbName
+        )
+            .addMigrations(com.example.data.ClusterLabDatabase.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+
+        val sqlite = roomDb.openHelper.readableDatabase
+        sqlite.query("SELECT name FROM sqlite_master WHERE type='table' AND name='saved_datasets'").use { cursor ->
+            assertFalse("saved_datasets should be dropped by MIGRATION_2_3", cursor.moveToFirst())
+        }
+        val messages = kotlinx.coroutines.runBlocking { roomDb.silicaChatDao().getMessagesOnce(42L) }
+        assertEquals(1, messages.size)
+        assertEquals("Hello", messages[0].content)
+        val peers = kotlinx.coroutines.runBlocking {
+            roomDb.savedPeerDao().observePeers().first()
+        }
+        assertEquals(1, peers.size)
+        assertEquals("192.168.1.22:50055", peers[0].address)
+        roomDb.close()
+        context.deleteDatabase(dbName)
     }
 }

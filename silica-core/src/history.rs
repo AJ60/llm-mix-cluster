@@ -66,6 +66,10 @@ pub struct ClusterHistoryStore {
     pub profiles: HashMap<String, LearnedProfile>,
 }
 
+pub fn profile_key_for_plan(model_fingerprint: &str, topology_fingerprint: &str) -> String {
+    format!("{}:{}", model_fingerprint, topology_fingerprint)
+}
+
 impl ClusterHistoryStore {
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {

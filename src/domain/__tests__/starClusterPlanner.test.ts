@@ -18,12 +18,29 @@ describe('starClusterPlanner', () => {
   const model = GGUF_MODEL_PRESETS[0]; // Qwen3-30B-A3B MoE
   const config = createDefaultBackendTuningConfig(model);
 
-  it('bounds Android RAM allocation safely to prevent LMK kills', () => {
+  it('bounds Android RAM allocation safely to prevent LMK kills and matches shared parity vectors', async () => {
     // 8 GB Android phone with 4 GB available
     const safeCap = computeAndroidSafeCap(8192, 4096, 50, 512);
     assert.ok(safeCap <= 8192 * 0.5, 'Must not exceed 50% total RAM');
     assert.ok(safeCap <= 4096 - 512, 'Must reserve at least 512 MB available headroom');
     assert.ok(safeCap >= 256, 'Must respect minimum floor');
+
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vectors = JSON.parse(
+      fs.readFileSync(path.resolve('tests/fixtures/android_safe_cap_vectors.json'), 'utf8')
+    ) as Array<{
+      name: string;
+      totalRamMb: number;
+      availableRamMb: number;
+      safeRamPercent: number;
+      expectedCapMb: number;
+    }>;
+    assert.ok(vectors.length > 0);
+    for (const v of vectors) {
+      const actual = computeAndroidSafeCap(v.totalRamMb, v.availableRamMb, v.safeRamPercent, 512);
+      assert.equal(actual, v.expectedCapMb, `Vector ${v.name} mismatch`);
+    }
   });
 
   it('enforces Desktop RAM and VRAM safety reserves', () => {

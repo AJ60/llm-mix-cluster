@@ -140,6 +140,10 @@ pub struct WorkerRegisterRequest {
     /// Android physical-RAM ceiling percent chosen on the device; clamped to 25..=50 here.
     #[serde(alias = "safeRamPercentOverride", default)]
     pub safe_ram_percent_override: Option<u32>,
+    #[serde(alias = "workerVmSwapMb", default)]
+    pub worker_vm_swap_mb: Option<f64>,
+    #[serde(alias = "recentLmkKill", default)]
+    pub recent_lmk_kill: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -330,22 +334,7 @@ impl WorkerRegistry {
         let transport = if browser_worker {
             LinkTransport::WebGPU
         } else {
-            match req.link_type.to_ascii_lowercase().as_str() {
-                s if s.contains("thunderbolt") || s.contains("usb4") => LinkTransport::Thunderbolt4,
-                s if s.contains("10g") => LinkTransport::Ethernet10G,
-                s if s.contains("2.5g") => LinkTransport::Ethernet25G,
-                s if s.contains("1g") || s.contains("switch") || s.contains("eth") => {
-                    LinkTransport::Ethernet1G
-                }
-                s if s.contains("usb") && s.contains("rndis") => LinkTransport::UsbRndis,
-                s if s.contains("usb") && (s.contains("3.2") || s.contains("superspeed")) => {
-                    LinkTransport::UsbC32
-                }
-                s if s.contains("usb") => LinkTransport::UsbC,
-                s if s.contains("2.4") => LinkTransport::Wifi24G,
-                s if s.contains("5g") || s.contains("direct") => LinkTransport::Wifi5G,
-                _ => LinkTransport::WifiLan,
-            }
+            parse_link_transport_label(&req.link_type)
         };
 
         let opcode_ready = req.ggml_rpc_opcode_ready.unwrap_or_else(|| {
@@ -367,7 +356,12 @@ impl WorkerRegistry {
 
         let req_is_loopback = is_loopback(&req.ip);
         let handshake_verified = !browser_worker;
-        let effective_rtt_p95_ms = link.rtt_p95_ms.max(reported_rtt_ms);
+        let measured_rtt = link.rtt_p95_ms.max(reported_rtt_ms);
+        let effective_rtt_p95_ms = if measured_rtt > 0.0 || browser_worker {
+            measured_rtt
+        } else {
+            default_transport_rtt_ms(&transport)
+        };
         if is_handshake_debug_enabled() {
             eprintln!(
                 "[silica-v10-handshake-debug] register node_id={} endpoint={}:{} \
@@ -473,6 +467,9 @@ impl WorkerRegistry {
             safe_ram_percent_override: req
                 .safe_ram_percent_override
                 .map(crate::planner::clamp_safe_ram_percent),
+            worker_vm_swap_mb: req.worker_vm_swap_mb.unwrap_or(0.0).max(0.0),
+            recent_lmk_kill: req.recent_lmk_kill.unwrap_or(false),
+            reported_safe_cap_mb: req.safe_cap_mb.unwrap_or(0.0).max(0.0),
         };
 
         let worker_id = req.id.trim();
@@ -578,11 +575,19 @@ impl WorkerRegistry {
 }
 
 /// Spawns the non-blocking UDP `:50050` Master discovery beacon listener.
-pub fn spawn_udp_discovery_responder(http_port: u16) {
+/// When `bind_host` is loopback-only, bind only `127.0.0.1` so LAN broadcasts
+/// cannot steer Wi-Fi devices toward an unreachable local-only HTTP server.
+pub fn spawn_udp_discovery_responder(http_port: u16, bind_host: &str) {
+    let is_loopback = bind_host
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or_else(|_| bind_host.eq_ignore_ascii_case("localhost"));
+    let udp_bind_ip = if is_loopback { "127.0.0.1" } else { "0.0.0.0" };
     tokio::task::spawn_blocking(move || {
-        let Ok(sock) = UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)) else {
+        let Ok(sock) = UdpSocket::bind((udp_bind_ip, DISCOVERY_UDP_PORT)) else {
             tracing::warn!(
-                "UDP :{} busy; discovery responder skipped",
+                "UDP {}:{} busy; discovery responder skipped",
+                udp_bind_ip,
                 DISCOVERY_UDP_PORT
             );
             return;
@@ -823,6 +828,40 @@ pub fn ensure_adb_connect() -> Vec<AdbTunnelMapping> {
         launch_adb_worker(&mapping.serial, mapping.control_port);
     }
     mappings
+}
+
+pub fn parse_link_transport_label(link_type: &str) -> LinkTransport {
+    match link_type.to_ascii_lowercase().as_str() {
+        s if s.contains("thunderbolt") || s.contains("usb4") => LinkTransport::Thunderbolt4,
+        s if s.contains("10g") => LinkTransport::Ethernet10G,
+        s if s.contains("2.5g") => LinkTransport::Ethernet25G,
+        s if s.contains("1g") || s.contains("switch") || s.contains("eth") => {
+            LinkTransport::Ethernet1G
+        }
+        // Check rndis/ncm BEFORE generic "usb" so "USB RNDIS" / "rndis" / "ncm" aren't swallowed as UsbC.
+        s if s.contains("rndis") || s.contains("ncm") => LinkTransport::UsbRndis,
+        s if s.contains("usb") && (s.contains("3.2") || s.contains("superspeed")) => {
+            LinkTransport::UsbC32
+        }
+        s if s.contains("usb") => LinkTransport::UsbC,
+        s if s.contains("2.4") => LinkTransport::Wifi24G,
+        s if s.contains("5g") || s.contains("direct") => LinkTransport::Wifi5G,
+        _ => LinkTransport::WifiLan,
+    }
+}
+
+pub fn default_transport_rtt_ms(transport: &LinkTransport) -> f64 {
+    match transport {
+        LinkTransport::Local => 0.2,
+        LinkTransport::Thunderbolt4 => 0.4,
+        LinkTransport::Ethernet10G | LinkTransport::Ethernet25G | LinkTransport::Ethernet1G => 0.8,
+        LinkTransport::UsbRndis => 1.5,
+        LinkTransport::UsbC | LinkTransport::UsbC32 => 12.0,
+        LinkTransport::Wifi5G => 5.0,
+        LinkTransport::WifiLan => 12.0,
+        LinkTransport::Wifi24G => 25.0,
+        LinkTransport::WebGPU => 0.5,
+    }
 }
 
 #[cfg(test)]
@@ -1169,5 +1208,24 @@ mod tests {
         assert!(enforce_non_loopback_secret_policy(lan, "").is_err());
         assert!(enforce_non_loopback_secret_policy(lan, "strong-lan-secret").is_ok());
         assert!(enforce_non_loopback_secret_policy(loopback, DEFAULT_CLUSTER_SECRET).is_ok());
+    }
+
+    #[test]
+    fn transport_label_prioritizes_rndis_and_ncm_over_usb_and_sets_realistic_rtts() {
+        assert_eq!(
+            parse_link_transport_label("USB RNDIS"),
+            LinkTransport::UsbRndis
+        );
+        assert_eq!(parse_link_transport_label("ncm0"), LinkTransport::UsbRndis);
+        assert_eq!(
+            parse_link_transport_label("USB-C Tunnel"),
+            LinkTransport::UsbC
+        );
+        assert_eq!(
+            parse_link_transport_label("Ethernet 1G"),
+            LinkTransport::Ethernet1G
+        );
+        assert!((default_transport_rtt_ms(&LinkTransport::UsbC) - 12.0).abs() < 1e-6);
+        assert!((default_transport_rtt_ms(&LinkTransport::Ethernet1G) - 0.8).abs() < 1e-6);
     }
 }

@@ -56,6 +56,11 @@ def main():
         default=0,
         help="Minimum number of verified RPC workers required to pass",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed when llama-server is missing, nvidia-smi GPU is unenumerated in localGpus, or USB worker links miss latency/loss/BW floors",
+    )
     args = parser.parse_args()
     base_url = args.base_url.rstrip("/")
     token = args.api_token.strip() or None
@@ -132,9 +137,40 @@ def main():
             rport = w.get("rpc_port") or w.get("rpcPort")
             gport = w.get("ggml_rpc_port") or w.get("ggmlRpcPort")
             nready = w.get("native_rpc_ready") if "native_rpc_ready" in w else w.get("nativeRpcReady")
-            rtt = w.get("rtt_p95_ms") if "rtt_p95_ms" in w else w.get("rttMs", 0.0)
-            bw = w.get("bandwidth_mbps") if "bandwidth_mbps" in w else w.get("bandwidthMbps", 0.0)
-            print(f"       - {nid} (v11 :{rport}, ggml :{gport}, nativeRpcReady={nready}, RTT={rtt:.1f}ms, BW={bw:.0f}Mbps)")
+            rtt = float(w.get("rtt_p95_ms") if "rtt_p95_ms" in w else w.get("rttMs", 0.0) or 0.0)
+            bw = float(w.get("bandwidth_mbps") if "bandwidth_mbps" in w else w.get("bandwidthMbps", 0.0) or 0.0)
+            loss = float(w.get("pkt_loss_pct") if "pkt_loss_pct" in w else w.get("pktLossPct", 0.0) or 0.0)
+            link_type = str(w.get("transport") or w.get("link_type") or w.get("linkType") or "")
+            print(f"       - {nid} (v11 :{rport}, ggml :{gport}, nativeRpcReady={nready}, RTT={rtt:.1f}ms, BW={bw:.0f}Mbps, loss={loss:.1f}%)")
+            if args.strict:
+                is_usb = "usb" in link_type.lower() or str(w.get("ip", "")).startswith("127.")
+                if not nready:
+                    failures.append(f"--strict: worker {nid} reported nativeRpcReady=false")
+                if is_usb:
+                    if rtt > 10.0:
+                        failures.append(f"--strict: USB worker {nid} RTT p95 {rtt:.1f} ms > 10.0 ms")
+                    if loss > 0.0:
+                        failures.append(f"--strict: USB worker {nid} pkt loss {loss:.2f}% > 0.0%")
+                    if bw < 80.0:
+                        failures.append(f"--strict: USB worker {nid} bandwidth {bw:.0f} Mbps < 80 Mbps")
+
+        if args.strict:
+            nvidia_smi = shutil.which("nvidia-smi")
+            if nvidia_smi:
+                try:
+                    smi_out = subprocess.run(
+                        [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    gpu_lines = [ln.strip() for ln in smi_out.stdout.splitlines() if ln.strip()]
+                    if smi_out.returncode == 0 and gpu_lines and not local_gpus:
+                        failures.append(
+                            f"--strict: nvidia-smi detected GPU ({', '.join(gpu_lines)}) but masterHardware.localGpus is empty"
+                        )
+                except Exception:
+                    pass
 
         if len(workers) < args.require_workers:
             failures.append(f"Expected at least {args.require_workers} verified workers, found {len(workers)}")
@@ -152,6 +188,8 @@ def main():
         print(f"[PASS] llama-server Binary : {llama_bin}")
     else:
         print("[WARN] llama-server Binary : Not on PATH (set SILICA_LLAMA_SERVER_BINARY before live GGUF inference)")
+        if args.strict:
+            failures.append("--strict: llama-server missing from PATH / SILICA_LLAMA_SERVER_BINARY")
 
     adb_bin = shutil.which("adb")
     if adb_bin:

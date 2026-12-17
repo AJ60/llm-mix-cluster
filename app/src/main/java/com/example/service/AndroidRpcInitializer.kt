@@ -1022,17 +1022,24 @@ object RpcInitializer {
         legacyHardwareMode: Boolean,
         thermalThrottleThreadCap: Int = 0
     ): Int {
-        if (thermalThrottleThreadCap > 0) {
-            return min(thermal.targetThreads, thermalThrottleThreadCap).coerceAtLeast(1)
+        // Never oversubscribe pinned big cores (`OMP_PLACES` / `GOMP_CPU_AFFINITY`):
+        // spawning 6 OpenMP threads across 2 Cortex-A76 cores causes severe lock contention.
+        val pinnedBigCap = if (cpu.bigCoreIndices.isNotEmpty()) {
+            cpu.bigCoreIndices.size.coerceAtLeast(1)
+        } else {
+            Int.MAX_VALUE
         }
-        val baseThreads = thermal.targetThreads.coerceAtLeast(1)
+        if (thermalThrottleThreadCap > 0) {
+            return min(thermal.targetThreads, min(thermalThrottleThreadCap, pinnedBigCap)).coerceAtLeast(1)
+        }
+        val baseThreads = min(thermal.targetThreads, pinnedBigCap).coerceAtLeast(1)
         if (thermal.tier == ThermalScalingTier.BOOST_COOL &&
             thermal.loadAllocationScale >= 0.99f &&
             !legacyHardwareMode &&
             cpu.totalCoreCount >= 2 &&
             baseThreads < 2
         ) {
-            return min(cpu.totalCoreCount, maxOf(2, cpu.bigCoreCount))
+            return min(cpu.totalCoreCount, min(pinnedBigCap, maxOf(2, cpu.bigCoreCount)))
         }
         return baseThreads
     }
@@ -1285,11 +1292,18 @@ object RpcInitializer {
             else -> "FORCED_NEON_CPU_DEFAULT"
         }
 
+        val backendDir = nativeDir.ifBlank { libDir }
         val cliFlags = buildList {
             add("-H"); add(hostIp)
             add("-p"); add(port.toString())
             add("--ggml-rpc-port"); add((port + 1000).toString())
             add("-t"); add(threads.toString())
+            if (backendDir.isNotBlank()) {
+                add("--backend-dir"); add(backendDir)
+            }
+            if (cpu.bigCoreIndices.isNotEmpty()) {
+                add("--cpu-affinity"); add(cpu.bigCoreIndices.joinToString(","))
+            }
             add("-c")
             if (forceNeonCpu) {
                 add("-d"); add("CPU")
@@ -1308,10 +1322,9 @@ object RpcInitializer {
             "XDG_CACHE_HOME" to cacheDirPath,
             "CACHE_DIR" to cacheDirPath,
             "LD_LIBRARY_PATH" to combinedLibPath,
-            "OMP_NUM_THREADS" to threads.toString(),
+            "SILICA_NATIVE_LIB_DIR" to backendDir,
             "OPENBLAS_NUM_THREADS" to threads.toString(),
             "GGML_NUM_THREADS" to threads.toString(),
-            "OMP_WAIT_POLICY" to "PASSIVE",
             "SILICA_CONTEXT_WINDOW" to thermal.contextWindowTokens.toString(),
             "SILICA_LOAD_SCALE" to loadScaleFormatted,
             "SILICA_THERMAL_TIER" to thermal.tier.policyCode,
@@ -1328,28 +1341,18 @@ object RpcInitializer {
                 processEnv["GGML_ARM_DISABLE_I8MM"] = "1"
             }
             processEnv["SILICA_CPU_EXEC_PATH"] = cpuExecProfile
-            processEnv["OMP_PROC_BIND"] = "close"
-            processEnv["OMP_PLACES"] = CpuScheduler.ompPlaces(cpu.bigCoreIndices)
-            if (cpu.bigCoreIndices.isNotEmpty()) {
-                processEnv["GOMP_CPU_AFFINITY"] = CpuScheduler.gompAffinity(cpu.bigCoreIndices)
-            }
             processEnv["SILICA_ARM_NEON_FASTPATH"] = "1"
             processEnv["SILICA_NEON_THREADS"] = threads.toString()
-        }
-        // big.LITTLE-aware affinity: pin worker threads to big cores when topology is known.
-        if (cpu.bigCoreIndices.isNotEmpty()) {
-            processEnv["OMP_PLACES"] = CpuScheduler.ompPlaces(cpu.bigCoreIndices)
-            processEnv["GOMP_CPU_AFFINITY"] = CpuScheduler.gompAffinity(cpu.bigCoreIndices)
         }
 
         val argsStr = cliFlags.joinToString(" ")
         val vkExports = if (forceNeonCpu) {
-            "export GGML_VK_VISIBLE_DEVICES=; export GGML_VK_DISABLE_F16=1; export GGML_VK_FORCE_MAX_ALLOCATION_SIZE=0; export SILICA_GPU_BACKEND_DISABLED=1; export SILICA_ZERO_FALLBACK_CPU=1; ${if (!cpu.hasDotProd && !cpu.hasI8mm) "export GGML_ARM_DISABLE_DOTPROD=1; export GGML_ARM_DISABLE_I8MM=1; " else ""}export SILICA_CPU_EXEC_PATH=\"$cpuExecProfile\"; export OMP_PROC_BIND=close; export OMP_PLACES=${CpuScheduler.ompPlaces(cpu.bigCoreIndices)}; ${if (cpu.bigCoreIndices.isNotEmpty()) "export GOMP_CPU_AFFINITY=\"${CpuScheduler.gompAffinity(cpu.bigCoreIndices)}\"; " else ""}export SILICA_ARM_NEON_FASTPATH=1; export SILICA_NEON_THREADS=$threads; "
+            "export GGML_VK_VISIBLE_DEVICES=; export GGML_VK_DISABLE_F16=1; export GGML_VK_FORCE_MAX_ALLOCATION_SIZE=0; export SILICA_GPU_BACKEND_DISABLED=1; export SILICA_ZERO_FALLBACK_CPU=1; ${if (!cpu.hasDotProd && !cpu.hasI8mm) "export GGML_ARM_DISABLE_DOTPROD=1; export GGML_ARM_DISABLE_I8MM=1; " else ""}export SILICA_CPU_EXEC_PATH=\"$cpuExecProfile\"; export SILICA_ARM_NEON_FASTPATH=1; export SILICA_NEON_THREADS=$threads; "
         } else {
             ""
         }
-        val commonExports = "export LD_LIBRARY_PATH=\"$combinedLibPath\"; export XDG_CACHE_HOME=\"$cacheDirPath\"; export HOME=\"$cacheDirPath\"; " +
-            "export OMP_NUM_THREADS=$threads; export OPENBLAS_NUM_THREADS=$threads; export GGML_NUM_THREADS=$threads; export OMP_WAIT_POLICY=PASSIVE; " +
+        val commonExports = "export LD_LIBRARY_PATH=\"$combinedLibPath\"; export SILICA_NATIVE_LIB_DIR=\"$backendDir\"; export XDG_CACHE_HOME=\"$cacheDirPath\"; export HOME=\"$cacheDirPath\"; " +
+            "export OPENBLAS_NUM_THREADS=$threads; export GGML_NUM_THREADS=$threads; " +
             "export SILICA_CONTEXT_WINDOW=${thermal.contextWindowTokens}; export SILICA_LOAD_SCALE=$loadScaleFormatted; " +
             "export SILICA_THERMAL_TIER=${thermal.tier.policyCode}; "
         val execCmd = if (nicePriority > 0) {

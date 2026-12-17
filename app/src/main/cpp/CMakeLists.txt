@@ -4,30 +4,55 @@ project(silica_rpc_server LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# ARMv8.2-A DOTPROD/I8MM runtime dispatch with ARMv8.0-A NEON baseline.
+# Per-variant ARMv8.x/DOTPROD/I8MM/KleidiAI dispatch is compiled by ggml-cpu when GGML_CPU_ALL_VARIANTS=ON.
 if(ANDROID_ABI STREQUAL "arm64-v8a" OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    add_compile_options(-march=armv8-a+simd -O3 -fno-finite-math-only -funroll-loops)
+    add_compile_options(-O3 -fno-finite-math-only -funroll-loops)
 else()
     add_compile_options(-O3)
 endif()
 
 add_compile_options(-fexceptions)
 add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+if(DEFINED CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+endif()
 
-option(SILICA_WITH_GGML "Vendor llama.cpp v1.0.0 ggml RPC/Vulkan backends" OFF)
+option(SILICA_WITH_GGML "Vendor llama.cpp v1.1.1 ggml RPC/Vulkan backends" ON)
 option(SILICA_WITH_VULKAN "Enable ggml Vulkan backend (implies SILICA_WITH_GGML)" OFF)
 set(SILICA_GGML_LIBS "")
 if(SILICA_WITH_GGML)
     include(FetchContent)
+    set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "Skip FetchContent git updates once pinned tags are populated" FORCE)
+    if(NOT FETCHCONTENT_SOURCE_DIR_SPIRV_HEADERS AND DEFINED ENV{FETCHCONTENT_SOURCE_DIR_SPIRV_HEADERS} AND NOT "$ENV{FETCHCONTENT_SOURCE_DIR_SPIRV_HEADERS}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{FETCHCONTENT_SOURCE_DIR_SPIRV_HEADERS}" _silica_spirv_override)
+        set(FETCHCONTENT_SOURCE_DIR_SPIRV_HEADERS "${_silica_spirv_override}" CACHE PATH "" FORCE)
+    endif()
+    if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP AND DEFINED ENV{FETCHCONTENT_SOURCE_DIR_LLAMA_CPP} AND NOT "$ENV{FETCHCONTENT_SOURCE_DIR_LLAMA_CPP}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{FETCHCONTENT_SOURCE_DIR_LLAMA_CPP}" _silica_llama_override)
+        set(FETCHCONTENT_SOURCE_DIR_LLAMA_CPP "${_silica_llama_override}" CACHE PATH "" FORCE)
+    endif()
+    set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
     set(GGML_RPC ON CACHE BOOL "" FORCE)
     set(GGML_VULKAN ${SILICA_WITH_VULKAN} CACHE BOOL "" FORCE)
-    set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
-    set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
+    set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)
+    set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
+    set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
+    set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
     set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_MTMD OFF CACHE BOOL "" FORCE)
+    set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
     if(SILICA_WITH_VULKAN)
         # CMake 3.22 FetchContent mangles hyphenated names, so declare under a hyphen-free
         # name and expose the result via a SPIRV-Headers config shim that ggml-vulkan's
@@ -171,11 +196,12 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
         set(GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "${VULKAN_HOST_TOOLCHAIN}" CACHE FILEPATH "" FORCE)
     endif()
 
+    set(SILICA_LLAMA_TAG "v1.1.1" CACHE STRING "Pinned llama.cpp release tag")
+    set(SILICA_LLAMA_SHA256 "fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b" CACHE STRING "Pinned SHA-256 of llama.cpp release archive")
     FetchContent_Declare(
         llama_cpp
-        GIT_REPOSITORY https://github.com/ggml-org/llama.cpp
-        GIT_TAG v1.0.0
-        GIT_SHALLOW TRUE
+        URL "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${SILICA_LLAMA_TAG}.tar.gz"
+        URL_HASH "SHA256=${SILICA_LLAMA_SHA256}"
     )
     # Populate without MakeAvailable: we add only the ggml subproject manually below.
     FetchContent_Populate(llama_cpp)
@@ -244,10 +270,17 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
         endif()
     endif()
 
-    # FetchContent_Populate above already marked llama_cpp as populated, so
-    # FetchContent_MakeAvailable would skip add_subdirectory. Add only the ggml
-    # subproject manually (we don't need llama/src, common, tools, etc.).
+    # Keep AGP's output directory before llama.cpp root CMakeLists overrides it to ${CMAKE_BINARY_DIR}/bin.
+    set(_silica_orig_lib_out "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+    set(_silica_orig_rt_out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
     add_subdirectory(${llama_cpp_SOURCE_DIR}/ggml ${llama_cpp_BINARY_DIR}/ggml)
+    add_subdirectory(${llama_cpp_SOURCE_DIR} ${llama_cpp_BINARY_DIR}/llama_cpp)
+    if(TARGET llama AND DEFINED _silica_orig_lib_out AND NOT "${_silica_orig_lib_out}" STREQUAL "")
+        set_target_properties(llama PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${_silica_orig_lib_out}"
+            RUNTIME_OUTPUT_DIRECTORY "${_silica_orig_rt_out}"
+        )
+    endif()
     # The NDK sysroot ships vulkan.h but not the C++ binding vulkan.hpp. Copy ONLY the
     # vulkan/ header subfolder from MSYS2 UCRT64 into an isolated include dir (adding the
     # whole ucrt64/include would shadow the NDK libc++ headers with mingw's _mingw.h),
@@ -287,11 +320,10 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
             target_include_directories(ggml-vulkan BEFORE PRIVATE "${spirv_headers_SOURCE_DIR}/include")
         endif()
     endif()
-    # llama.cpp v1.0.0 ggml targets: `ggml` PUBLIC-links ggml-base plus every enabled
-    # backend (ggml-cpu, ggml-rpc, ggml-vulkan) because GGML_BACKEND_DL=OFF. Linking the
-    # real `ggml` target by name gives CMake the correct build-order dependency and output
-    # path automatically — no imported shims or add_dependencies needed.
-    set(SILICA_GGML_LIBS ggml)
+    # llama.cpp v1.1.1 ggml targets with GGML_BACKEND_DL=ON + GGML_CPU_ALL_VARIANTS=ON:
+    # ggml + ggml-base are shared libraries, while ggml-cpu-*, ggml-rpc, and optional
+    # ggml-vulkan are dynamically loaded MODULE libraries placed in the same output directory.
+    set(SILICA_GGML_LIBS ggml ggml-base)
     if(SILICA_WITH_VULKAN)
         add_compile_definitions(SILICA_VULKAN_RPC=1)
     endif()
@@ -305,8 +337,6 @@ target_compile_definitions(rpc_server_probe PRIVATE RPC_SERVER_LIBRARY_ONLY=1 SI
 target_include_directories(rpc_server_probe PRIVATE ${SILICA_GGML_INCLUDE_DIRS})
 
 find_library(log-lib log)
-# rpc_server.cpp is compiled with the global SILICA_WITH_GGML define (when enabled), so the
-# probe shared library also references ggml symbols and must link the same backend libs.
 if(log-lib)
     target_link_libraries(rpc_server_probe PRIVATE ${log-lib} dl ${SILICA_GGML_LIBS})
 else()
@@ -315,7 +345,6 @@ endif()
 
 add_executable(rpc_server_exec rpc_server.cpp)
 set_target_properties(rpc_server_exec PROPERTIES PREFIX "lib" SUFFIX ".so")
-target_compile_definitions(rpc_server_exec PRIVATE SILICA_CPU_BASELINE=1)
 target_include_directories(rpc_server_exec PRIVATE ${SILICA_GGML_INCLUDE_DIRS})
 if(log-lib)
     target_link_libraries(rpc_server_exec PRIVATE ${log-lib} dl ${SILICA_GGML_LIBS})
@@ -323,17 +352,17 @@ else()
     target_link_libraries(rpc_server_exec PRIVATE dl ${SILICA_GGML_LIBS})
 endif()
 
-add_executable(rpc_server_exec_v82 rpc_server.cpp)
-set_target_properties(rpc_server_exec_v82 PROPERTIES PREFIX "lib" SUFFIX ".so")
-if(ANDROID_ABI STREQUAL "arm64-v8a" OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    target_compile_options(rpc_server_exec_v82 PRIVATE -march=armv8.2-a+simd+dotprod+i8mm)
-endif()
-target_compile_definitions(rpc_server_exec_v82 PRIVATE SILICA_CPU_DOTPROD=1)
-target_include_directories(rpc_server_exec_v82 PRIVATE ${SILICA_GGML_INCLUDE_DIRS})
-if(log-lib)
-    target_link_libraries(rpc_server_exec_v82 PRIVATE ${log-lib} dl ${SILICA_GGML_LIBS})
-else()
-    target_link_libraries(rpc_server_exec_v82 PRIVATE dl ${SILICA_GGML_LIBS})
+if(SILICA_WITH_GGML AND TARGET llama)
+    add_library(silica_standalone_jni SHARED standalone_jni.cpp)
+    target_include_directories(silica_standalone_jni PRIVATE
+        ${SILICA_GGML_INCLUDE_DIRS}
+        "${llama_cpp_SOURCE_DIR}/include"
+    )
+    if(log-lib)
+        target_link_libraries(silica_standalone_jni PRIVATE llama ${SILICA_GGML_LIBS} ${log-lib} dl)
+    else()
+        target_link_libraries(silica_standalone_jni PRIVATE llama ${SILICA_GGML_LIBS} dl)
+    endif()
 endif()
 
 enable_testing()

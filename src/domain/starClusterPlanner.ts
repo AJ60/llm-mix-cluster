@@ -1,4 +1,3 @@
-import { DeviceTelemetryState } from '../types/clustering';
 import {
   BackendTuningConfig,
   ClusterMode,
@@ -7,6 +6,7 @@ import {
   CompatibilityReport,
   ConnectedDeviceInfo,
   DEFAULT_THERMAL_LIMITS,
+  DeviceTelemetryState,
   FitVerdict,
   GgufModelPreset,
   LearnedEmaProfile,
@@ -31,13 +31,17 @@ import {
 export function computeAndroidSafeCap(
   totalMb: number,
   availMb: number,
-  capPct = 50,
+  capPct = 45,
   reserveMb = 512
 ): number {
-  const boundedPct = Math.min(50, Math.max(10, capPct));
+  if (!Number.isFinite(totalMb) || !Number.isFinite(availMb) || totalMb <= 0 || availMb <= 768) {
+    return 0;
+  }
+  const boundedPct = Math.min(50, Math.max(25, capPct));
   const pctCap = Math.floor((totalMb * boundedPct) / 100);
-  const availGuard = Math.floor(availMb * 0.8);
-  const headroomCap = Math.max(0, availMb - Math.min(512, Math.max(256, reserveMb)));
+  const reserve = Math.min(256, Math.floor(availMb * 0.15));
+  const availGuard = Math.max(0, Math.floor(availMb * 0.8) - reserve);
+  const headroomCap = Math.max(0, availMb - Math.max(512, reserveMb));
   return Math.max(0, Math.min(pctCap, availGuard, headroomCap));
 }
 
@@ -1223,10 +1227,30 @@ export function planStarCluster(
     'COOL'
   );
 
-  const bottleneckTok =
-    activeWithAlloc.length > 0
-      ? Math.min(...activeWithAlloc.map((n) => n.estimatedTokPerSec)) *
-        (activeWithAlloc.length > 1 ? 0.92 : 1.0)
+  // Additive sequential pipeline latency physics (matches Rust planner.rs Phase 2):
+  // T_tok = sum_i(Bytes_i / (BW_i * eta_i * tau_i)) + sum_remote(k_rpc * RTT_p95 + t_xfer)
+  const totalBytesGb = (neededMb / 1024);
+  let totalPipelineMs = 0;
+  for (const n of activeWithAlloc) {
+    const frac = n.allocatedLayers / Math.max(1, totalLayers);
+    const nodeBytesGb = Math.max(0.005, totalBytesGb * frac);
+    const hasGpu = n.nglLayers > 0 && (n.vramTotalMb ?? 0) > 0;
+    const bwGbps = Math.max(4.0, hasGpu ? Math.max(n.memBwGbps, 120) : n.memBwGbps);
+    const eta = hasGpu ? 0.65 : n.osType === 'android' ? 0.25 : 0.35;
+    const tau = Math.max(0.15, n.thermalStatus.capacityScale || 1.0);
+    const computeMs = (nodeBytesGb / (bwGbps * eta * tau)) * 1000.0;
+    let netMs = 0;
+    if (n.role === 'Worker') {
+      const linkMbps = Math.max(10.0, n.bandwidthMbps ?? 240);
+      const hiddenBytes = Math.max(4096, (model.embeddingLength ?? 4096) * 8);
+      const xferMs = (hiddenBytes * 8) / (linkMbps * 1000.0);
+      netMs = 3.0 * Math.max(0.1, n.rttMs) + xferMs;
+    }
+    totalPipelineMs += computeMs + netMs;
+  }
+  const additiveTok =
+    activeWithAlloc.length > 0 && totalPipelineMs > 0
+      ? Math.min(120.0, Math.max(0.1, 1000.0 / totalPipelineMs))
       : 0;
   const masterNode = evaluated.find((n) => n.role === 'Master') ?? master ?? evaluated[0];
   const tensorSplitCsv = tensorSplit.map((v) => v.toFixed(1)).join(',');
@@ -1470,7 +1494,7 @@ export function planStarCluster(
     wifi24GhzRescueActive,
     recommendedUbatchSize: effectiveUbatch,
     overallThermalState,
-    estimatedClusterTokPerSec: Number(Math.max(1.2, bottleneckTok).toFixed(1)),
+    estimatedClusterTokPerSec: Number(additiveTok.toFixed(1)),
     activeParamsPerTokenB: model.activeParamsB,
     totalParamsB: model.totalParamsB,
     nodes: evaluated,

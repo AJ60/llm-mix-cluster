@@ -56,11 +56,43 @@ def devices() -> list[str]:
     out = subprocess.run(
         [ADB_BIN, "devices"], capture_output=True, text=True, check=True
     ).stdout
-    return [
+    raw_targets = [
         line.split()[0]
         for line in out.splitlines()[1:]
         if line.strip().endswith("device")
     ]
+    # Deduplicate USB + wireless debugging entries for the same device via get-serialno,
+    # preferring the wired USB serial whenever both are attached.
+    by_hw_serial: dict[str, str] = {}
+    for target in raw_targets:
+        hw = adb(target, "shell", "getprop", "ro.serialno", check=False).strip() or target
+        existing = by_hw_serial.get(hw)
+        is_wireless = ":" in target
+        if existing is None or (not is_wireless and ":" in existing):
+            by_hw_serial[hw] = target
+    return list(by_hw_serial.values())
+
+
+def verify_worker_control_http(http_port: int, api_token: str | None = None, timeout_s: float = 10.0) -> None:
+    deadline = time.time() + timeout_s
+    url = f"http://127.0.0.1:{http_port}/worker/status"
+    last_err: Exception | None = None
+    while time.time() < deadline:
+        try:
+            headers = {}
+            if api_token:
+                headers["Authorization"] = f"Bearer {api_token}"
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with LOCAL_OPENER.open(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("ok"):
+                    return
+        except Exception as err:
+            last_err = err
+        time.sleep(0.35)
+    raise RuntimeError(
+        f"Worker HTTP control probe GET {url} failed (+2000 tunnel unreachable or unauthorized): {last_err}"
+    )
 
 
 def api_json(
@@ -250,6 +282,8 @@ def launch_android_worker(
     host_port: int,
     native_rpc: bool,
     master_port: int = MASTER_PORT,
+    api_token: str | None = None,
+    secret: str = SECRET,
 ) -> None:
     adb(serial, "reverse", f"tcp:{master_port}", f"tcp:{master_port}")
     adb(serial, "forward", f"tcp:{host_port}", f"tcp:{host_port}")
@@ -271,10 +305,55 @@ def launch_android_worker(
         str(host_port),
     ]
     if native_rpc:
-        start_cmd += ["--ez", "extra_native_rpc", "true"]
+        start_cmd += ["--ez", "extra_native_rpc", "true", "--ez", "extra_force_embedded_rpc", "false"]
     else:
         start_cmd += ["--ez", "extra_force_embedded_rpc", "true"]
+    if secret and secret != "clusterd-default-hmac-key":
+        start_cmd += ["--es", "extra_cluster_secret", secret]
+    if api_token:
+        start_cmd += ["--es", "extra_api_token", api_token]
     adb(*start_cmd)
+
+
+def verify_ggml_rpc_list_devices(
+    rpc_ports: list[int],
+    workers: list[dict],
+) -> None:
+    llama_bin = os.environ.get("SILICA_LLAMA_SERVER_BINARY") or shutil.which("llama-server")
+    if not llama_bin:
+        print("  [INFO] Skipping llama-server --list-devices RPC check (llama-server binary not found)")
+        return
+    import re
+    endpoints = ",".join(f"127.0.0.1:{p}" for p in rpc_ports)
+    env = os.environ.copy()
+    env["GGML_RPC_DEBUG"] = "1"
+    proc = subprocess.run(
+        [llama_bin, "--rpc", endpoints, "--list-devices"],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        env=env,
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    rpc_lines = [ln.strip() for ln in combined.splitlines() if re.search(r"\bRPC\d+\s*:", ln)]
+    if len(rpc_lines) < len(rpc_ports):
+        raise RuntimeError(
+            f"llama-server --rpc {endpoints} --list-devices enumerated {len(rpc_lines)}/{len(rpc_ports)} RPC devices:\n{combined.strip()}"
+        )
+    caps = [
+        float(w.get("safeCapMb") or w.get("safe_cap_mb") or 0.0)
+        for w in workers
+    ]
+    for idx, line in enumerate(rpc_lines[: len(rpc_ports)]):
+        m = re.search(r"\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)", line)
+        if not m:
+            raise RuntimeError(f"Unparseable RPC device memory in `{line}`")
+        total_mib = float(m.group(1))
+        free_mib = float(m.group(2))
+        if free_mib <= 0.0 or total_mib <= 0.0:
+            raise RuntimeError(f"RPC{idx} reported zero memory in `{line}`")
+        cap = caps[idx] if idx < len(caps) else 0.0
+        print(f"  [PASS] ggml-rpc probe RPC{idx}: {line} (worker safeCapMb={cap:.0f})")
 
 
 def run_fault_tests(
@@ -289,6 +368,10 @@ def run_fault_tests(
     print("\nRunning two-Android fault-injection & parity suite...")
     baseline_workers = baseline_state.get("verifiedWorkers", [])
     baseline_count = len(baseline_workers)
+    if baseline_count < len(serials):
+        raise RuntimeError(
+            f"fault-tests blocked: expected >= {len(serials)} verified workers, got {baseline_count}: {baseline_state}"
+        )
     first = baseline_workers[0]
 
     # 1. Duplicate registration idempotency
@@ -360,7 +443,13 @@ def run_fault_tests(
     adb(serials[0], "forward", "--remove", f"tcp:{port_base + 2000}", check=False)
     if native_rpc:
         adb(serials[0], "forward", "--remove", f"tcp:{port_base + 1000}", check=False)
-    launch_android_worker(serials[0], reassigned_port, native_rpc)
+    launch_android_worker(
+        serials[0],
+        reassigned_port,
+        native_rpc,
+        api_token=api_token,
+        secret=secret,
+    )
     wait_handshake_ok(reassigned_port, secret)
     wait_workers(base_url, len(serials), api_token=api_token)
     print(f"  [PASS] 3/5 ADB port reassignment recovery ({serials[0]} -> {reassigned_port})")
@@ -368,14 +457,22 @@ def run_fault_tests(
     # 4. Transient disconnect & reconnect recovery on device 1
     adb(serials[1], "shell", "am", "force-stop", PACKAGE)
     wait_tcp_closed(port_base + 1, timeout=8.0)
-    launch_android_worker(serials[1], port_base + 1, native_rpc)
+    launch_android_worker(
+        serials[1],
+        port_base + 1,
+        native_rpc,
+        api_token=api_token,
+        secret=secret,
+    )
     wait_handshake_ok(port_base + 1, secret)
     recovered_hw = wait_workers(base_url, len(serials), api_token=api_token)
+    if len(recovered_hw.get("verifiedWorkers", [])) < len(serials):
+        raise RuntimeError(f"fault-test 4 failed: worker count did not recover: {recovered_hw}")
     print(
         f"  [PASS] 4/5 Disconnect & reconnect recovery ({len(recovered_hw['verifiedWorkers'])} workers active)"
     )
 
-    # 5. Planned vs. loaded backend & handshake parity check
+    # 5. Planned vs. loaded backend, native RPC enumeration & layer placement recovery check
     if native_rpc:
         recovered_hw = wait_native_ready(
             base_url, len(serials), api_token=api_token
@@ -386,6 +483,28 @@ def run_fault_tests(
     plan = cluster_state.get("plan") or {}
     if not plan.get("nodes") or int(plan.get("effectiveContext", 0)) <= 0:
         raise RuntimeError(f"fault-test 5 failed: invalid cluster plan telemetry: {plan}")
+    android_plan_nodes = [
+        n for n in plan["nodes"] if str(n.get("osType", "")).lower() == "android"
+    ]
+    if len(android_plan_nodes) < len(serials):
+        raise RuntimeError(
+            f"fault-test 5 failed: expected {len(serials)} Android nodes in plan, got {android_plan_nodes}"
+        )
+    unpruned_android = [n for n in android_plan_nodes if not n.get("pruned")]
+    if native_rpc and len(unpruned_android) < len(serials):
+        raise RuntimeError(
+            f"fault-test 5 failed: native RPC nodes pruned unexpectedly after recovery: {android_plan_nodes}"
+        )
+    if native_rpc:
+        rpc_ports = [
+            int(w.get("ggmlRpcPort") or w.get("ggml_rpc_port") or 0)
+            for w in recovered_hw.get("verifiedWorkers", [])
+            if not (w.get("is_master") or w.get("isMaster"))
+        ]
+        rpc_ports = [p for p in rpc_ports if p > 0]
+        if len(rpc_ports) < len(serials):
+            raise RuntimeError(f"fault-test 5 failed: missing ggmlRpcPort in {recovered_hw}")
+        verify_ggml_rpc_list_devices(rpc_ports, recovered_hw.get("verifiedWorkers", []))
     for worker in recovered_hw.get("verifiedWorkers", []):
         verified = worker.get("handshakeVerified")
         if verified is None:
@@ -404,27 +523,27 @@ def run_fault_tests(
 
 
 def ensure_model_loaded(base_url: str, model_path: str, api_token: str | None = None) -> None:
-    """Activate a GGUF model on the master so /v1/chat/completions is live."""
+    """Reload and start llama-server on the master so /v1/chat/completions is live."""
     status, body = api_json(
-        f"{base_url}/api/models/activate",
+        f"{base_url}/api/engine/reload?wait=true",
         method="POST",
-        payload={"model": model_path, "filePath": model_path, "path": model_path},
+        payload={"modelPath": model_path},
         api_token=api_token,
-        timeout=120.0,
+        timeout=180.0,
     )
-    if status >= 400:
-        raise RuntimeError(f"model activation failed (HTTP {status}): {body}")
-    # Wait for engine to become live
+    if status >= 400 or body.get("ok") is False:
+        raise RuntimeError(f"model reload failed (HTTP {status}): {body}")
     deadline = time.time() + 60.0
     while time.time() < deadline:
         try:
             status, state = api_json(f"{base_url}/api/cluster/state", api_token=api_token, timeout=5.0)
-            if status == 200 and state.get("activeModel"):
+            engine = state.get("engineStatus") or {}
+            if status == 200 and state.get("activeModel") and engine.get("running"):
                 return
         except Exception:
             pass
         time.sleep(1.0)
-    raise RuntimeError("engine did not become live after model activation")
+    raise RuntimeError("engine did not become live after model reload")
 
 
 def stream_chat_completion(
@@ -618,14 +737,28 @@ def main() -> int:
                 f"[{serial}] reverse :{MASTER_PORT}, forward {host_port}/{host_port + 1000}/{host_port + 2000}"
             )
             if args.install:
-                adb(serial, "install", "-r", args.apk)
-            launch_android_worker(serial, host_port, args.native_rpc)
+                adb(serial, "install", "-r", "--no-streaming", args.apk)
+            launch_android_worker(
+                serial,
+                host_port,
+                args.native_rpc,
+                api_token=api_token,
+                secret=SECRET,
+            )
 
         time.sleep(1.5)
         for index in range(len(serials)):
             wait_handshake_ok(port_base + index, SECRET)
+            verify_worker_control_http(port_base + index + 2000, api_token=api_token)
 
         state = wait_workers(args.master_url, len(serials), api_token=api_token)
+        if args.native_rpc:
+            state = wait_native_ready(args.master_url, len(serials), api_token=api_token)
+            rpc_ports = [
+                int(w.get("ggmlRpcPort") or w.get("ggml_rpc_port") or (port_base + 1000 + i))
+                for i, w in enumerate(state.get("verifiedWorkers", []))
+            ]
+            verify_ggml_rpc_list_devices(rpc_ports, state.get("verifiedWorkers", []))
         print(f"master verified {len(state['verifiedWorkers'])} workers:")
         for worker in state["verifiedWorkers"]:
             node_id = worker.get("nodeId") or worker.get("node_id")

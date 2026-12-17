@@ -303,7 +303,7 @@ export function analyzeClusterTuning(
               ? 35
               : thermalPolicy === 'cooldown'
                 ? 40
-                : 50;
+                : 45;
       recommendedContextTokens = isCritical52
         ? 512
         : isOver48

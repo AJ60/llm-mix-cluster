@@ -129,15 +129,21 @@ object NodeAutoCalibrator {
             else -> max(cpu.bigCoreCount, min(6, max(2, cpu.totalCoreCount - 2))).coerceIn(2, cpu.totalCoreCount)
         }
 
-        // <= 40% physical RAM on <= 2 GB / low-RAM legacy devices; otherwise the shared 45%
-        // default (clamped 25..50), reserving at least 1.0 GB for Android OS/background services
-        // (512 MB on <= 2 GB) so the recommendation matches the SILICA_SAFE_CAP_MB spawn gate.
-        val physicalCapRatio = if (mem.totalMb <= 2048L || legacy.isLowRamDevice) 0.40
-        else DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT / 100.0
-        val minOsReserveMb = if (mem.totalMb <= 2048L) 512L else 1024L
-        val maxPhysicalCeiling = max(256L, mem.totalMb - minOsReserveMb)
-        val physicalCapMb = (mem.totalMb * physicalCapRatio).toLong()
-        val zeroOomCap = min(maxPhysicalCeiling, physicalCapMb)
+        // <= 40% physical RAM on <= 2 GB / low-RAM legacy devices; otherwise use the shared
+        // androidSpawnSafeCapMb gate (45% default, 512 MB post-load headroom, 0 if avail <= 768 MB).
+        val zeroOomCap = if (mem.totalMb <= 2048L || legacy.isLowRamDevice) {
+            val physicalCapMb = (mem.totalMb * 0.40).toLong()
+            val maxPhysicalCeiling = max(256L, mem.totalMb - 512L)
+            min(maxPhysicalCeiling, physicalCapMb)
+        } else {
+            val sharedCap = DynamicLoadBalancer.androidSpawnSafeCapMb(
+                totalRamMb = mem.totalMb,
+                availableRamMb = mem.availableMb,
+                requestedMb = Long.MAX_VALUE,
+                safeRamPercent = DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT
+            )
+            if (sharedCap > 0L) sharedCap else 256L
+        }
         val tunedSafeRamMb = if (isWarmOrLowBattery) {
             min(zeroOomCap, max(256L, (zeroOomCap * 0.80).toLong()))
         } else {
@@ -392,8 +398,8 @@ object NodeAutoDiagnoser {
                 fixAction = AutoFixAction.RECALIBRATE_DEVICE
             )
         } else {
-            val boostNote = if (mem.swapTotalMb >= 512L && mem.ramBoostBonusMb > 0L) {
-                " + ${mem.ramBoostTier} OEM RAM Boost (${mem.ramBoostBonusMb} MB zram, telemetry only)"
+            val boostNote = if (mem.swapTotalMb >= 512L) {
+                " • ${mem.ramBoostTier} OEM RAM Boost (${mem.swapFreeMb}/${mem.swapTotalMb} MB swap, telemetry only)"
             } else {
                 ""
             }
@@ -401,7 +407,7 @@ object NodeAutoDiagnoser {
                 id = "memory_headroom",
                 title = "Free Phone Memory",
                 statusText = "${mem.safeCapMb} MB base (${mem.availableMb} MB free)$boostNote",
-                plainEnglishTip = "Plenty of free memory available. ClusterLab guards physical MemAvailable so background OS apps stay safe.",
+                plainEnglishTip = "Plenty of free memory available. ClusterLab guards physical MemAvailable so background OS apps stay safe (enable OEM RAM Boost on UFS devices, keep off on eMMC).",
                 severity = DiagnosticSeverity.OK
             )
         }

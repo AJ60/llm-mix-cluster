@@ -9,6 +9,11 @@ This directory provides reproducible multi-VM integration tests for Silica Clust
 - `test_cluster_node.py` — Unified test entry point + end-to-end multi-VM cluster lifecycle checks.
 - `test_rpc_heartbeat.py` — Verifies the beacon, 32-byte keyed v11 TCP handshakes, periodic heartbeats, rogue VM rejection (`HTTP 502`), thermal overload shedding (`49.5°C` -> `0` layers), and immediate zero-ghost-node unregister.
 - `test_gguf_model_loading.py` — Verifies binary GGUF v3 header parsing (Dense & MoE), companion `*mmproj*.gguf` auto-pairing, corrupt/missing file rejection, Zero-OOM sharding + stock `llama.cpp` CLI flags, draft vocab-hash mismatch rejection, and honest `HTTP 503 ENGINE_OFFLINE`.
+- `test_protocol_vectors.py` — CI-safe golden-vector verification for 32-byte keyed v10/v11 handshakes and `BWPR`/`BWOK` frames.
+- `test_loopback_proxy_bypass.py` — Verifies loopback requests bypass HTTP proxy env vars.
+- `test_android_register_parity.py` & `test_request_dto_parity.py` — Guards Rust ↔ Kotlin register DTO parity (41 fields) and UI ↔ `clusterd` inspect/reload DTO parity.
+- `test_benchmark_helpers.py` — Unit tests for `scripts/benchmark_local_models.py` readiness, RPC consistency, and agentic long-context validation helpers.
+- `test_android_app_e2e.py` — End-to-end Android companion worker verification over ADB.
 
 ## Running With QEMU / Alpine VMs (Docker Compose)
 ```bash
@@ -22,8 +27,8 @@ To enable hardware KVM acceleration inside the QEMU worker containers on a Linux
 When `CLUSTER_TEST_MODE=local` (the default), `cluster_test_lib.py` boots `qemu/guest_rpc_worker.py` inside isolated Linux namespaces (`unshare --uts --ipc --pid --fork`) with distinct per-node virtual IPs against a running Silica Master on `http://127.0.0.1:3000`:
 
 ```bash
-# CI-safe v10/v11 protocol vector verification (works on Windows/Linux/macOS):
-python3 -m unittest tests.test_protocol_vectors -v
+# CI-safe unit & vector tests (work on Windows/Linux/macOS without a live server):
+python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass tests.test_benchmark_helpers -v
 
 # Full local namespace E2E (Linux only):
 python3 tests/test_cluster_node.py -v

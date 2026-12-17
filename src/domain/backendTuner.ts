@@ -43,6 +43,8 @@ export const ALLOWED_STOCK_LLAMA_CPP_FLAGS = new Set([
   '--ubatch-size',
   '--cont-batching',
   '--cache-reuse',
+  '--cache-ram',
+  '-cram',
   '-lm',
   '--mlock',
   '--model-draft',
@@ -359,6 +361,9 @@ export function buildTunedOsBackendProfile(
   if (config.kvUnified !== false) {
     cliFlags.push('--kv-unified');
   }
+  if (workerRpcAddrs.length > 0) {
+    cliFlags.push('--cache-ram 0');
+  }
   if (plan.autoNkvo) {
     cliFlags.push('-nkvo');
   }
@@ -380,7 +385,7 @@ export function buildTunedOsBackendProfile(
   if (config.contBatching !== false) {
     cliFlags.push('--cont-batching');
   }
-  if ((config.cacheReuse ?? 256) > 0) {
+  if ((config.cacheReuse ?? 256) > 0 && workerRpcAddrs.length === 0) {
     cliFlags.push(`--cache-reuse ${config.cacheReuse ?? 256}`);
   }
   if (config.speculativeMode === 'external_draft' && config.draftModelPath?.trim()) {

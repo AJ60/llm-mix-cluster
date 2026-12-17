@@ -280,7 +280,8 @@ def wait_health(base_url, proc, timeout=60.0):
 
 
 def start_clusterd(port, secret):
-    binary = ROOT / "silica-core" / "target" / "debug" / "clusterd"
+    exe_name = "clusterd.exe" if sys.platform.startswith("win") else "clusterd"
+    binary = ROOT / "silica-core" / "target" / "debug" / exe_name
     if not binary.exists():
         raise RuntimeError(f"missing {binary}; build it with cargo build first")
     return subprocess.Popen(

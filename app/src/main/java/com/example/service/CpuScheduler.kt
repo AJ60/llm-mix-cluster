@@ -18,7 +18,7 @@ object CpuScheduler {
             // Uniform topology: treat every core as schedulable.
             return freqs.indices.toList()
         }
-        val threshold = (peak * 0.80).toLong()
+        val threshold = (peak * 0.855).toLong()
         val big = freqs.mapIndexedNotNull { idx, f -> if (f >= threshold) idx else null }
         // Always keep at least one core schedulable.
         return if (big.isEmpty()) listOf(freqs.indices.maxOrNull() ?: 0) else big

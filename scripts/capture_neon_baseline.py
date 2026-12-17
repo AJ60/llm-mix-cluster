@@ -30,9 +30,17 @@ NEON_CONFIG = "cpu-q8-4k"
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", action="append", default=[], help="Explicit GGUF model path (repeatable)")
     p.add_argument("--model-dir", action="append", default=[], required=False)
     p.add_argument("--output-dir", default=str(REPORTS))
     p.add_argument("--serial", action="append", default=[], help="adb serial to include (repeatable)")
+    p.add_argument("--base-url", default="", help="Reuse running clusterd master URL")
+    p.add_argument("--skip-workers", action="store_true", help="Do not start/stop ADB workers (use running workers)")
+    p.add_argument("--config", default=NEON_CONFIG, help="Benchmark config name (default cpu-q8-4k)")
+    p.add_argument("--context-length", type=int, default=4096)
+    p.add_argument("--short-prompt-tokens", type=int, default=0)
+    p.add_argument("--max-gen-tokens", type=int, default=128)
+    p.add_argument("--seed", type=int, default=42)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--limit", type=int, default=1, help="max models to benchmark (default 1)")
     return p.parse_args()
@@ -49,9 +57,25 @@ def main():
         return 2
 
     cmd = [sys.executable, str(BENCHMARK)]
+    for m in args.model:
+        cmd += ["--model", m]
     for md in args.model_dir:
         cmd += ["--model-dir", md]
-    cmd += ["--output-dir", str(out_dir), "--limit", str(args.limit)]
+    if args.base_url:
+        cmd += ["--base-url", args.base_url]
+    if args.skip_workers:
+        cmd += ["--skip-workers"]
+    if args.config:
+        cmd += ["--config", args.config]
+    cmd += [
+        "--output-dir", str(out_dir),
+        "--limit", str(args.limit),
+        "--context-length", str(args.context_length),
+        "--max-gen-tokens", str(args.max_gen_tokens),
+        "--seed", str(args.seed),
+    ]
+    if args.short_prompt_tokens > 0:
+        cmd += ["--short-prompt-tokens", str(args.short_prompt_tokens)]
 
     print("Resolved command:")
     print("  " + " ".join(cmd))
@@ -59,8 +83,8 @@ def main():
     if args.dry_run:
         return 0
 
-    if not args.model_dir:
-        print("--model-dir is required (directory containing .gguf files)", file=sys.stderr)
+    if not args.model and not args.model_dir:
+        print("--model or --model-dir is required (GGUF file or directory)", file=sys.stderr)
         return 2
 
     before = {p.name for p in out_dir.glob("local_model_benchmark_*.json")}
@@ -83,25 +107,30 @@ def main():
     for result in report.get("results", []):
         model = result.get("model", {})
         for item in result.get("configs", []):
-            if item.get("config") != NEON_CONFIG:
+            if item.get("config") != args.config:
                 continue
             if item.get("error"):
                 continue
             plan = item.get("plan", {})
             for node in plan.get("nodes", []):
-                if str(node.get("osType", "")).lower() != "android":
+                os_type = str(node.get("osType") or node.get("os_type") or "").lower()
+                if os_type != "android":
                     continue
                 workers_out.append({
+                    "node_id": node.get("node_id"),
                     "label": node.get("label"),
                     "tok_per_s": item.get("tokens_per_s"),
-                    "estimated_tok_per_s": node.get("estimatedTokPerSec"),
+                    "prompt_per_s": item.get("prompt_per_s"),
+                    "estimated_tok_per_s": node.get("estimatedTokPerSec") or node.get("estimated_tok_per_s"),
                     "allocated_layers": node.get("allocated_layers"),
+                    "safe_ram_mb": node.get("safe_ram_mb"),
+                    "allocated_mb": node.get("allocated_mb"),
                     "model": model.get("name") or pathlib.Path(model.get("path", "")).name,
                 })
 
     baseline = {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "config": NEON_CONFIG,
+        "config": args.config,
         "gpu_offload_layers": 0,
         "source_report": str(src.relative_to(ROOT)),
         "workers": workers_out,

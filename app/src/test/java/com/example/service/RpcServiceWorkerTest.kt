@@ -19,6 +19,30 @@ import org.junit.Test
 class RpcServiceWorkerTest {
 
     @Test
+    fun `RpcControlActivity fails closed on blank caller and accepts SHELL_UID or self`() {
+        assertFalse(RpcControlActivity.isTrustedCallerPackage(null, "com.aistudio.clusterlab.kxmpzq"))
+        assertFalse(RpcControlActivity.isTrustedCallerPackage("", "com.aistudio.clusterlab.kxmpzq"))
+        assertFalse(RpcControlActivity.isTrustedCallerPackage("com.evil.app", "com.aistudio.clusterlab.kxmpzq"))
+        assertTrue(RpcControlActivity.isTrustedCallerPackage("com.android.shell", "com.aistudio.clusterlab.kxmpzq"))
+        assertTrue(RpcControlActivity.isTrustedCallerPackage("com.aistudio.clusterlab.kxmpzq", "com.aistudio.clusterlab.kxmpzq"))
+        assertTrue(RpcControlActivity.isTrustedLauncher(2000, null, 10200, "com.aistudio.clusterlab.kxmpzq"))
+        assertTrue(RpcControlActivity.isTrustedLauncher(10200, null, 10200, "com.aistudio.clusterlab.kxmpzq"))
+        assertFalse(RpcControlActivity.isTrustedLauncher(10250, null, 10200, "com.aistudio.clusterlab.kxmpzq"))
+    }
+
+    @Test
+    fun `worker control auth fails closed on non-loopback blank token and checks bearer constant-time`() {
+        assertTrue(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = null, expectedToken = null))
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = null, expectedToken = null))
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = "Bearer anything", expectedToken = ""))
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = "Bearer wrong", expectedToken = "secret-tok"))
+        assertTrue(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = "Bearer secret-tok", expectedToken = "secret-tok"))
+        assertTrue(RpcService.isDefaultOrBlankSecret(null))
+        assertTrue(RpcService.isDefaultOrBlankSecret("clusterd-default-hmac-key"))
+        assertFalse(RpcService.isDefaultOrBlankSecret("strong-random-key-123"))
+    }
+
+    @Test
     fun `v10 request MAC matches cross-language golden bytes`() {
         val secret = "clusterd-default-hmac-key"
         val request = java.util.HexFormat.of().parseHex(
@@ -81,6 +105,34 @@ class RpcServiceWorkerTest {
         assertTrue(RpcService.isOomKillLatched())
         RpcService.clearOomKillLatch()
         assertFalse(RpcService.isOomKillLatched())
+    }
+
+    @Test
+    fun `native child stdout parsers and LMK backoff step safe RAM ceiling cleanly`() {
+        assertEquals(42190, RpcService.parseNativeChildPid("silica_child_pid=42190"))
+        assertEquals(null, RpcService.parseNativeChildPid("silica_child_pid=0"))
+        assertEquals(
+            512L to 68L,
+            RpcService.parseNativeProcMemMb("silica_proc_mem vmrss_kb=524288 vmswap_kb=69632 vmrss_mb=512 vmswap_mb=68")
+        )
+        assertTrue(RpcService.shouldTripMemoryWatchdog(2200L, false, 64L, hasActiveProcess = true))
+        assertFalse(RpcService.shouldTripMemoryWatchdog(2200L, false, 64L, hasActiveProcess = false))
+        assertTrue(RpcService.shouldTripMemoryWatchdog(2200L, true, 0L, hasActiveProcess = false))
+        assertTrue(RpcService.shouldTripMemoryWatchdog(399L, false, 0L, hasActiveProcess = false))
+        assertFalse(RpcService.shouldTripMemoryWatchdog(1200L, false, 16L, hasActiveProcess = true))
+
+        RpcService.clearLmkBackoff(null)
+        val beforePct = DynamicLoadBalancer.effectiveSafeRamPercent(RpcService.telemetry.value.safeRamPercentOverride)
+        RpcService.recordLmkBackoff(null, "unit_test")
+        assertTrue(RpcService.isOomKillLatched())
+        assertTrue(RpcService.telemetry.value.recentLmkKill)
+        assertEquals(
+            (beforePct - 5).coerceAtLeast(DynamicLoadBalancer.SAFE_RAM_PERCENT_MIN),
+            RpcService.telemetry.value.safeRamPercentOverride
+        )
+        RpcService.clearLmkBackoff(null)
+        assertFalse(RpcService.isOomKillLatched())
+        assertFalse(RpcService.telemetry.value.recentLmkKill)
     }
 
     @Test
@@ -616,9 +668,10 @@ class RpcServiceWorkerTest {
         assertNull(neonPlan.processEnv["GGML_ARM_DISABLE_DOTPROD"])
         assertNull(neonPlan.processEnv["GGML_ARM_DISABLE_I8MM"])
         assertEquals("ARMv8.0-A NEON", neonPlan.processEnv["SILICA_CPU_EXEC_PATH"])
-        assertEquals("close", neonPlan.processEnv["OMP_PROC_BIND"])
-        assertEquals("cores", neonPlan.processEnv["OMP_PLACES"])
+        assertNull(neonPlan.processEnv["OMP_PROC_BIND"])
+        assertNull(neonPlan.processEnv["OMP_PLACES"])
         assertEquals("1", neonPlan.processEnv["SILICA_ARM_NEON_FASTPATH"])
+        assertTrue(neonPlan.cliFlags.contains("--backend-dir"))
         assertTrue(neonPlan.shellCommand.contains("-d CPU"))
 
         // Verified Vulkan 1.3 + fp16 16-bit storage + stable driver enables VULKAN_FP16 without -d CPU
@@ -785,8 +838,9 @@ class RpcServiceWorkerTest {
         assertEquals("", fallbackPlan.processEnv["GGML_VK_VISIBLE_DEVICES"])
         assertEquals("1", fallbackPlan.processEnv["GGML_VK_DISABLE_F16"])
         assertEquals("1", fallbackPlan.processEnv["SILICA_ARM_NEON_FASTPATH"])
-        assertEquals("close", fallbackPlan.processEnv["OMP_PROC_BIND"])
-        assertEquals("cores", fallbackPlan.processEnv["OMP_PLACES"])
+        assertNull(fallbackPlan.processEnv["OMP_PROC_BIND"])
+        assertNull(fallbackPlan.processEnv["OMP_PLACES"])
+        assertTrue(fallbackPlan.cliFlags.contains("--backend-dir"))
         assertTrue(fallbackPlan.cliFlags.contains("-d"))
         assertTrue(fallbackPlan.cliFlags.contains("CPU"))
         assertTrue(fallbackPlan.shellCommand.contains("SILICA_GPU_BACKEND_DISABLED=1"))
@@ -856,7 +910,7 @@ class RpcServiceWorkerTest {
     }
 
     @Test
-    fun `androidSpawnSafeCapMb applies pct of physical RAM and the 80 percent available rule`() {
+    fun `androidSpawnSafeCapMb applies pct of physical RAM, 512MB floor, and shared parity vectors`() {
         // 50% of 8192 = 4096 MB binds before 80% of 5800 - 256 = 4384 MB.
         assertEquals(4096L, DynamicLoadBalancer.androidSpawnSafeCapMb(8192L, 5800L, 9999L, 50))
         // Shared default: 45% of a 7.3 GB-class MemTotal.
@@ -866,9 +920,44 @@ class RpcServiceWorkerTest {
         assertEquals(2048L, DynamicLoadBalancer.androidSpawnSafeCapMb(8192L, 5800L, 9999L, 5))
         // Low availability binds: 80% of 2000 - 256 = 1344 MB.
         assertEquals(1344L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 2000L, 9999L, 45))
-        // A smaller requested cap wins; the floor stays 256 MB.
+        // A smaller requested cap wins; the floor stays 256 MB when physical avail > 768 MB.
         assertEquals(600L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 6000L, 600L, 45))
         assertEquals(256L, DynamicLoadBalancer.androidSpawnSafeCapMb(7300L, 6000L, 100L, 45))
+
+        // Shared cross-language parity fixture (Rust memory_policy <-> Kotlin DynamicLoadBalancer).
+        val candidatePaths = listOf(
+            java.io.File("tests/fixtures/android_safe_cap_vectors.json"),
+            java.io.File("../tests/fixtures/android_safe_cap_vectors.json")
+        )
+        val fixture = candidatePaths.firstOrNull { it.exists() }
+            ?: error("Missing tests/fixtures/android_safe_cap_vectors.json")
+        val raw = fixture.readText()
+        val objRegex = Regex("""\{[^}]+\}""")
+        val strField = { block: String, key: String ->
+            Regex(""""$key"\s*:\s*"([^"]+)"""").find(block)?.groupValues?.get(1)
+                ?: error("Missing $key in $block")
+        }
+        val longField = { block: String, key: String ->
+            Regex(""""$key"\s*:\s*(\d+)""").find(block)?.groupValues?.get(1)?.toLong()
+                ?: error("Missing $key in $block")
+        }
+        val blocks = objRegex.findAll(raw).map { it.value }.toList()
+        assertTrue(blocks.isNotEmpty())
+        for (block in blocks) {
+            val name = strField(block, "name")
+            val total = longField(block, "totalRamMb")
+            val avail = longField(block, "availableRamMb")
+            val pct = longField(block, "safeRamPercent").toInt()
+            val expected = longField(block, "expectedCapMb")
+            val actual = DynamicLoadBalancer.androidSpawnSafeCapMb(total, avail, Long.MAX_VALUE, pct)
+            assertEquals("Vector $name mismatch", expected, actual)
+            if (actual > 0L) {
+                assertTrue(
+                    "Vector $name left only ${avail - actual} MB (< 512 MB)",
+                    avail - actual >= 512L
+                )
+            }
+        }
     }
 
     @Test
@@ -1173,8 +1262,25 @@ class RpcServiceWorkerTest {
         assertEquals(6, fallbackExec.initialPlan.threads)
         assertEquals("6", fallbackExec.initialPlan.processEnv["GGML_NUM_THREADS"])
         assertEquals("6", fallbackExec.initialPlan.processEnv["SILICA_NEON_THREADS"])
-        assertEquals("6", fallbackExec.initialPlan.processEnv["OMP_NUM_THREADS"])
+        assertNull(fallbackExec.initialPlan.processEnv["OMP_NUM_THREADS"])
         assertEquals("6", fallbackExec.initialPlan.processEnv["OPENBLAS_NUM_THREADS"])
+        assertTrue(fallbackExec.initialPlan.cliFlags.contains("--backend-dir"))
+        assertFalse(fallbackExec.initialPlan.cliFlags.contains("--cpu-affinity"))
+        val bigCorePlan = RpcInitializer.buildInitializationPlan(
+            vk = unverifiedVk,
+            cpu = modernCpu.copy(bigCoreIndices = listOf(4, 5, 6, 7)),
+            loadBalance = coolLoadBalance,
+            legacyHardwareMode = false,
+            vulkanFallbackActive = true,
+            hostIp = "0.0.0.0",
+            port = 50055,
+            activeBinPath = "/data/app/lib/arm64/librpc_server_exec.so",
+            cacheDirPath = "/data/user/0/com.example/cache/tensor_cache",
+            libDir = "/data/app/lib/arm64",
+            nativeDir = "/data/app/lib/arm64"
+        )
+        assertTrue(bigCorePlan.cliFlags.contains("--cpu-affinity"))
+        assertTrue(bigCorePlan.cliFlags.contains("4,5,6,7"))
         assertEquals("1", fallbackExec.initialPlan.processEnv["SILICA_GPU_BACKEND_DISABLED"])
         assertEquals("1", fallbackExec.initialPlan.processEnv["SILICA_ZERO_FALLBACK_CPU"])
         assertNull(fallbackExec.initialPlan.processEnv["GGML_ARM_DISABLE_DOTPROD"])
@@ -1773,5 +1879,32 @@ class RpcServiceWorkerTest {
         )
         assertFalse(idleVerify.ok)
         assertEquals("SHARD_NOT_RESIDENT", idleVerify.errorCode)
+    }
+
+    @Test
+    fun `tiered interface selector prioritizes Ethernet over RNDIS over loopback over wlan0 excluding p2p`() {
+        val candidates = listOf(
+            RpcService.Companion.TieredInterfaceCandidate("p2p-wlan0-0", "192.168.49.1", false, true),
+            RpcService.Companion.TieredInterfaceCandidate("wlan0", "192.168.1.22", false, true),
+            RpcService.Companion.TieredInterfaceCandidate("rndis0", "10.42.0.2", false, true),
+            RpcService.Companion.TieredInterfaceCandidate("eth0", "192.168.50.10", false, true)
+        )
+        assertEquals(
+            "192.168.50.10" to "Ethernet 1G Switch",
+            RpcService.resolveTieredAddressFromInterfaces(candidates, usbOnly = false)
+        )
+        assertEquals(
+            "10.42.0.2" to "USB RNDIS",
+            RpcService.resolveTieredAddressFromInterfaces(candidates.dropLast(1), usbOnly = false)
+        )
+        val wifiAndP2pOnly = candidates.take(2)
+        assertEquals(
+            "127.0.0.1" to "USB-C Tunnel",
+            RpcService.resolveTieredAddressFromInterfaces(wifiAndP2pOnly, usbOnly = true)
+        )
+        assertEquals(
+            "192.168.1.22" to "Wi-Fi LAN",
+            RpcService.resolveTieredAddressFromInterfaces(wifiAndP2pOnly, usbOnly = false)
+        )
     }
 }

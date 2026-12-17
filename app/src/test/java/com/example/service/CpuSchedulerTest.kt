@@ -44,6 +44,36 @@ class CpuSchedulerTest {
     }
 
     @Test
+    fun `tight big LITTLE ratio excludes little cores cleanly`() {
+        val sd675Freqs = listOf(
+            1708800L, 1708800L, 1708800L, 1708800L,
+            1708800L, 1708800L, 2016000L, 2016000L
+        )
+        val bigIndices = CpuScheduler.classifyBigCoreIndices(sd675Freqs)
+        assertEquals(listOf(6, 7), bigIndices)
+
+        val sd675Cpu = HardwareProbe.CpuProbeResult(
+            bigCoreCount = bigIndices.size,
+            totalCoreCount = 8,
+            hasDotProd = true,
+            hasI8mm = false,
+            featuresSummary = "ARMv8-A NEON + ASIMDDP (DotProd)",
+            bigCoreIndices = bigIndices
+        )
+        val thermal = ThermalScalingPolicy.evaluate(
+            internalHeatC = 32.0f,
+            batteryTempC = 31.0f,
+            totalCores = 8,
+            bigCores = bigIndices.size,
+            totalRamMb = 4096L
+        )
+        assertEquals(
+            2,
+            RpcInitializer.resolveOptimalNeonThreadCount(sd675Cpu, thermal, legacyHardwareMode = false)
+        )
+    }
+
+    @Test
     fun `fallback keeps at least one core`() {
         val freqs = listOf(1000L, 2000L) // first below threshold of peak 2000 (80%=1600)
         assertEquals(listOf(1), CpuScheduler.classifyBigCoreIndices(freqs))

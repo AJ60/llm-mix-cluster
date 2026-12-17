@@ -4,19 +4,19 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
-        SavedDatasetEntity::class,
         ChatSessionEntity::class,
         ChatMessageEntity::class,
         SavedPeerEntity::class
     ],
-    version = 2,
-    exportSchema = false
+    version = 3,
+    exportSchema = true
 )
 abstract class ClusterLabDatabase : RoomDatabase() {
-    abstract fun savedDatasetDao(): SavedDatasetDao
     abstract fun silicaChatDao(): SilicaChatDao
     abstract fun savedPeerDao(): SavedPeerDao
 
@@ -24,13 +24,19 @@ abstract class ClusterLabDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: ClusterLabDatabase? = null
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS saved_datasets")
+            }
+        }
+
         fun getInstance(context: Context): ClusterLabDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     ClusterLabDatabase::class.java,
                     "clusterlab_studio.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true).build()
+                ).addMigrations(MIGRATION_2_3).build()
                 INSTANCE = instance
                 instance
             }

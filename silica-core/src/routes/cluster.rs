@@ -1,0 +1,664 @@
+use crate::discovery::{ensure_adb_connect, WorkerRegisterRequest};
+use crate::dto::*;
+use crate::memory_policy;
+use crate::planner::{self, LiveNodeInput, NodeOs};
+use crate::routes::engine::execute_transactional_reload;
+use crate::routes::ops::{default_simulation_config, iso8601_now};
+use crate::state::*;
+use crate::tools;
+use crate::tuning_advisor;
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let eng = state.engine.status().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "status": "ok",
+        "service": "Silica Cluster",
+        "version": env!("CARGO_PKG_VERSION"),
+        "runtime": "rust-clusterd",
+        "rpcProtocolVersion": 11,
+        "bootId": state.boot_id,
+        "timestamp": iso8601_now(),
+        "engineRunning": eng.running,
+        "draining": eng.draining,
+        "activeTurns": eng.active_turns,
+    }))
+}
+
+pub async fn beacon_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "Silica-Cluster-Master",
+        "port": state.port,
+        "masterPort": state.port,
+        "rpcPort": 50052,
+        "protocolVersion": 9,
+        "handshakeVersion": crate::protocol::HANDSHAKE_VERSION_V11,
+        "authRequired": state.api_token.is_some(),
+    }))
+}
+
+pub async fn cluster_connect_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let tunnels = match tokio::task::spawn_blocking(ensure_adb_connect).await {
+        Ok(tunnels) => tunnels,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("ADB connect task failed: {}", error)
+                })),
+            )
+                .into_response();
+        }
+    };
+    *state.adb_cache.write().await = Some((std::time::Instant::now(), tunnels.clone()));
+    invalidate_snapshot_cache(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "connectedDevices": tunnels.len(),
+        "tunnels": tunnels,
+    }))
+    .into_response()
+}
+
+pub async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let hw = cached_hardware(&state).await;
+    let workers = state.registry.active_verified_workers().await;
+    let adb_tunnels = cached_adb_tunnels(&state).await;
+    let adb_serials = adb_tunnels
+        .iter()
+        .map(|tunnel| tunnel.serial.clone())
+        .collect::<Vec<_>>();
+    let platform = match hw.os_name.as_str() {
+        "windows" => "windows",
+        "darwin" | "macos" => "darwin",
+        _ => "linux",
+    };
+    Json(serde_json::json!({
+        "platform": platform,
+        "osLabel": hw.os_name,
+        "hostname": hw.hostname,
+        "hostIp": "127.0.0.1",
+        "totalRamMb": hw.total_ram_mb,
+        "availableRamMb": hw.available_ram_mb,
+        "vramMb": hw.vram_total_mb,
+        "gpuName": hw.gpu_name,
+        "localGpus": hw.local_gpus,
+        "cpuModel": hw.arch,
+        "cores": hw.cpu_cores,
+        "bigCores": hw.big_cores,
+        "cpuTempC": hw.cpu_temp_c,
+        "gpuTempC": hw.gpu_temp_c,
+        "cpuUsagePct": hw.cpu_usage_pct,
+        "gpuUsagePct": hw.gpu_usage_pct,
+        "connectedDevices": workers.iter().map(|n| serde_json::json!({
+            "id": n.node_id,
+            "ip": n.ip,
+            "rpcPort": n.rpc_port,
+            "platform": match n.os { NodeOs::Android => "Android", NodeOs::Windows => "Windows", NodeOs::Linux => "Linux", NodeOs::EdgeArm => "Edge ARM", NodeOs::WebGPU => "WebGPU" },
+            "label": n.label,
+            "isOnline": true,
+            "isWorkerRunning": true,
+            "handshakeVerified": n.handshake_verified,
+            "negotiatedProtocol": n.negotiated_protocol.as_deref().unwrap_or("v11_hmac"),
+            "totalRamMb": n.total_ram_mb,
+            "availableRamMb": n.available_ram_mb,
+            "vramMb": n.vram_total_mb,
+            "vramFreeMb": n.vram_free_mb,
+            "cpuUsagePct": n.cpu_usage_pct,
+            "gpuUsagePct": n.gpu_usage_pct,
+            "storageTotalMb": n.storage_total_mb,
+            "storageFreeMb": n.storage_free_mb,
+            "computeTflops": n.compute_tflops,
+            "bandwidthMbps": n.bandwidth_mbps,
+            "bandwidthMeasured": n.bandwidth_measured,
+            "rttMs": n.rtt_p95_ms,
+            "pktLossPct": n.pkt_loss_pct,
+            "platformLabel": format!("{:?}", n.os),
+            "linkType": format!("{:?}", n.transport),
+            "controlPort": n.control_port,
+            "loadState": n.load_state,
+        })).collect::<Vec<_>>(),
+        "host": hw,
+        "verifiedWorkers": workers,
+        "adbDevices": adb_serials,
+        "adbTunnels": adb_tunnels,
+    }))
+}
+
+pub fn build_register_worker_payload(
+    node: &LiveNodeInput,
+    snapshot: serde_json::Value,
+    assignment_epoch: u64,
+) -> serde_json::Value {
+    let assigned = snapshot
+        .get("plan")
+        .and_then(|p| p.get("nodes"))
+        .and_then(|n| n.as_array())
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|n| n.get("nodeId").and_then(|v| v.as_str()) == Some(node.node_id.as_str()))
+        });
+    let allocated_layers = assigned
+        .and_then(|n| n.get("allocatedLayers"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let layer_start = assigned
+        .and_then(|n| n.get("layerStart"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let layer_end = assigned
+        .and_then(|n| n.get("layerEnd"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let allocated_mb = assigned
+        .and_then(|n| n.get("allocatedMb"))
+        .cloned()
+        .unwrap_or(serde_json::json!(0));
+    let recommended_config = snapshot
+        .get("tuningAdvice")
+        .and_then(|a| a.get("workerConfigs"))
+        .and_then(|configs| configs.get(node.node_id.as_str()))
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::json!(tuning_advisor::WorkerRecommendedConfig {
+                node_id: node.node_id.clone(),
+                label: None,
+                recommended_threads: node.big_cores.max(1),
+                recommended_safe_ram_pct: memory_policy::SAFE_RAM_PERCENT_DEFAULT,
+                recommended_context_tokens: 4096,
+                load_allocation_scale: None,
+                adaptive_load_factor: 1.0,
+                concurrency_cap: node.big_cores.max(1),
+                concurrency_capped: false,
+                effective_temp_c: None,
+                thread_priority: None,
+                prefer_gpu: None,
+                assigned_layers: None,
+                layer_start: None,
+                layer_end: None,
+                allocated_mb: None,
+                thermal_policy: "performance".to_string(),
+                reason: None,
+            })
+        });
+    let etag = snapshot_etag(&snapshot);
+    serde_json::json!({
+        "ok": true,
+        "nodeId": node.node_id,
+        "handshakeVerified": node.handshake_verified,
+        "negotiatedProtocol": node.negotiated_protocol.as_deref().unwrap_or("v11_hmac"),
+        "probeRttMs": node.rtt_p95_ms,
+        "probeBwMbps": node.bandwidth_mbps,
+        "node": node,
+        "snapshot": snapshot,
+        "assignmentEpoch": assignment_epoch,
+        "etag": etag,
+        "assignedLayers": allocated_layers,
+        "layerStart": layer_start,
+        "layerEnd": layer_end,
+        "allocatedMb": allocated_mb,
+        "controlPort": node.control_port,
+        "loadState": node.load_state,
+        "recommendedConfig": recommended_config
+    })
+}
+
+pub async fn register_worker_handler(
+    State(state): State<AppState>,
+    Json(req): Json<WorkerRegisterRequest>,
+) -> Response {
+    let browser_worker =
+        req.worker_kind.as_deref() == Some("browser") || req.os_type.eq_ignore_ascii_case("webgpu");
+    let browser_workers_allowed = std::env::var("CLUSTER_ALLOW_BROWSER_WORKERS")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    if browser_worker && !browser_workers_allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "browser/WebGPU workers are disabled"
+            })),
+        )
+            .into_response();
+    }
+    let requested_id = req.id.clone();
+    match state.registry.register_and_verify(req).await {
+        Ok(node) => {
+            invalidate_snapshot_cache(&state).await;
+            let snapshot = build_snapshot(&state).await;
+            let epoch = state.assignment_epoch.load(Ordering::Relaxed);
+            let payload = build_register_worker_payload(&node, snapshot, epoch);
+            (StatusCode::OK, Json(payload)).into_response()
+        }
+        Err(e) => {
+            tracing::warn!("Worker registration rejected (id={}): {}", requested_id, e);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "ok": false, "error": e })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn unregister_worker_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UnregisterRequest>,
+) -> impl IntoResponse {
+    let removed = state.registry.unregister(&req.id).await;
+    invalidate_snapshot_cache(&state).await;
+    Json(serde_json::json!({ "ok": true, "removed": removed }))
+}
+
+pub async fn query_worker_control_status(
+    state: &AppState,
+    worker: &LiveNodeInput,
+) -> Option<planner::WorkerLoadState> {
+    let ctrl_port = worker.control_port.filter(|p| *p > 0)?;
+    let url = format!("http://{}:{}/worker/status", worker.ip, ctrl_port);
+    let mut req = state
+        .http_client
+        .get(&url)
+        .timeout(Duration::from_millis(1200));
+    if let Some(ref token) = state.api_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let ls_val = json.get("loadState")?.clone();
+    serde_json::from_value::<planner::WorkerLoadState>(ls_val).ok()
+}
+
+pub async fn worker_status_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(worker) = state.registry.get_worker(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": format!("Unknown worker '{}'", id) })),
+        )
+            .into_response();
+    };
+    let live_ls = query_worker_control_status(&state, &worker).await;
+    let load_state = if let Some(ls) = live_ls {
+        state.registry.set_worker_load_state(&id, ls.clone()).await;
+        ls
+    } else {
+        worker.load_state.clone().unwrap_or_default()
+    };
+    let ready = is_worker_load_ready(&load_state);
+    let status_label = if ready {
+        "verified"
+    } else if load_state.phase == planner::WorkerLoadPhase::Failed {
+        "failed"
+    } else {
+        "pending"
+    };
+    let verification_status = load_state.verification_status.clone().unwrap_or_else(|| {
+        if ready {
+            "verified".to_string()
+        } else if load_state.phase == planner::WorkerLoadPhase::Failed {
+            "failed".to_string()
+        } else {
+            "unverified".to_string()
+        }
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "status": status_label,
+            "verificationStatus": verification_status,
+            "nodeId": worker.node_id,
+            "controlPort": worker.control_port,
+            "loadState": load_state,
+        })),
+    )
+        .into_response()
+}
+
+pub fn is_worker_load_ready(ls: &planner::WorkerLoadState) -> bool {
+    ls.phase == planner::WorkerLoadPhase::Ready
+        && ls.resident_layers_verified
+        && ls.verification_status.as_deref() == Some("verified")
+}
+
+pub async fn cluster_state_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let snapshot = build_snapshot(&state).await;
+    let etag = snapshot_etag(&snapshot);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value == etag.as_str())
+        .unwrap_or(false)
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag)],
+            Body::empty(),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, [(header::ETAG, etag)], Json(snapshot)).into_response()
+}
+
+pub async fn cluster_state_post_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if let Some(mode) = payload.get("clusterMode").and_then(|v| v.as_str()) {
+        *state.cluster_mode.write().await = mode.to_string();
+    }
+    if let Some(url) = payload.get("upstreamBaseUrl") {
+        let value = url.as_str().unwrap_or("").trim().to_string();
+        if value.is_empty() {
+            state.engine.set_external_upstream(None, None).await;
+        } else {
+            match tools::validate_public_http_url(&value) {
+                Ok(valid) => {
+                    state
+                        .engine
+                        .set_external_upstream(Some(valid.to_string()), None)
+                        .await
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(
+                            serde_json::json!({ "ok": false, "error": format!("Invalid upstream URL: {}", e) }),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    invalidate_snapshot_cache(&state).await;
+    (StatusCode::OK, Json(build_snapshot(&state).await))
+}
+
+pub async fn cluster_simulate_get_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "simulationConfig": default_simulation_config(),
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+pub async fn cluster_simulate_post_handler(
+    State(state): State<AppState>,
+    Json(_body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "simulationConfig": default_simulation_config(),
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+pub async fn vm_lab_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "isolationMode": "os_subprocess",
+        "processes": [],
+        "lastVerificationReport": null,
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+pub async fn vm_lab_verify_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": false,
+        "report": {
+            "timestamp": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default(),
+            "overallPassed": false,
+            "passedStages": 0,
+            "totalStages": 0,
+            "isolationMode": "os_subprocess",
+            "activeVmCount": 0,
+            "stages": []
+        },
+        "snapshot": build_snapshot(&state).await
+    }))
+}
+
+pub async fn tuning_auto_apply_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let mut cfg = state.load_config.read().await.clone();
+    let patch_source = payload
+        .get("tuningConfig")
+        .or_else(|| payload.get("patch"))
+        .unwrap_or(&payload);
+    cfg = merge_load_config(&cfg, patch_source);
+    let reload_requested = payload
+        .get("reloadIfRunning")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let status = state.engine.status().await;
+
+    if reload_requested && status.running {
+        if let Some(card) = state.active_card.read().await.clone() {
+            let (code, Json(mut body)) =
+                execute_transactional_reload(state.clone(), card, cfg, false).await;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("reloaded".to_string(), serde_json::json!(code.is_success()));
+            }
+            return (code, Json(body));
+        }
+    }
+
+    *state.load_config.write().await = cfg;
+    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+    invalidate_snapshot_cache(&state).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "reloaded": false,
+            "message": "Rust planner tuning configuration applied",
+            "snapshot": build_snapshot(&state).await
+        })),
+    )
+}
+
+pub async fn network_audit_handler(State(state): State<AppState>) -> impl IntoResponse {
+    // Mirror the TS ClusterNetworkAuditReport: the master is a node too, and every
+    // derived metric comes from the same plan the UI renders (snapshot TTL-cached).
+    let snapshot = build_snapshot(&state).await;
+    let plan = &snapshot["plan"];
+    let plan_nodes: Vec<NetworkAuditNode> = plan["nodes"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|n| NetworkAuditNode {
+                    node_id: n["nodeId"].as_str().unwrap_or_default().to_string(),
+                    label: n["label"].as_str().unwrap_or_default().to_string(),
+                    ip: n["ip"].as_str().unwrap_or_default().to_string(),
+                    link_type: n["linkType"].as_str().unwrap_or("Local").to_string(),
+                    rtt_p95_ms: n["rttMs"].as_f64().unwrap_or(0.0),
+                    bandwidth_mbps: n["bandwidthMbps"].as_f64().unwrap_or(0.0),
+                    pkt_loss_pct: n["pktLossPct"].as_f64().unwrap_or(0.0),
+                    is_master: n["role"].as_str() == Some("Master"),
+                    pruned: n["pruned"].as_bool().unwrap_or(false),
+                    allocated_layers: n["allocatedLayers"].as_u64().unwrap_or(0) as u32,
+                    estimated_handoff_ms: n["estimatedHandoffMs"].as_f64().unwrap_or(0.0),
+                    rpc_port: n["rpcPort"].as_u64().map(|port| port as u16),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let nodes = if plan_nodes.is_empty() {
+        // No model selected yet, so the snapshot carries no plan; audit the live registry.
+        collect_nodes(&state)
+            .await
+            .iter()
+            .map(|n| NetworkAuditNode {
+                node_id: n.node_id.clone(),
+                label: n.label.clone(),
+                ip: n.ip.clone(),
+                link_type: link_type_str(&n.transport).to_string(),
+                rtt_p95_ms: n.rtt_p95_ms,
+                bandwidth_mbps: n.bandwidth_mbps,
+                pkt_loss_pct: n.pkt_loss_pct,
+                is_master: n.is_master,
+                pruned: false,
+                allocated_layers: 0,
+                estimated_handoff_ms: 0.0,
+                rpc_port: Some(n.rpc_port),
+            })
+            .collect()
+    } else {
+        plan_nodes
+    };
+    let workers: Vec<&NetworkAuditNode> = nodes.iter().filter(|n| !n.is_master).collect();
+    let wifi24_count = nodes
+        .iter()
+        .filter(|n| {
+            !n.is_master && !n.pruned && n.allocated_layers > 0 && n.link_type.contains("2.4GHz")
+        })
+        .count();
+    // 2.4 GHz CSMA/CA airtime contention penalty, exactly as `buildNetworkAuditReport`.
+    let airtime_multiplier = if wifi24_count > 1 {
+        round2(1.0 + 0.35 * (wifi24_count - 1) as f64)
+    } else {
+        1.0
+    };
+    let handoff_ms = plan["estimatedHandoffMs"].as_f64().unwrap_or(0.0);
+    let overall_grade = if wifi24_count > 1 {
+        "DEGRADED"
+    } else if handoff_ms <= 6.0 {
+        "OPTIMAL"
+    } else {
+        "GOOD"
+    };
+    let avg_rtt = if workers.is_empty() {
+        0.0
+    } else {
+        workers.iter().map(|n| n.rtt_p95_ms).sum::<f64>() / workers.len() as f64
+    };
+    let bottleneck = workers
+        .iter()
+        .max_by(|a, b| a.estimated_handoff_ms.total_cmp(&b.estimated_handoff_ms))
+        .map(|n| n.node_id.clone());
+    let recommended_ubatch = plan["recommendedUbatchSize"].as_u64().unwrap_or(256) as u32;
+    let node_rows: Vec<serde_json::Value> = nodes
+        .iter()
+        .map(|n| {
+            let is_master = n.is_master;
+            let rtt_p50 = round2(n.rtt_p95_ms * 0.72);
+            let jitter = round2(n.rtt_p95_ms - rtt_p50);
+            let link_grade = network_link_grade(is_master, n.rtt_p95_ms, n.pkt_loss_pct);
+            let recommendation = if is_master {
+                "Primary PCIe / Local DMA host coordinator".to_string()
+            } else if link_grade == "EXCELLENT_USB_ETH" {
+                format!(
+                    "Low-jitter wired transport ({}) — optimal for high-frequency tensor handoff",
+                    n.link_type
+                )
+            } else if link_grade == "GOOD_WIFI_5G" {
+                format!(
+                    "Clean 5 GHz link ({:.1} ms p95) — keep within 5m line-of-sight of router/AP",
+                    n.rtt_p95_ms
+                )
+            } else if link_grade == "DEGRADED_WIFI_24G" {
+                format!(
+                    "2.4 GHz Capacity Rescue active ({:.1} ms p95, -ub 64 clamp) — move to USB-C or 5 GHz for 3× faster handoff",
+                    n.rtt_p95_ms
+                )
+            } else {
+                format!(
+                    "High packet loss/jitter ({:.1}%) — pruned or requires wired USB-C / Ethernet switch",
+                    n.pkt_loss_pct
+                )
+            };
+            serde_json::json!({
+                "nodeId": n.node_id,
+                "label": n.label,
+                "role": if is_master { "Master" } else { "Worker" },
+                "ip": n.ip,
+                "rpcPort": n.rpc_port.or(if is_master { Some(50052) } else { None }),
+                "linkType": n.link_type,
+                "transportPriorityRank": transport_priority_rank(&n.link_type),
+                "rttP50Ms": rtt_p50,
+                "rttP95Ms": n.rtt_p95_ms,
+                "jitterMs": jitter,
+                "bandwidthMbps": n.bandwidth_mbps,
+                "pktLossPct": n.pkt_loss_pct,
+                "airtimeCollisionPenaltyPct": if n.link_type.contains("2.4GHz") {
+                    ((airtime_multiplier - 1.0) * 100.0).round() as i64
+                } else {
+                    0
+                },
+                "estimatedHandoffMs": round2(n.estimated_handoff_ms),
+                "tcpNodelayActive": true,
+                "keepAliveIntervalSec": 15,
+                "linkGrade": link_grade,
+                "recommendation": recommendation,
+            })
+        })
+        .collect();
+    let mut recommendations: Vec<serde_json::Value> = Vec::new();
+    if wifi24_count > 0 {
+        recommendations.push(serde_json::json!(format!(
+            "2.4 GHz Capacity Rescue is active on {} node(s) ({:.2}× CSMA/CA airtime factor). Micro-batch clamped to -ub 64.",
+            wifi24_count, airtime_multiplier
+        )));
+    }
+    recommendations.push(serde_json::json!(
+        "Latency-monotonic ring ordering routes activations Master -> Thunderbolt/Ethernet -> USB-C 3.2 -> 5 GHz -> 2.4 GHz Rescue -> Master."
+    ));
+    recommendations.push(serde_json::json!(
+        "All worker sockets enforce TCP_NODELAY and 15s keep-alive probes with 256 KB BWPR throughput verification."
+    ));
+    Json(serde_json::json!({
+        "hostIp": "127.0.0.1",
+        "overallGrade": overall_grade,
+        "bottleneckNodeId": bottleneck,
+        "estimatedPipelineLatencyPenaltyPct": ((handoff_ms / 40.0) * 100.0).round().min(65.0) as i64,
+        "totalHandoffLatencyMsPerToken": round2(handoff_ms),
+        "wifi24GhzNodeCount": wifi24_count,
+        "airtimeCollisionMultiplier": airtime_multiplier,
+        "recommendedUbatchSize": recommended_ubatch,
+        "recommendations": recommendations,
+        "summary": {
+            "totalNodes": node_rows.len(),
+            "clusterRating": overall_grade,
+            "avgRttMs": round2(avg_rtt)
+        },
+        "nodes": node_rows
+    }))
+}
+
+pub async fn tuning_advice_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let snapshot = build_snapshot(&state).await;
+    let advice = snapshot
+        .get("tuningAdvice")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "healthScore": 50, "items": [] }));
+    let cfg = state.load_config.read().await.clone();
+    Json(serde_json::json!({ "ok": true, "advice": advice, "recommendedConfig": cfg }))
+}

@@ -44,6 +44,9 @@ def heartbeat():
 
 
 if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print("version: 1.1.1-dev (build 12977, fake-llama-server)", flush=True)
+        sys.exit(0)
     if "--list-devices" in sys.argv:
         print("Available devices:", flush=True)
         sys.exit(0)

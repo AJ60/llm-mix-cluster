@@ -4,6 +4,7 @@ import {
   buildTunedOsBackendProfile,
   createDefaultBackendTuningConfig,
   estimateKvCacheMb,
+  validateStockLlamaFlags,
 } from '../backendTuner.ts';
 import { GGUF_MODEL_PRESETS } from '../../types/starCluster.ts';
 import {
@@ -70,5 +71,20 @@ describe('backendTuner', () => {
     assert.ok(profile.scriptContent.includes('GGML_CUDA_ENABLE_UNIFIED_MEMORY="0"'), 'Must block unified memory thrashing');
     assert.ok(profile.scriptContent.includes('numactl --interleave=all'), 'Must interleave NUMA channels');
     assert.ok(profile.scriptContent.includes('MALLOC_ARENA_MAX'), 'Must cap glibc heap fragmentation');
+  });
+
+  it('disables prompt cache-ram on RPC plans and allows --cache-ram flag validation', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const config = createDefaultBackendTuningConfig(denseModel);
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
+    const plan = planStarCluster(nodes, denseModel, undefined, config);
+
+    const profile = buildTunedOsBackendProfile('windows', denseModel, plan, config);
+    assert.ok(profile.cliFlags.includes('--cache-ram 0'), 'RPC profile must include --cache-ram 0');
+    assert.ok(
+      !profile.cliFlags.some((flag) => flag.startsWith('--cache-reuse')),
+      'RPC profile must omit --cache-reuse when --cache-ram 0 disables prompt cache'
+    );
+    assert.equal(validateStockLlamaFlags(profile.cliFlags).ok, true);
   });
 });

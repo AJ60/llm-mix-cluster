@@ -125,7 +125,7 @@ chmod +x ./scripts/setup_termux_android.sh
 
 ### Option C: Standalone Native Android APK (Android Studio Project in `app/`)
 
-The repository contains a complete, production-ready **Jetpack Compose Android application** located in the [app/](file:///c:/Users/alojy/OneDrive/Desktop/Clustering/app/) folder.
+The repository contains a complete **Jetpack Compose Android application** located in the [app/](../app/) folder.
 
 #### Key Features of the Native Android App:
 - **Foreground Worker Service (`RpcService.kt`)**: Launches `librpc_server_exec.so` inside a `FOREGROUND_SERVICE_DATA_SYNC` lifecycle, holding a `PARTIAL_WAKE_LOCK` and Wi-Fi multicast lock so Android's OS never pauses execution while the screen is off or in background.
@@ -170,7 +170,7 @@ curl -s http://127.0.0.1:3000/api/cluster/state \
 - **16 KB ELF Page Alignment**: Compiles with `-Wl,-z,max-page-size=16384` for full compatibility with Android 15 and Android 16 (API 35/36).
 - **ARMv8.2-A + dotprod**: Auto-detects `dotprod` / `asimddp` instructions for accelerated quantized integer math.
 - **Big Core Pinning**: Probes `/sys/devices/system/cpu/` to run worker threads exclusively on the high-frequency Performance/Prime cores.
-- **Strict RAM Bounding**: Implements strict `SAFE_CAP_MB <= 50%` physical RAM (with a 512 MB safety floor) to prevent Android LowMemoryKiller (LMK) eviction.
+- **Strict RAM Bounding**: Implements the shared physical-RAM policy (`<= 45%` default, clamped `25–50%`, `512 MB` post-load `MemAvailable` reserve, and `0 MB` when `MemAvailable <= 768 MB`; zRAM / OEM RAM-Boost is telemetry only) plus LMK backoff (`-5%` steps down to `25%`) and child `VmSwap >= 64 MB` watchdog shedding.
 - **Thermal Shedding Integration**: The Master monitors node temperatures in real-time:
   - `< 42°C`: Normal operation (100% layer load)
   - `42°C - 45°C`: Warning notification
@@ -190,9 +190,12 @@ If you connect your Android phone to your PC via a USB-C cable:
    ```powershell
    .\scripts\setup_android.ps1
    ```
-3. This runs:
+3. This configures the triple-port USB ADB tunnel per attached phone (`50055+i` v11 handshake, `51055+i` ggml RPC, `52055+i` worker HTTP control):
    ```bash
    adb shell settings put global settings_enable_monitor_phantom_procs false
-   adb forward tcp:50052 tcp:50052
+   adb reverse tcp:3000 tcp:3000
+   adb forward tcp:50055 tcp:50055
+   adb forward tcp:51055 tcp:51055
+   adb forward tcp:52055 tcp:52055
    ```
 4. Now, all network traffic to the Android worker travels over the high-speed USB bus at **0.2 ms RTT latency** with zero Wi-Fi packet drops!

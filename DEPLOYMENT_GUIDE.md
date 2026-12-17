@@ -8,8 +8,8 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
 
 | Component | Requirement |
 | :--- | :--- |
-| **Master Host (Windows / Linux / macOS)** | Node.js 20+, `llama-server` (built with `-DGGML_RPC=ON`), optional Rust 1.80+ for `silica-core` |
-| **Android Worker** | Android 10+ (ARM64-v8a), Android NDK r27+ (for 16KB page-aligned native binaries), ADB |
+| **Master Host (Windows / Linux / macOS)** | Node.js 22+, Rust stable (for `silica-core` `clusterd`), `llama-server` (built with `-DGGML_RPC=ON`) |
+| **Android Worker** | Android 10+ (API 29+, ARM64-v8a), Android NDK `26.1.10909125` + CMake `3.22.1`, ADB |
 | **Browser Worker (`/join`)** | Chrome 113+, Edge 113+, Safari 18+, or any modern browser (automatic Float32 fallback if WebGPU is absent) |
 
 ---
@@ -27,11 +27,12 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
    cmake -B build -DGGML_RPC=ON -DGGML_VULKAN=ON   # or -DGGML_CUDA=ON
    cmake --build build --target llama-server rpc-server -j
    ```
-4. **Start the coordinator on port `3000`**:
+4. **Build `clusterd` and start the coordinator on port `3000`**:
    ```bash
-       npm run dev        # development (builds client + clusterd)
+   cargo build --manifest-path silica-core/Cargo.toml --release
+   npm run dev        # builds client + launches clusterd on port 3000
    # or production:
-   npm run start      # node dist/server.js
+   npm run start      # NODE_ENV=production tsx bin/silica.ts serve
    ```
 5. **Run the built-in 6-Check Diagnostic Sentinel**:
    - Open `http://localhost:3000` -> **Connect** tab -> **Run 6-Check Sentinel**, or query `GET /api/diagnostics/sentinel`.
@@ -51,21 +52,24 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
      -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
    cmake --build build-android --target rpc-server -j
    ```
-2. **Bundle inside `jniLibs/arm64-v8a/librpc_server_exec.so`** so Android unpacks it with execute permissions inside `nativeLibraryDir`, then build the APK:
+2. **Build and install the APK** (use `--no-streaming` on Windows ADB):
    ```bash
-   ./gradlew assembleRelease
-   adb install -r app/build/outputs/apk/release/app-release.apk
+   ./gradlew :app:assembleDebug
+   adb -s <serial> install -r --no-streaming app/build/outputs/apk/debug/app-debug.apk
    ```
 3. **Pair over USB-C ADB Tunnel (lowest latency — Priority Tier 1)**:
+   Android workers bind the v11 handshake (`50055+i`), native ggml RPC (`51055+i`), and HTTP worker-control API (`52055+i`). Forward all three:
    ```bash
    adb reverse tcp:3000 tcp:3000
-   adb forward tcp:50052 tcp:50052
+   adb forward tcp:50055 tcp:50055
+   adb forward tcp:51055 tcp:51055
+   adb forward tcp:52055 tcp:52055
    ```
-   Or run the bundled setup scripts (`./setup_android_node.sh` on Linux/macOS or `.\setup_android_node.ps1` on Windows).
+   Or run the bundled setup/fleet scripts (`./scripts/setup_android.ps1` / `./scripts/deploy_android_fleet.ps1` on Windows, or `./scripts/deploy_linux_worker.sh <master:port>` for Linux workers).
 4. **Zero-OOM Memory Guard**:
-   - `NodeAutoCalibrator.kt` and `RpcService.kt` automatically enforce:
-     $$\text{SafeCap} \le \min(0.50 \times \text{TotalRAM},\ \text{AvailableRAM} - 512\text{ MB})$$
-     (or $40\%$ with a $256\text{ MB}$ reserve on $\le 2\text{ GB}$ devices), preventing Android LMKD kills.
+   - `silica-core/src/memory_policy.rs` and `DynamicLoadBalancer.kt` enforce the shared physical-RAM policy (zRAM / OEM RAM-Boost is telemetry only):
+     - Default **45%** (clamped `25–50%`) of physical `MemTotal`, `<= 80% MemAvailable - reserve`, and `<= MemAvailable - 512 MB` (returning `0` when `MemAvailable <= 768 MB` to prevent the `<400 MB` emergency shed loop).
+     - Automatic 5% LMK backoff steps (down to `25%`) on exit-137 or `ApplicationExitInfo.REASON_LOW_MEMORY`, plus active child `VmSwap >= 64 MB` watchdog shedding.
 
 ---
 
@@ -100,5 +104,6 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
 npm run lint
 npm run build
 npm test
-python3 tests/test_cluster_node.py -v
+cargo test --manifest-path silica-core/Cargo.toml
+python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass tests.test_benchmark_helpers -v
 ```
