@@ -293,6 +293,12 @@ pub struct ModelLoadConfig {
     pub moe_cache_cpu_share: Option<f64>,
     #[serde(default, alias = "threadsBatch")]
     pub threads_batch: Option<u32>,
+    #[serde(default, alias = "specStackNgramMod")]
+    pub spec_stack_ngram_mod: bool,
+    #[serde(default, alias = "specDraftPMin")]
+    pub spec_draft_p_min: Option<f32>,
+    #[serde(default, alias = "kvCacheQuantV")]
+    pub kv_cache_quant_v: Option<String>,
 }
 
 impl ModelLoadConfig {
@@ -395,6 +401,9 @@ impl Default for ModelLoadConfig {
             moe_cache_mib: None,
             moe_cache_cpu_share: None,
             threads_batch: None,
+            spec_stack_ngram_mod: false,
+            spec_draft_p_min: None,
+            kv_cache_quant_v: None,
         }
     }
 }
@@ -539,6 +548,21 @@ fn short_sha256_hex(input: &str) -> String {
         hex.push_str(&format!("{:02x}", byte));
     }
     hex
+}
+
+/// Stable short fingerprint identifying a GGUF model card on Master & ReplicaPool workers.
+pub fn compute_model_fingerprint(card: &GgufModelCard) -> String {
+    short_sha256_hex(&format!(
+        "{}|{}|{}|{:.0}|{}|{}|{:?}|{}",
+        card.basename,
+        card.path,
+        card.block_count,
+        card.file_size_mb,
+        card.quant_label,
+        card.vocab_hash,
+        card.arch_mode,
+        card.mmproj_path.as_deref().unwrap_or("")
+    ))
 }
 
 /// Verifies placement safety invariants across active spans, caps, RPC readiness, and CLI args.
@@ -801,10 +825,20 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
         "-dev",
         "--spec-type",
         "--spec-draft-n-max",
+        "--spec-draft-n-min",
+        "--spec-draft-p-min",
         "--spec-ngram-simple-size-m",
         "--spec-ngram-mod-n-max",
+        "--spec-ngram-mod-n-min",
+        "--spec-ngram-mod-n-match",
+        "-ngld",
+        "--spec-draft-ngl",
+        "-devd",
+        "--spec-draft-device",
         "--model-draft",
         "--lookup-cache-static",
+        "-no-kvu",
+        "--no-kv-unified",
         "-np",
         "--parallel",
         "--models-dir",
@@ -912,21 +946,74 @@ fn ordered_worker_chain(
     chain
 }
 
-/// Solves contiguous layer placement with exact per-layer costs and per-node caps.
+/// Effective bandwidth (GB/s) and fixed remote handoff RTT/transfer latency (ms) for a node stage.
+fn node_stage_params(
+    node: &LiveNodeInput,
+    thermal_state: ThermalState,
+    quant_label: &str,
+    hidden_dim: f64,
+    learned: Option<&crate::history::LearnedProfile>,
+) -> (f64, f64) {
+    let eta_base = if node.is_master
+        && (node.vram_total_mb > 0.0 || node.local_gpus.iter().any(|g| g.is_discrete))
+    {
+        0.65
+    } else if node.os == NodeOs::Android {
+        let q = quant_label.to_ascii_uppercase();
+        let kleidiai_accel = q.starts_with("Q4_0")
+            || q.starts_with("Q8_0")
+            || q.starts_with("F32")
+            || q.starts_with("F16");
+        if node.compute_tflops >= 1.0 && kleidiai_accel {
+            0.30
+        } else {
+            // Generic NEON fallback for non-KleidiAI quants (Q2_0, IQ*, Q3_K, TQ*)
+            0.12
+        }
+    } else {
+        0.35
+    };
+    let ema_mult = learned
+        .and_then(|l| l.node_efficiency.get(&node.node_id).copied())
+        .unwrap_or(1.0)
+        .clamp(0.25, 2.0);
+    let eta_i = (eta_base * ema_mult).clamp(0.05, 1.8);
+    let tau_i = match thermal_state {
+        ThermalState::Cool => 1.0,
+        ThermalState::Warn => 0.85,
+        ThermalState::Shed25 => 0.50,
+        ThermalState::EmergencyOffload => 0.05,
+    };
+    let eff_bw_gbps = (node.mem_bw_gbps.max(10.0) * eta_i * tau_i).max(0.5);
+    let remote_fixed_ms = if node.is_master {
+        0.0
+    } else {
+        3.0 * node.rtt_p95_ms.max(0.1)
+            + (2.0 * hidden_dim * 4.0 * 8.0) / (node.bandwidth_mbps.max(1.0) * 1000.0)
+    };
+    (eff_bw_gbps, remote_fixed_ms)
+}
+
+struct PartitionNodeSpec {
+    pinned: f64,
+    cap: f64,
+    target_layers: u32,
+    eff_bw_gbps: f64,
+    remote_fixed_ms: f64,
+}
+
+/// Halda/EdgeShard-style exact 1D Dynamic Programming solver for non-uniform contiguous layer placement.
 ///
-/// Returns layer counts for each node (in chain order) that assign every layer exactly
-/// once while respecting `prefix_cost(end) - prefix_cost(start) + pinned <= cap`.
-/// Minimizes the absolute deviation from the requested target counts, so capability-aware
-/// targets are honoured whenever the model fits. Returns `None` when no contiguous
-/// partition fits the caps (caller should lower the context or fall back to streaming).
-fn allocate_contiguous(
+/// Minimizes predicted sequential token latency (stage byte bandwidth + per-hop RPC RTT/transfer)
+/// with capability-share regularization under exact `prefix_cost(end) - prefix_cost(start) + pinned <= cap`,
+/// automatically assigning `0` layers to high-RTT/slow nodes whenever faster nodes can absorb the slack.
+fn solve_optimal_contiguous_partition(
     layer_costs: &[f64],
-    pinned: &[f64],
-    caps: &[f64],
-    targets: &[u32],
+    nodes: &[PartitionNodeSpec],
+    allow_worker_prune: bool,
     min_first: u32,
 ) -> Option<Vec<u32>> {
-    let n = caps.len();
+    let n = nodes.len();
     let total = layer_costs.len();
     if n == 0 {
         return if total == 0 { Some(Vec::new()) } else { None };
@@ -935,11 +1022,27 @@ fn allocate_contiguous(
     for k in 0..total {
         prefix[k + 1] = prefix[k] + layer_costs[k];
     }
+    if nodes[0].target_layers == total as u32 && nodes.iter().skip(1).all(|s| s.target_layers == 0)
+    {
+        if prefix[total] + nodes[0].pinned <= nodes[0].cap + 1e-6 {
+            return Some(nodes.iter().map(|s| s.target_layers).collect());
+        }
+        return None;
+    }
+
+    let total_layer_mb = prefix[total].max(1.0);
     let inf = f64::INFINITY;
     let mut dp = vec![vec![inf; total + 1]; n + 1];
     let mut choice = vec![vec![0usize; total + 1]; n + 1];
     dp[0][0] = 0.0;
-    for i in 0..n {
+    for (i, spec) in nodes.iter().enumerate() {
+        let bw = spec.eff_bw_gbps.max(0.5);
+        let target_layers = spec.target_layers as f64;
+        let usable_cap = (spec.cap - spec.pinned).max(0.0);
+        let desired_mb = ((target_layers / total.max(1) as f64) * total_layer_mb).min(usable_cap);
+        let edge_ms = if i > 0 { spec.remote_fixed_ms } else { 0.0 };
+        let high_rtt_worker = i > 0 && allow_worker_prune && edge_ms >= 120.0;
+        let balance_weight = if allow_worker_prune { 0.35 } else { 2.5 };
         for b in 0..=total {
             if !dp[i][b].is_finite() {
                 continue;
@@ -953,13 +1056,22 @@ fn allocate_contiguous(
                 continue;
             }
             for e in min_end..=total {
-                let cost = prefix[e] - prefix[b] + pinned[i];
-                if cost > caps[i] + 1e-6 {
+                let slice_mb = prefix[e] - prefix[b];
+                if slice_mb + spec.pinned > spec.cap + 1e-6 {
                     break;
                 }
-                let count = (e - b) as f64;
-                let target = targets.get(i).copied().unwrap_or(0) as f64;
-                let candidate = dp[i][b] + (count - target).abs();
+                let compute_ms = ((slice_mb / 1024.0) / bw) * 1000.0;
+                let hop_ms = if i > 0 && e > b { edge_ms } else { 0.0 };
+                let dev_cost = if high_rtt_worker && e == b {
+                    // Drop slow high-RTT remote nodes cleanly when faster nodes can absorb them.
+                    0.0
+                } else if i > 0 && e == b && target_layers > 0.0 {
+                    // Keep active low-RTT workers participating instead of collapsing to 0 layers.
+                    ((desired_mb / 1024.0) / bw) * 1000.0 * 2.5
+                } else {
+                    (((slice_mb - desired_mb).abs() / 1024.0) / bw) * 1000.0 * balance_weight
+                };
+                let candidate = dp[i][b] + compute_ms + hop_ms + dev_cost;
                 if candidate < dp[i + 1][e] {
                     dp[i + 1][e] = candidate;
                     choice[i + 1][e] = b;
@@ -1237,6 +1349,17 @@ pub fn compute_cluster_plan(
         .sum();
     let available_for_kv =
         (active_pool_mb - effective_pinned_overhead_mb - layer_weight_mb).max(0.0) * 0.50;
+    let kv_v_quant = cfg
+        .kv_cache_quant_v
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && (cfg.flash_attn || s.eq_ignore_ascii_case("f16")))
+        .unwrap_or(&cfg.kv_cache_quant);
+    let asym_kv_ratio = {
+        let kb = crate::gguf::kv_bytes_per_elem(&cfg.kv_cache_quant).max(0.125);
+        let vb = crate::gguf::kv_bytes_per_elem(kv_v_quant).max(0.125);
+        ((kb + vb) * 0.5) / kb
+    };
     let mut effective_context = 4096u32;
     for ctx in [4096u32, 8192, 16384, 32768, 65536, 131072, 262144]
         .iter()
@@ -1246,7 +1369,7 @@ pub fn compute_cluster_plan(
         if ctx > requested_context {
             continue;
         }
-        let scale = ctx as f64 / base_context as f64;
+        let scale = (ctx as f64 / base_context as f64) * asym_kv_ratio;
         let kv_total: f64 = card
             .per_layer_profiles
             .iter()
@@ -1257,7 +1380,7 @@ pub fn compute_cluster_plan(
             break;
         }
     }
-    let kv_scale = effective_context as f64 / base_context as f64;
+    let kv_scale = (effective_context as f64 / base_context as f64) * asym_kv_ratio;
     let profiles: Vec<LayerFootprint> = card
         .per_layer_profiles
         .iter()
@@ -1267,7 +1390,11 @@ pub fn compute_cluster_plan(
         })
         .collect();
     let low_vram_gpu = master_vram_total > 0.0 && master_vram_total <= 4300.0;
-    let quantized_kv = cfg.kv_cache_quant != "f16";
+    let quantized_kv = cfg.kv_cache_quant != "f16"
+        || cfg
+            .kv_cache_quant_v
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("f16"));
     let has_cuda_dgpu = active_indices
         .first()
         .and_then(|&idx| evaluated.get(idx))
@@ -1462,8 +1589,30 @@ pub fn compute_cluster_plan(
     }
     targets[0] = total_layers.saturating_sub(worker_target_sum).max(1);
 
-    // Solve contiguous placement with actual costs. If the selected context cannot host
-    // every layer within caps, step the context down before falling back to streaming.
+    let hidden_dim = card.embedding_length.max(1024) as f64;
+    let dp_nodes: Vec<PartitionNodeSpec> = ordered_indices
+        .iter()
+        .enumerate()
+        .map(|(pos, &idx)| {
+            let (eff_bw_gbps, remote_fixed_ms) = node_stage_params(
+                evaluated[idx].0,
+                evaluated[idx].3,
+                &card.quant_label,
+                hidden_dim,
+                learned,
+            );
+            PartitionNodeSpec {
+                pinned: pinned[pos],
+                cap: caps[pos],
+                target_layers: targets[pos],
+                eff_bw_gbps,
+                remote_fixed_ms,
+            }
+        })
+        .collect();
+
+    // Solve contiguous placement with exact byte costs and heterogeneous latency DP. If the selected
+    // context cannot host every layer within caps, step the context down before falling back to streaming.
     let mut final_effective_context = effective_context;
     let mut final_profiles = profiles;
     let mut final_layer_costs: Vec<f64> = Vec::new();
@@ -1476,7 +1625,7 @@ pub fn compute_cluster_plan(
         if ctx > requested_context || ctx > effective_context {
             continue;
         }
-        let scale = ctx as f64 / base_context as f64;
+        let scale = (ctx as f64 / base_context as f64) * asym_kv_ratio;
         let profs: Vec<LayerFootprint> = card
             .per_layer_profiles
             .iter()
@@ -1489,7 +1638,12 @@ pub fn compute_cluster_plan(
             .iter()
             .map(|p| p.total_weight_mb + p.kv_cache_mb)
             .collect();
-        if let Some(c) = allocate_contiguous(&costs, &pinned, &caps, &targets, 1) {
+        if let Some(c) = solve_optimal_contiguous_partition(
+            &costs,
+            &dp_nodes,
+            cfg.execution_topology == ExecutionTopology::Auto && manual_override.is_none(),
+            1,
+        ) {
             final_effective_context = ctx;
             final_profiles = profs;
             final_layer_costs = costs;
@@ -1671,44 +1825,14 @@ pub fn compute_cluster_plan(
             }
             let node = evaluated[idx].0;
             let f_i = layers as f64 / total_layers.max(1) as f64;
-            let eta_base = if node.is_master
-                && (node.vram_total_mb > 0.0 || node.local_gpus.iter().any(|g| g.is_discrete))
-            {
-                0.65
-            } else if node.os == NodeOs::Android {
-                let q = card.quant_label.to_ascii_uppercase();
-                let kleidiai_accel = q.starts_with("Q4_0")
-                    || q.starts_with("Q8_0")
-                    || q.starts_with("F32")
-                    || q.starts_with("F16");
-                if node.compute_tflops >= 1.0 && kleidiai_accel {
-                    0.30
-                } else {
-                    // Generic NEON fallback for non-KleidiAI quants (Q2_0, IQ*, Q3_K, TQ*)
-                    0.12
-                }
-            } else {
-                0.35
-            };
-            let ema_mult = learned
-                .and_then(|l| l.node_efficiency.get(&node.node_id).copied())
-                .unwrap_or(1.0)
-                .clamp(0.25, 2.0);
-            let eta_i = (eta_base * ema_mult).clamp(0.05, 1.8);
-            let tau_i = match allocs[idx].thermal_state {
-                ThermalState::Cool => 1.0,
-                ThermalState::Warn => 0.85,
-                ThermalState::Shed25 => 0.50,
-                ThermalState::EmergencyOffload => 0.05,
-            };
-            let compute_ms =
-                ((model_gb + kv_gb) * f_i / (node.mem_bw_gbps.max(10.0) * eta_i * tau_i)) * 1000.0;
-            let remote_ms = if node.is_master {
-                0.0
-            } else {
-                3.0 * node.rtt_p95_ms.max(0.1)
-                    + (2.0 * hidden_dim * 4.0 * 8.0) / (node.bandwidth_mbps.max(1.0) * 1000.0)
-            };
+            let (eff_bw, remote_ms) = node_stage_params(
+                node,
+                allocs[idx].thermal_state,
+                &card.quant_label,
+                hidden_dim,
+                learned,
+            );
+            let compute_ms = ((model_gb + kv_gb) * f_i / eff_bw) * 1000.0;
             let node_ms = (compute_ms + remote_ms).max(0.5);
             total_ms += node_ms;
             stage_tps[idx] = ((1000.0 / node_ms) * 100.0).round() / 100.0;
@@ -1826,7 +1950,7 @@ pub fn compute_cluster_plan(
         "-ctk".to_string(),
         cfg.kv_cache_quant.clone(),
         "-ctv".to_string(),
-        cfg.kv_cache_quant.clone(),
+        kv_v_quant.to_string(),
         "-b".to_string(),
         learned
             .map(|l| l.recommended_batch)
@@ -2507,8 +2631,14 @@ pub fn compute_cluster_plan(
         cli_args.push("--cache-reuse".to_string());
         cli_args.push(cfg.cache_reuse.to_string());
     }
-    if cfg.kv_unified {
+    let asymmetric_q4_kv =
+        kv_v_quant.eq_ignore_ascii_case("q4_0") || cfg.kv_cache_quant.eq_ignore_ascii_case("q4_0");
+    if cfg.kv_unified && !asymmetric_q4_kv {
         cli_args.push("--kv-unified".to_string());
+        cli_args.push("-np".to_string());
+        cli_args.push("1".to_string());
+    } else {
+        cli_args.push("--no-kv-unified".to_string());
         cli_args.push("-np".to_string());
         cli_args.push("1".to_string());
     }
@@ -2581,7 +2711,6 @@ pub fn compute_cluster_plan(
             && rpc_endpoints_csv.is_none()
             && !effective_mtp_active
             && strata_moe_cache_mib.is_none()
-            && card.lazy_engram_mb > 0.0
             && avg_layer_weight_mb > 0.0
             && strata_spare_vram_mb >= (avg_layer_weight_mb * 2.2).max(950.0)
         {
@@ -2607,47 +2736,89 @@ pub fn compute_cluster_plan(
             }
         }
     }
+    let best_master_gpu_dev = master_local_gpus
+        .iter()
+        .find(|g| g.is_discrete)
+        .or_else(|| master_local_gpus.first())
+        .map(|g| g.dev_id.as_str());
     match cfg.speculative_mode {
-        SpeculativeMode::Off => {}
+        SpeculativeMode::Off => {
+            // Amortize distributed RPC network round-trips with zero extra VRAM via host-RAM ngram-mod
+            // when requested explicitly or running long-context RPC sharding.
+            if cfg.spec_stack_ngram_mod
+                || (rpc_endpoints_csv.is_some()
+                    && effective_context >= 8192
+                    && cfg.execution_topology != ExecutionTopology::ReplicaPool)
+            {
+                cli_args.push("--spec-type".to_string());
+                cli_args.push("ngram-mod".to_string());
+                cli_args.push("--spec-ngram-mod-n-max".to_string());
+                cli_args.push(cfg.draft_max_tokens.clamp(4, 16).to_string());
+            }
+        }
         SpeculativeMode::NativeMtp => {
             if effective_mtp_active {
                 cli_args.push("--spec-type".to_string());
-                cli_args.push("draft-mtp".to_string());
+                cli_args.push(if cfg.spec_stack_ngram_mod {
+                    "draft-mtp,ngram-mod".to_string()
+                } else {
+                    "draft-mtp".to_string()
+                });
                 cli_args.push("--spec-draft-n-max".to_string());
                 cli_args.push(cfg.draft_max_tokens.clamp(1, 8).to_string());
+                if let Some(p_min) = cfg.spec_draft_p_min.filter(|p| p.is_finite() && *p > 0.0) {
+                    cli_args.push("--spec-draft-p-min".to_string());
+                    cli_args.push(format!("{:.2}", p_min.clamp(0.05, 0.95)));
+                }
+            } else if cfg.spec_stack_ngram_mod {
+                cli_args.push("--spec-type".to_string());
+                cli_args.push("ngram-mod".to_string());
+                cli_args.push("--spec-ngram-mod-n-max".to_string());
+                cli_args.push(cfg.draft_max_tokens.clamp(4, 16).to_string());
             }
         }
         SpeculativeMode::PromptLookupNgram => {
             cli_args.push("--spec-type".to_string());
-            cli_args.push("ngram-simple".to_string());
-            cli_args.push("--spec-ngram-simple-size-m".to_string());
+            cli_args.push("ngram-mod".to_string());
+            cli_args.push("--spec-ngram-mod-n-min".to_string());
+            cli_args.push("1".to_string());
+            cli_args.push("--spec-ngram-mod-n-max".to_string());
             cli_args.push(cfg.draft_max_tokens.clamp(1, 128).to_string());
         }
         SpeculativeMode::ExternalDraft => {
             if let Some(ref draft) = cfg.draft_model_path {
                 cli_args.push("--model-draft".to_string());
                 cli_args.push(draft.clone());
+                if cfg.spec_stack_ngram_mod {
+                    cli_args.push("--spec-type".to_string());
+                    cli_args.push("draft-simple,ngram-mod".to_string());
+                }
                 cli_args.push("--spec-draft-n-max".to_string());
                 cli_args.push(cfg.draft_max_tokens.clamp(1, 32).to_string());
+                if let Some(p_min) = cfg.spec_draft_p_min.filter(|p| p.is_finite() && *p > 0.0) {
+                    cli_args.push("--spec-draft-p-min".to_string());
+                    cli_args.push(format!("{:.2}", p_min.clamp(0.05, 0.95)));
+                }
+                if let Some(dev_id) = best_master_gpu_dev {
+                    // Pin small draft models to Master's fast GPU (zero RPC hops while verifying over --rpc).
+                    cli_args.push("-ngld".to_string());
+                    cli_args.push("99".to_string());
+                    cli_args.push("-devd".to_string());
+                    cli_args.push(dev_id.to_string());
+                } else if master_vram_safe > 0.0 && rpc_endpoints_csv.is_some() {
+                    cli_args.push("-ngld".to_string());
+                    cli_args.push("99".to_string());
+                }
             }
         }
     }
 
-    let model_fingerprint = short_sha256_hex(&format!(
-        "{}|{}|{}|{:.0}|{}|{}|{:?}|{}",
-        card.basename,
-        card.path,
-        card.block_count,
-        card.file_size_mb,
-        card.quant_label,
-        card.vocab_hash,
-        card.arch_mode,
-        card.mmproj_path.as_deref().unwrap_or("")
-    ));
+    let model_fingerprint = compute_model_fingerprint(card);
     let engine_fingerprint = short_sha256_hex(&format!(
-        "{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}",
+        "{}|{}:{}|{}|{}|{:?}|{:?}|{}|{}|{}",
         effective_context,
         cfg.kv_cache_quant,
+        kv_v_quant,
         cfg.flash_attn,
         cfg.moe_cpu_offload,
         cfg.gpu_offload_layers,
@@ -4412,6 +4583,119 @@ mod tests {
                 "invalid -sm speculative flag emitted"
             );
         }
+
+        // Distributed RPC auto-enables zero-VRAM ngram-mod RTT amortization and pins external drafts locally.
+        let big_card = sample_card(48, 250.0, ModelArchMode::Dense, None);
+        let mut master_with_gpu = master.clone();
+        master_with_gpu.local_gpus = crate::hardware::parse_llama_list_devices(
+            "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3050 Laptop GPU (8192 MiB, 7500 MiB free)\n",
+            16384.0,
+        );
+        let worker = android_worker("w1", 8192.0, LinkTransport::UsbC, 2.0, 32.0);
+        let mut ext_cfg = ModelLoadConfig {
+            speculative_mode: SpeculativeMode::ExternalDraft,
+            draft_model_path: Some("tiny-draft.gguf".to_string()),
+            spec_stack_ngram_mod: true,
+            spec_draft_p_min: Some(0.65),
+            ..Default::default()
+        };
+        ext_cfg.execution_topology = ExecutionTopology::ShardedRpcLayer;
+        let rpc_ext = compute_cluster_plan(&big_card, &[master_with_gpu, worker], &ext_cfg, None);
+        assert!(validate_stock_llama_cpp_flags(&rpc_ext.cli_args).is_ok());
+        assert!(rpc_ext
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "--spec-type" && w[1] == "draft-simple,ngram-mod"));
+        assert!(rpc_ext.cli_args.iter().any(|a| a == "-devd"));
+        assert!(rpc_ext.cli_args.iter().any(|a| a == "-ngld"));
+    }
+
+    #[test]
+    fn general_moe_promotes_hot_layers_on_spare_cuda_vram_and_supports_asymmetric_kv() {
+        let mut card = sample_card(32, 320.0, ModelArchMode::MoE, None);
+        card.file_size_mb = 12_800.0;
+        card.lazy_engram_mb = 0.0;
+        for prof in &mut card.per_layer_profiles {
+            prof.attention_weight_mb = 32.0;
+            prof.ffn_or_expert_weight_mb = 288.0;
+            prof.kv_cache_mb = 8.0;
+        }
+        let mut master = master_node(32_768.0, 6_144.0);
+        master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+            dev_id: "CUDA0".to_string(),
+            name: "NVIDIA GeForce RTX 3060 6GB".to_string(),
+            is_discrete: true,
+            total_mb: 6_144.0,
+            free_mb: 5_600.0,
+        }];
+        let mut cfg = ModelLoadConfig::for_card(&card);
+        cfg.kv_cache_quant_v = Some("q4_0".to_string());
+        let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
+        assert!(
+            plan.cli_args.iter().any(|a| a == "-ncmoe"),
+            "spare CUDA VRAM should promote hot MoE layers via -ncmoe even when lazy_engram_mb == 0: {:?}",
+            plan.cli_args
+        );
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-ctk" && w[1] == "q8_0"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-ctv" && w[1] == "q4_0"));
+        assert!(
+            plan.cli_args.iter().any(|a| a == "--no-kv-unified"),
+            "q4_0 quantized V cache on -np 1 should disable --kv-unified: {:?}",
+            plan.cli_args
+        );
+    }
+
+    #[test]
+    fn dp_partition_solver_handles_skewed_moe_and_drops_slow_worker() {
+        // Skewed layers: prefix layers heavy (600 MB), tail layers lighter (120 MB)
+        let mut costs = Vec::with_capacity(24);
+        for i in 0..24 {
+            costs.push(if i < 12 { 600.0 } else { 120.0 });
+        }
+        let dp_nodes = [
+            PartitionNodeSpec {
+                pinned: 500.0,
+                cap: 10_000.0,
+                target_layers: 12,
+                eff_bw_gbps: 150.0,
+                remote_fixed_ms: 0.0,
+            },
+            PartitionNodeSpec {
+                pinned: 0.0,
+                cap: 4_000.0,
+                target_layers: 6,
+                eff_bw_gbps: 14.0,
+                remote_fixed_ms: 4.0,
+            },
+            PartitionNodeSpec {
+                pinned: 0.0,
+                cap: 4_000.0,
+                target_layers: 6,
+                eff_bw_gbps: 2.0,
+                remote_fixed_ms: 180.0,
+            },
+        ];
+
+        let counts = solve_optimal_contiguous_partition(&costs, &dp_nodes, true, 1)
+            .expect("skewed partition should fit");
+        assert_eq!(counts.iter().sum::<u32>(), 24);
+        assert!(
+            counts[0] >= 12,
+            "fast Master should hold heavy prefix layers: {:?}",
+            counts
+        );
+        assert_eq!(
+            counts[2], 0,
+            "high-RTT slow worker should receive 0 layers: {:?}",
+            counts
+        );
     }
 
     #[test]

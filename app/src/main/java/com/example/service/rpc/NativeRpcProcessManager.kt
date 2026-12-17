@@ -18,7 +18,7 @@ object GgmlRpcDeviceTelemetry {
         val trimmed = line.trim()
         if (!trimmed.startsWith(TYPE_PREFIX)) return null
         return when (trimmed.removePrefix(TYPE_PREFIX).trim().uppercase()) {
-            "GPU" -> true
+            "GPU", "GPU_OPENCL" -> true
             "CPU", "NONE" -> false
             else -> null
         }

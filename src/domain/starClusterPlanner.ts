@@ -1434,7 +1434,7 @@ export function planStarCluster(
   if (effectiveConfig.speculativeMode === 'native_mtp' && workerRpcs.length === 0) {
     cliArgs.push('--spec-type', 'draft-mtp', '--spec-draft-n-max', String(effectiveConfig.draftMaxTokens ?? 3));
   } else if (effectiveConfig.speculativeMode === 'prompt_lookup') {
-    cliArgs.push('--spec-type', 'ngram-simple', '--spec-ngram-simple-size-m', String(effectiveConfig.draftMaxTokens ?? 8));
+    cliArgs.push('--spec-type', 'ngram-mod', '--spec-ngram-mod-n-max', String(effectiveConfig.draftMaxTokens ?? 8));
   } else if (effectiveConfig.speculativeMode === 'external_draft' && effectiveConfig.draftModelPath?.trim()) {
     cliArgs.push('--model-draft', effectiveConfig.draftModelPath.trim());
     cliArgs.push('--spec-draft-n-max', String(effectiveConfig.draftMaxTokens ?? 8));

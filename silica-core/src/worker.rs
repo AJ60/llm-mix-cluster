@@ -80,13 +80,70 @@ pub struct WorkerVerifyMetrics {
     pub layer_end: i32,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerReplicaLoadRequest {
+    pub model_fingerprint: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub blob_url: Option<String>,
+    #[serde(default)]
+    pub local_model_path: Option<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub context_length: Option<u32>,
+    #[serde(default)]
+    pub kv_cache_quant: Option<String>,
+    #[serde(default)]
+    pub kv_cache_quant_v: Option<String>,
+    #[serde(default)]
+    pub flash_attn: Option<bool>,
+    #[serde(default)]
+    pub batch_size: Option<u32>,
+    #[serde(default)]
+    pub ubatch_size: Option<u32>,
+    #[serde(default)]
+    pub threads: Option<u32>,
+    #[serde(default)]
+    pub replica_port: Option<u16>,
+}
+
+struct WorkerReplicaProcess {
+    child: Child,
+    model_fingerprint: String,
+    url: String,
+    port: u16,
+    model_path: std::path::PathBuf,
+}
+
+impl WorkerReplicaProcess {
+    fn terminate(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for WorkerReplicaProcess {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 #[derive(Clone)]
 struct WorkerControlState {
     node_id: String,
+    advertise_ip: String,
+    bind_host: String,
+    default_replica_port: u16,
+    big_cores: u32,
+    gpu_count: usize,
     rpc_probe_addr: String,
     safe_cap_mb: Arc<RwLock<f64>>,
     native_rpc_ready: Arc<AtomicBool>,
     load_state: Arc<RwLock<WorkerLoadState>>,
+    replica_child: Arc<tokio::sync::Mutex<Option<WorkerReplicaProcess>>>,
+    http_client: reqwest::Client,
     api_token: Option<String>,
 }
 
@@ -638,6 +695,512 @@ async fn worker_status_handler(State(state): State<WorkerControlState>) -> impl 
     }))
 }
 
+fn sanitize_replica_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "model".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn replica_cache_dir() -> std::path::PathBuf {
+    let base = std::env::var("SILICA_REPLICA_CACHE_DIR")
+        .or_else(|_| std::env::var("SILICA_TENSOR_CACHE_DIR"))
+        .unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("silica_replica_cache")
+                .to_string_lossy()
+                .into_owned()
+        });
+    std::path::PathBuf::from(base)
+}
+
+async fn resolve_replica_model_file(
+    state: &WorkerControlState,
+    req: &WorkerReplicaLoadRequest,
+) -> Result<std::path::PathBuf, (StatusCode, &'static str, String)> {
+    let expected_sha = req
+        .expected_sha256
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
+
+    if let Some(ref local_path_str) = req.local_model_path {
+        let local_path = std::path::PathBuf::from(local_path_str.trim());
+        if !local_path_str.contains("..") && local_path.is_file() {
+            if let Some(ref want_sha) = expected_sha {
+                let p_clone = local_path.clone();
+                if let Ok(Ok(got)) =
+                    tokio::task::spawn_blocking(move || crate::protocol::sha256_file_hex(&p_clone))
+                        .await
+                {
+                    if got.eq_ignore_ascii_case(want_sha) {
+                        return Ok(local_path);
+                    }
+                }
+            } else {
+                return Ok(local_path);
+            }
+        }
+    }
+
+    let safe_fp = sanitize_replica_id(&req.model_fingerprint);
+    let cache_dir = replica_cache_dir();
+    let final_path = cache_dir.join(format!("{}.gguf", safe_fp));
+    if final_path.is_file() {
+        if let Some(ref want_sha) = expected_sha {
+            let p_clone = final_path.clone();
+            match tokio::task::spawn_blocking(move || crate::protocol::sha256_file_hex(&p_clone))
+                .await
+            {
+                Ok(Ok(got)) if got.eq_ignore_ascii_case(want_sha) => return Ok(final_path),
+                _ => {
+                    let _ = tokio::fs::remove_file(&final_path).await;
+                }
+            }
+        } else {
+            return Ok(final_path);
+        }
+    }
+
+    let Some(raw_url) = req
+        .blob_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "MISSING_MODEL_SOURCE",
+            "Neither localModelPath nor blobUrl is available".to_string(),
+        ));
+    };
+    if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOB_URL",
+            "blobUrl must use http:// or https://".to_string(),
+        ));
+    }
+
+    tokio::fs::create_dir_all(&cache_dir).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CACHE_DIR_ERROR",
+            format!("Cannot create replica cache directory: {}", e),
+        )
+    })?;
+    let part_path = cache_dir.join(format!("{}.gguf.part", safe_fp));
+    let existing_len = tokio::fs::metadata(&part_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let mut request = state.http_client.get(raw_url);
+    if existing_len > 0 {
+        request = request.header(header::RANGE, format!("bytes={}-", existing_len));
+    }
+    if let Some(ref token) = state.api_token {
+        request = request.bearer_auth(token);
+    }
+
+    let mut resp = request.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "BLOB_DOWNLOAD_FAILED",
+            format!("Replica blob download failed: {}", e),
+        )
+    })?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let mut retry_req = state.http_client.get(raw_url);
+        if let Some(ref token) = state.api_token {
+            retry_req = retry_req.bearer_auth(token);
+        }
+        resp = retry_req.send().await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "BLOB_DOWNLOAD_FAILED",
+                format!("Replica blob retry download failed: {}", e),
+            )
+        })?;
+    }
+    let final_status = resp.status();
+    if !final_status.is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "BLOB_HTTP_ERROR",
+            format!("Replica blob endpoint returned HTTP {}", final_status),
+        ));
+    }
+
+    use tokio::io::AsyncWriteExt;
+    let mut file = if final_status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .await
+    } else {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .await
+    }
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "BLOB_WRITE_ERROR",
+            format!("Cannot open partial replica file: {}", e),
+        )
+    })?;
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "BLOB_STREAM_ERROR",
+            format!("Replica blob stream interrupted: {}", e),
+        )
+    })? {
+        file.write_all(&chunk).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "BLOB_WRITE_ERROR",
+                format!("Replica blob disk write failed: {}", e),
+            )
+        })?;
+    }
+    file.flush().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "BLOB_WRITE_ERROR",
+            format!("Replica blob flush failed: {}", e),
+        )
+    })?;
+    drop(file);
+
+    if let Some(ref want_sha) = expected_sha {
+        let p_clone = part_path.clone();
+        let got_sha =
+            tokio::task::spawn_blocking(move || crate::protocol::sha256_file_hex(&p_clone))
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "HASH_TASK_FAILED",
+                        format!("SHA-256 verification task failed: {}", e),
+                    )
+                })?
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "HASH_READ_FAILED",
+                        format!("SHA-256 read failed: {}", e),
+                    )
+                })?;
+        if !got_sha.eq_ignore_ascii_case(want_sha) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "REPLICA_SHA256_MISMATCH",
+                format!(
+                    "Downloaded blob SHA-256 {} did not match {}",
+                    got_sha, want_sha
+                ),
+            ));
+        }
+    }
+
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "BLOB_RENAME_ERROR",
+                format!("Cannot finalize replica GGUF file: {}", e),
+            )
+        })?;
+    Ok(final_path)
+}
+
+fn build_replica_server_args(
+    model_path: &std::path::Path,
+    bind_host: &str,
+    port: u16,
+    big_cores: u32,
+    gpu_count: usize,
+    req: &WorkerReplicaLoadRequest,
+) -> Vec<String> {
+    let threads = req.threads.unwrap_or_else(|| big_cores.clamp(1, 16));
+    let ctx = req.context_length.unwrap_or(8192).clamp(512, 262_144);
+    let batch = req.batch_size.unwrap_or(512).clamp(32, 4096);
+    let ubatch = req.ubatch_size.unwrap_or(256).clamp(16, batch);
+    let kv_k = req
+        .kv_cache_quant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("q8_0");
+    let kv_v = req
+        .kv_cache_quant_v
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(kv_k);
+    let ngl = if gpu_count > 0 { 99 } else { 0 };
+    let fa_val = if req.flash_attn.unwrap_or(true) {
+        "on"
+    } else {
+        "off"
+    };
+    let mut args = vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "--host".to_string(),
+        bind_host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "-c".to_string(),
+        ctx.to_string(),
+        "-ngl".to_string(),
+        ngl.to_string(),
+        "-t".to_string(),
+        threads.to_string(),
+        "-b".to_string(),
+        batch.to_string(),
+        "-ub".to_string(),
+        ubatch.to_string(),
+        "-fa".to_string(),
+        fa_val.to_string(),
+        "-ctk".to_string(),
+        kv_k.to_string(),
+        "-ctv".to_string(),
+        kv_v.to_string(),
+        "--cache-ram".to_string(),
+        "512".to_string(),
+        "--cache-reuse".to_string(),
+        "256".to_string(),
+    ];
+    if !kv_k.eq_ignore_ascii_case("f16") || !kv_v.eq_ignore_ascii_case("f16") {
+        args.push("--no-kv-unified".to_string());
+    }
+    args
+}
+
+async fn worker_replica_load_handler(
+    State(state): State<WorkerControlState>,
+    Json(req): Json<WorkerReplicaLoadRequest>,
+) -> impl IntoResponse {
+    let safe_fp = req.model_fingerprint.trim();
+    if safe_fp.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "errorCode": "INVALID_FINGERPRINT",
+                "error": "modelFingerprint is required"
+            })),
+        );
+    }
+
+    {
+        let mut guard = state.replica_child.lock().await;
+        if let Some(ref mut existing) = *guard {
+            let alive = matches!(existing.child.try_wait(), Ok(None));
+            if alive && existing.model_fingerprint == safe_fp {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "reused": true,
+                        "nodeId": state.node_id,
+                        "modelFingerprint": existing.model_fingerprint,
+                        "modelPath": existing.model_path.to_string_lossy(),
+                        "port": existing.port,
+                        "url": existing.url,
+                    })),
+                );
+            }
+            existing.terminate();
+            *guard = None;
+        }
+    }
+
+    let model_path = match resolve_replica_model_file(&state, &req).await {
+        Ok(path) => path,
+        Err((status, code, err)) => {
+            return (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "errorCode": code,
+                    "error": err,
+                    "nodeId": state.node_id
+                })),
+            );
+        }
+    };
+
+    let replica_port = req
+        .replica_port
+        .filter(|&p| p > 0)
+        .unwrap_or(state.default_replica_port);
+    let binary = crate::hardware::resolve_llama_server_binary(None, None);
+    let args = build_replica_server_args(
+        &model_path,
+        &state.bind_host,
+        replica_port,
+        state.big_cores,
+        state.gpu_count,
+        &req,
+    );
+
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "errorCode": "REPLICA_SPAWN_FAILED",
+                    "error": format!("Failed to spawn {}: {}", binary, e),
+                    "nodeId": state.node_id
+                })),
+            );
+        }
+    };
+
+    let probe_host = normalize_rpc_probe_addr(&state.bind_host, replica_port);
+    let health_url = format!("http://{}/health", probe_host);
+    let deadline_secs = std::env::var("SILICA_REPLICA_READY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(25)
+        .clamp(2, 180);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
+    let mut ready = false;
+    let mut exited_early: Option<String> = None;
+
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let mut stderr_buf = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut stderr_buf);
+            }
+            exited_early = Some(format!(
+                "Replica process exited early ({}): {}",
+                exit_status,
+                stderr_buf.trim()
+            ));
+            break;
+        }
+        if let Ok(resp) = state
+            .http_client
+            .get(&health_url)
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let msg = exited_early.unwrap_or_else(|| {
+            format!(
+                "Replica server timed out on {} after {}s",
+                health_url, deadline_secs
+            )
+        });
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "errorCode": "REPLICA_HEALTH_TIMEOUT",
+                "error": msg,
+                "nodeId": state.node_id
+            })),
+        );
+    }
+
+    let advertised_url = format!("http://{}:{}", state.advertise_ip, replica_port);
+    {
+        let mut guard = state.replica_child.lock().await;
+        *guard = Some(WorkerReplicaProcess {
+            child,
+            model_fingerprint: safe_fp.to_string(),
+            url: advertised_url.clone(),
+            port: replica_port,
+            model_path,
+        });
+    }
+    let mut ls = state.load_state.write().await;
+    ls.model_fingerprint = safe_fp.to_string();
+    ls.model_id = req.model_id.clone();
+    ls.phase = WorkerLoadPhase::Ready;
+    ls.verification_status = Some("replica_ready".to_string());
+    ls.updated_at_ms = now_ms();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "nodeId": state.node_id,
+            "modelFingerprint": safe_fp,
+            "port": replica_port,
+            "url": advertised_url,
+            "loadState": *ls
+        })),
+    )
+}
+
+async fn worker_replica_unload_handler(
+    State(state): State<WorkerControlState>,
+) -> impl IntoResponse {
+    let mut guard = state.replica_child.lock().await;
+    let unloaded = if let Some(mut existing) = guard.take() {
+        existing.terminate();
+        true
+    } else {
+        false
+    };
+    drop(guard);
+    if unloaded {
+        let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
+        let mut ls = state.load_state.write().await;
+        apply_unload(&mut ls, native_ready, Some("replica_unloaded"));
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "unloaded": unloaded,
+        "nodeId": state.node_id
+    }))
+}
+
 async fn worker_unload_handler(
     State(state): State<WorkerControlState>,
     payload: Option<Json<serde_json::Value>>,
@@ -646,6 +1209,12 @@ async fn worker_unload_handler(
         .as_ref()
         .and_then(|Json(v)| v.get("reason"))
         .and_then(|v| v.as_str());
+    {
+        let mut guard = state.replica_child.lock().await;
+        if let Some(mut existing) = guard.take() {
+            existing.terminate();
+        }
+    }
     let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
     let mut ls = state.load_state.write().await;
     apply_unload(&mut ls, native_ready, reason);
@@ -654,6 +1223,22 @@ async fn worker_unload_handler(
         "nodeId": state.node_id,
         "loadState": *ls
     }))
+}
+
+fn build_worker_control_router(state: WorkerControlState) -> Router {
+    Router::new()
+        .route("/worker/prepare", post(worker_prepare_handler))
+        .route("/worker/load", post(worker_load_handler))
+        .route("/worker/verify", post(worker_verify_handler))
+        .route("/worker/status", get(worker_status_handler))
+        .route("/worker/unload", post(worker_unload_handler))
+        .route("/worker/replica/load", post(worker_replica_load_handler))
+        .route(
+            "/worker/replica/unload",
+            post(worker_replica_unload_handler),
+        )
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, worker_control_auth))
 }
 
 fn local_ip_for_master(master_ip: &str) -> String {
@@ -815,6 +1400,17 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or_else(|| opts.rpc_port.saturating_add(2000));
+    let default_replica_port = std::env::var("SILICA_WORKER_REPLICA_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or_else(|| opts.rpc_port.saturating_add(1500));
+    let replica_child = Arc::new(tokio::sync::Mutex::new(None));
+    let replica_client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let safe_cap_state = Arc::new(RwLock::new(safe_cap_mb as f64));
     let native_rpc_state = Arc::new(AtomicBool::new(rpc_child.is_some()));
     let load_state = Arc::new(RwLock::new(WorkerLoadState {
@@ -826,23 +1422,20 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     }));
     let control_state = WorkerControlState {
         node_id: node_id.clone(),
+        advertise_ip: advertise_ip.clone(),
+        bind_host: opts.bind_host.clone(),
+        default_replica_port,
+        big_cores: hw.big_cores,
+        gpu_count: hw.local_gpus.len(),
         rpc_probe_addr: normalize_rpc_probe_addr(&opts.bind_host, opts.rpc_port),
         safe_cap_mb: safe_cap_state.clone(),
         native_rpc_ready: native_rpc_state.clone(),
         load_state: load_state.clone(),
+        replica_child: replica_child.clone(),
+        http_client: replica_client,
         api_token: api_token.clone(),
     };
-    let control_router = Router::new()
-        .route("/worker/prepare", post(worker_prepare_handler))
-        .route("/worker/load", post(worker_load_handler))
-        .route("/worker/verify", post(worker_verify_handler))
-        .route("/worker/status", get(worker_status_handler))
-        .route("/worker/unload", post(worker_unload_handler))
-        .with_state(control_state.clone())
-        .layer(middleware::from_fn_with_state(
-            control_state,
-            worker_control_auth,
-        ));
+    let control_router = build_worker_control_router(control_state);
     let bind_control_host = opts.bind_host.clone();
     let active_control_port =
         match tokio::net::TcpListener::bind((bind_control_host.as_str(), control_port)).await {
@@ -889,6 +1482,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     .json(&serde_json::json!({ "id": node_id }));
                 if let Some(ref token) = api_token { req = req.bearer_auth(token); }
                 let _ = req.send().await;
+                if let Some(mut rep) = replica_child.lock().await.take() { rep.terminate(); }
                 if let Some(mut c) = rpc_child.take() { let _ = c.kill(); let _ = c.wait(); }
                 break;
             }
@@ -899,6 +1493,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     .json(&serde_json::json!({ "id": node_id }));
                 if let Some(ref token) = api_token { req = req.bearer_auth(token); }
                 let _ = req.send().await;
+                if let Some(mut rep) = replica_child.lock().await.take() { rep.terminate(); }
                 if let Some(mut c) = rpc_child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -1177,5 +1772,120 @@ mod tests {
         assert_eq!(probe_addr, format!("127.0.0.1:{}", port));
         assert!(probe_local_rpc_socket(&probe_addr));
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn resolve_replica_model_resumes_range_and_verifies_sha256() {
+        use axum::http::HeaderMap;
+        use tokio::io::AsyncWriteExt;
+
+        let payload = b"GGUF-TEST-REPLICA-BLOB-PAYLOAD-0123456789ABCDEF".repeat(2048);
+        let expected_digest: String = crate::protocol::sha256_bytes(&payload)
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        let total = payload.len();
+        let shared_payload = std::sync::Arc::new(payload.clone());
+
+        let app = Router::new().route(
+            "/blob",
+            get({
+                let blob = shared_payload.clone();
+                move |headers: HeaderMap| {
+                    let data = blob.clone();
+                    async move {
+                        let range_hdr = headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        if let Some(r) =
+                            range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                        {
+                            let start = r
+                                .split('-')
+                                .next()
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if start < data.len() {
+                                return (
+                                    StatusCode::PARTIAL_CONTENT,
+                                    [(
+                                        header::CONTENT_RANGE,
+                                        format!(
+                                            "bytes {}-{}/{}",
+                                            start,
+                                            data.len() - 1,
+                                            data.len()
+                                        ),
+                                    )],
+                                    data[start..].to_vec(),
+                                )
+                                    .into_response();
+                            }
+                        }
+                        (StatusCode::OK, data.as_ref().clone()).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let uniq = format!(
+            "test_rep_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let cache_dir = replica_cache_dir();
+        let _ = tokio::fs::create_dir_all(&cache_dir).await;
+        let part_path = cache_dir.join(format!("{}.gguf.part", uniq));
+        let mut f = tokio::fs::File::create(&part_path).await.unwrap();
+        f.write_all(&payload[..512]).await.unwrap();
+        f.flush().await.unwrap();
+        drop(f);
+
+        let control_state = WorkerControlState {
+            node_id: "test-worker".to_string(),
+            advertise_ip: "127.0.0.1".to_string(),
+            bind_host: "127.0.0.1".to_string(),
+            default_replica_port: 51552,
+            big_cores: 4,
+            gpu_count: 1,
+            rpc_probe_addr: "127.0.0.1:50052".to_string(),
+            safe_cap_mb: Arc::new(RwLock::new(4096.0)),
+            native_rpc_ready: Arc::new(AtomicBool::new(true)),
+            load_state: Arc::new(RwLock::new(WorkerLoadState::default())),
+            replica_child: Arc::new(tokio::sync::Mutex::new(None)),
+            http_client: reqwest::Client::new(),
+            api_token: None,
+        };
+        let req = WorkerReplicaLoadRequest {
+            model_fingerprint: uniq.clone(),
+            model_id: "tiny.gguf".to_string(),
+            blob_url: Some(format!("http://127.0.0.1:{}/blob", port)),
+            local_model_path: None,
+            expected_sha256: Some(expected_digest),
+            context_length: Some(8192),
+            kv_cache_quant: Some("q8_0".to_string()),
+            kv_cache_quant_v: None,
+            flash_attn: Some(true),
+            batch_size: Some(512),
+            ubatch_size: Some(256),
+            threads: Some(4),
+            replica_port: None,
+        };
+        let final_path = resolve_replica_model_file(&control_state, &req)
+            .await
+            .expect("resumable download + SHA-256 verify must succeed");
+        let bytes = tokio::fs::read(&final_path).await.unwrap();
+        assert_eq!(bytes.len(), total);
+        assert_eq!(bytes, payload);
+        let _ = tokio::fs::remove_file(&final_path).await;
     }
 }

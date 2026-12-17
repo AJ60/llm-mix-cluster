@@ -881,6 +881,54 @@ fun SilicaCommandScreen(
                         )
                     }
 
+                    if (com.example.service.rpc.WorkerNetworkSelector.shouldSuggestUsbTetheringBoost(
+                            cfg.usbBridgeOnly,
+                            if (tel.workerState == com.example.service.WorkerRunState.RUNNING_USB) {
+                                "USB-C Tunnel"
+                            } else {
+                                tel.bindAddress
+                            }
+                        )
+                    ) {
+                        val ctx = androidx.compose.ui.platform.LocalContext.current
+                        Surface(
+                            color = cs.tertiaryContainer.copy(alpha = 0.45f),
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "USB Tethering Speed Boost",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = cs.onTertiaryContainer
+                                    )
+                                    Text(
+                                        text = "Enable USB NCM/RNDIS tethering for ~2-4x higher RPC link throughput than ADB (ADB stays ready as fallback).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.onTertiaryContainer.copy(alpha = 0.85f)
+                                    )
+                                }
+                                androidx.compose.material3.TextButton(onClick = {
+                                    val tetherIntent = android.content.Intent("android.settings.TETHER_SETTINGS")
+                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    val fallbackIntent = android.content.Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS)
+                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    runCatching { ctx.startActivity(tetherIntent) }
+                                        .onFailure { runCatching { ctx.startActivity(fallbackIntent) } }
+                                }) {
+                                    Text("Enable")
+                                }
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = masterUrlDraft,
                         onValueChange = { masterUrlDraft = it },

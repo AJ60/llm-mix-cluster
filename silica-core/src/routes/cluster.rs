@@ -692,3 +692,82 @@ pub async fn tuning_advice_handler(State(state): State<AppState>) -> impl IntoRe
     let cfg = state.load_config.read().await.clone();
     Json(serde_json::json!({ "ok": true, "advice": advice, "recommendedConfig": cfg }))
 }
+
+fn browser_workers_enabled() -> bool {
+    std::env::var("CLUSTER_ALLOW_BROWSER_WORKERS")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+pub async fn webgpu_worker_poll_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    if !browser_workers_enabled() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(
+                serde_json::json!({ "ok": false, "error": "browser/WebGPU workers are disabled" }),
+            ),
+        )
+            .into_response();
+    }
+    let node_id = payload
+        .get("nodeId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "nodeId is required" })),
+        )
+            .into_response();
+    }
+    match state.webgpu_queue.poll_next().await {
+        Some(task) => Json(serde_json::json!({ "ok": true, "task": task })).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+pub async fn webgpu_worker_result_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    if !browser_workers_enabled() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(
+                serde_json::json!({ "ok": false, "error": "browser/WebGPU workers are disabled" }),
+            ),
+        )
+            .into_response();
+    }
+    let task_id = payload
+        .get("taskId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if task_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "taskId is required" })),
+        )
+            .into_response();
+    }
+    let result = if let Some(err) = payload
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        Err(err.to_string())
+    } else {
+        Ok(payload
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    };
+    let resolved = state.webgpu_queue.complete(task_id, result).await;
+    Json(serde_json::json!({ "ok": true, "resolved": resolved })).into_response()
+}

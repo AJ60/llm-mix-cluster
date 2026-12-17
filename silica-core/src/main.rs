@@ -181,6 +181,10 @@ async fn main() {
         engine: Arc::new(EngineSupervisor::new()),
         upstream_pool: UpstreamPool::default(),
         registered_replicas: Arc::new(RwLock::new(Vec::new())),
+        auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
+        indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        webgpu_queue: WebGpuTaskQueue::default(),
         history: Arc::new(RwLock::new(history_store)),
         last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
         chat_sessions: Arc::new(RwLock::new(chat_session_store)),
@@ -347,7 +351,13 @@ async fn main() {
             "/api/cluster/workers/:id/status",
             get(worker_status_handler),
         )
+        .route("/api/worker/webgpu/poll", post(webgpu_worker_poll_handler))
+        .route(
+            "/api/worker/webgpu/result",
+            post(webgpu_worker_result_handler),
+        )
         .route("/api/models/inspect", post(inspect_gguf_handler))
+        .route("/api/models/:fingerprint/blob", get(model_blob_handler))
         .route("/api/engine/reload", post(reload_model_handler))
         .route("/api/engine/jobs/:id", get(reload_job_handler))
         .route(
@@ -493,6 +503,10 @@ mod tests {
             engine: Arc::new(EngineSupervisor::new()),
             upstream_pool: UpstreamPool::default(),
             registered_replicas: Arc::new(RwLock::new(Vec::new())),
+            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
+            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            webgpu_queue: WebGpuTaskQueue::default(),
             history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
             last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
             chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
@@ -866,6 +880,10 @@ mod tests {
             engine: Arc::new(EngineSupervisor::new()),
             upstream_pool: UpstreamPool::default(),
             registered_replicas: Arc::new(RwLock::new(Vec::new())),
+            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
+            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            webgpu_queue: WebGpuTaskQueue::default(),
             history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
             last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
             chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
@@ -942,6 +960,73 @@ mod tests {
         for entry in snap {
             assert_eq!(entry["activeTurns"], 0);
         }
+
+        // Prefill-aware routing: heavy/vision prompts prefer master-host; WebGpuTaskQueue completes tasks.
+        state
+            .upstream_pool
+            .sync_backends(vec![
+                (
+                    "http://127.0.0.1:18080".to_string(),
+                    "master-host".to_string(),
+                    25.0,
+                ),
+                (
+                    "http://127.0.0.1:18081".to_string(),
+                    "replica-1".to_string(),
+                    28.0,
+                ),
+            ])
+            .await;
+        state
+            .upstream_pool
+            .update_ema_split("http://127.0.0.1:18080", 25.0, Some(600.0))
+            .await;
+        let heavy_req = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } },
+                    { "type": "text", "text": "describe this" }
+                ]
+            }]
+        });
+        let heavy_profile = classify_chat_request(&heavy_req);
+        assert!(heavy_profile.is_heavy_prefill());
+        let (chosen_heavy, heavy_guard) = state
+            .upstream_pool
+            .select_backend_for_request(&[], Some(&heavy_profile))
+            .await
+            .unwrap();
+        assert_eq!(chosen_heavy.node_id, "master-host");
+        let short_profile = classify_chat_request(&serde_json::json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        let (chosen_short, short_guard) = state
+            .upstream_pool
+            .select_backend_for_request(&[], Some(&short_profile))
+            .await
+            .unwrap();
+        assert_eq!(chosen_short.node_id, "replica-1");
+        drop(short_guard);
+        drop(heavy_guard);
+
+        let q = state.webgpu_queue.clone();
+        let dispatch_fut = tokio::spawn(async move {
+            q.dispatch(
+                serde_json::json!({ "prompt": "hi" }),
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let polled = state.webgpu_queue.poll_next().await.expect("task queued");
+        assert!(
+            state
+                .webgpu_queue
+                .complete(&polled.task_id, Ok("webgpu-ok".to_string()))
+                .await
+        );
+        assert_eq!(dispatch_fut.await.unwrap().unwrap(), "webgpu-ok");
     }
 
     #[tokio::test]
@@ -1001,6 +1086,10 @@ mod tests {
             engine: Arc::new(EngineSupervisor::new()),
             upstream_pool: UpstreamPool::default(),
             registered_replicas: Arc::new(RwLock::new(Vec::new())),
+            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
+            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            webgpu_queue: WebGpuTaskQueue::default(),
             history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
             last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
             chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),

@@ -127,22 +127,34 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Pure RFC 6234 SHA-256 digest (zero external crates).
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+/// Incremental RFC 6234 SHA-256 hasher (zero external crates).
+pub struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    for block in padded.chunks_exact(64) {
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
         for (i, slot) in w.iter_mut().take(16).enumerate() {
             *slot = u32::from_be_bytes([
@@ -160,7 +172,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for (i, &k) in SHA256_K.iter().enumerate() {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -192,11 +204,79 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let mut out = [0u8; 32];
-    for (idx, word) in h.iter().enumerate() {
-        out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        for block in data.chunks_exact(64) {
+            Self::compress_block(&mut self.h, block);
+        }
+        let rem = data.len() % 64;
+        if rem > 0 {
+            let tail = &data[data.len() - rem..];
+            self.buf[..rem].copy_from_slice(tail);
+            self.buf_len = rem;
+        }
     }
-    out
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress_block(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.h, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (idx, word) in self.h.iter().enumerate() {
+            out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Pure RFC 6234 SHA-256 digest (zero external crates).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Streaming lowercase SHA-256 hex digest over any file in constant memory.
+pub fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {} failed: {}", path.display(), e))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {} failed: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
 /// Pure RFC 2104 HMAC-SHA256 authenticator.

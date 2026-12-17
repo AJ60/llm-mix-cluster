@@ -42,6 +42,9 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <sys/auxv.h>
+#endif
 #endif
 
 #if defined(__ANDROID__) && defined(__has_include)
@@ -1574,6 +1577,118 @@ inline bool is_loopback_bind_host(const std::string& host) {
     return host.empty() || host == "127.0.0.1" || host == "localhost" || host == "::1";
 }
 
+inline bool features_line_has_arm_sme(const std::string& cpuinfo_text) {
+    std::istringstream lines(cpuinfo_text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::string lower = to_lower_ascii(line);
+        if (lower.find("features") == std::string::npos) {
+            continue;
+        }
+        std::string token;
+        for (char c : lower) {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+                token.push_back(c);
+            } else if (!token.empty()) {
+                if (token == "sme" || token == "sme2") {
+                    return true;
+                }
+                token.clear();
+            }
+        }
+        if (token == "sme" || token == "sme2") {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool has_arm_sme_support() {
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    constexpr unsigned long kHwcap2Sme = (1UL << 23);
+    constexpr unsigned long kHwcap2Sme2 = (1UL << 27);
+    const unsigned long hwcap2 = ::getauxval(AT_HWCAP2);
+    if ((hwcap2 & (kHwcap2Sme | kHwcap2Sme2)) != 0UL) {
+        return true;
+    }
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    if (cpuinfo.is_open()) {
+        std::ostringstream ss;
+        ss << cpuinfo.rdbuf();
+        if (features_line_has_arm_sme(ss.str())) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+inline bool is_adreno_opencl_renderer(const std::string& device_name) {
+    const std::string lower = to_lower_ascii(device_name);
+    return lower.find("adreno") != std::string::npos ||
+           lower.find("qualcomm") != std::string::npos;
+}
+
+inline bool probe_opencl_adreno_device(std::string* out_device_name = nullptr) {
+#if defined(__linux__) || defined(__ANDROID__)
+    static const char* kCandidates[] = {
+        "/vendor/lib64/libOpenCL.so",
+        "/system/vendor/lib64/libOpenCL.so",
+        "libOpenCL.so",
+    };
+    void* handle = nullptr;
+    for (const char* path : kCandidates) {
+        handle = ::dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+        if (handle != nullptr) {
+            break;
+        }
+    }
+    if (handle == nullptr) {
+        return false;
+    }
+    using ClGetPlatformsFn = int (*)(uint32_t, void**, uint32_t*);
+    using ClGetDevicesFn = int (*)(void*, uint64_t, uint32_t, void**, uint32_t*);
+    using ClGetDeviceInfoFn = int (*)(void*, uint32_t, size_t, void*, size_t*);
+    auto get_platforms = reinterpret_cast<ClGetPlatformsFn>(::dlsym(handle, "clGetPlatformIDs"));
+    auto get_devices = reinterpret_cast<ClGetDevicesFn>(::dlsym(handle, "clGetDeviceIDs"));
+    auto get_dev_info = reinterpret_cast<ClGetDeviceInfoFn>(::dlsym(handle, "clGetDeviceInfo"));
+    bool found = false;
+    if (get_platforms != nullptr && get_devices != nullptr && get_dev_info != nullptr) {
+        void* platforms[8] = {};
+        uint32_t n_platforms = 0;
+        if (get_platforms(8, platforms, &n_platforms) == 0 && n_platforms > 0) {
+            for (uint32_t p = 0; p < std::min(n_platforms, 8U) && !found; ++p) {
+                void* devices[8] = {};
+                uint32_t n_devices = 0;
+                constexpr uint64_t kClDeviceTypeGpu = (1ULL << 2);
+                constexpr uint32_t kClDeviceName = 0x102BU;
+                if (get_devices(platforms[p], kClDeviceTypeGpu, 8, devices, &n_devices) == 0 && n_devices > 0) {
+                    for (uint32_t d = 0; d < std::min(n_devices, 8U); ++d) {
+                        char name_buf[256] = {};
+                        size_t ret_sz = 0;
+                        if (get_dev_info(devices[d], kClDeviceName, sizeof(name_buf) - 1, name_buf, &ret_sz) == 0) {
+                            const std::string name(name_buf);
+                            if (is_adreno_opencl_renderer(name)) {
+                                found = true;
+                                if (out_device_name != nullptr) {
+                                    *out_device_name = name;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ::dlclose(handle);
+    return found;
+#else
+    (void)out_device_name;
+    return false;
+#endif
+}
+
 #if defined(SILICA_WITH_GGML)
 #if defined(__linux__) || defined(__ANDROID__)
 inline int pick_ephemeral_loopback_port() {
@@ -1594,14 +1709,27 @@ inline int pick_ephemeral_loopback_port() {
     return port;
 }
 
+inline void tune_rpc_tcp_socket(int fd) {
+    if (fd < 0) return;
+    int nodelay = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    int sock_buf = 1024 * 1024;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof(sock_buf));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
+#ifdef TCP_QUICKACK
+    int quickack = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickack, sizeof(quickack));
+#endif
+}
+
 inline void relay_socket_one_way(int src_fd, int dst_fd) {
-    char buf[16384];
+    std::vector<char> buf(262144);
     while (true) {
-        const ssize_t n = ::recv(src_fd, buf, sizeof(buf), 0);
+        const ssize_t n = ::recv(src_fd, buf.data(), buf.size(), 0);
         if (n <= 0) break;
         size_t sent = 0;
         while (sent < static_cast<size_t>(n)) {
-            const ssize_t w = ::send(dst_fd, buf + sent, static_cast<size_t>(n) - sent, MSG_NOSIGNAL);
+            const ssize_t w = ::send(dst_fd, buf.data() + sent, static_cast<size_t>(n) - sent, MSG_NOSIGNAL);
             if (w <= 0) return;
             sent += static_cast<size_t>(w);
         }
@@ -1652,14 +1780,13 @@ inline bool start_peer_acl_proxy(
                 continue;
             }
             std::thread([client_fd, backend_loopback_port]() {
-                int nodelay = 1;
-                ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                tune_rpc_tcp_socket(client_fd);
                 const int up_fd = ::socket(AF_INET, SOCK_STREAM, 0);
                 if (up_fd < 0) {
                     ::close(client_fd);
                     return;
                 }
-                ::setsockopt(up_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                tune_rpc_tcp_socket(up_fd);
                 sockaddr_in up_addr{};
                 up_addr.sin_family = AF_INET;
                 up_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -1740,6 +1867,23 @@ inline void apply_cpu_affinity_csv(const std::string& csv) {
 
 #if defined(SILICA_WITH_GGML)
 inline ggml_backend_reg_t load_best_android_cpu_backend(const std::string& lib_dir) {
+    if (lib_dir.empty()) {
+        return nullptr;
+    }
+    // Load ARMv9.2 SME variant ONLY on hardware reporting SME/SME2, never blindly loading
+    // android_armv9.0_1 (SVE2 prefill regression on 128-bit VL cores).
+    if (has_arm_sme_support()) {
+        const std::string sme_path = lib_dir + "/libggml-cpu-android_armv9.2_1.so";
+#if defined(__linux__) || defined(__ANDROID__)
+        if (::access(sme_path.c_str(), R_OK) == 0) {
+            ggml_backend_reg_t reg = ggml_backend_load(sme_path.c_str());
+            if (reg != nullptr) {
+                std::cout << "ggml_cpu_variant=libggml-cpu-android_armv9.2_1.so" << std::endl;
+                return reg;
+            }
+        }
+#endif
+    }
     // Explicit preference order skips android_armv9.0_1 (SVE2 prefill regression on 128-bit VL cores).
     static const char* kCpuOrder[] = {
         "libggml-cpu-android_armv8.6_1.so",
@@ -1870,6 +2014,7 @@ inline bool start_ggml_rpc_server(
     // advertises Vulkan/VRAM on.
     ggml_backend_dev_t device = nullptr;
     bool gpu_device = false;
+    bool opencl_device = false;
     if (gpu_backend_enabled) {
         device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         if (device == nullptr) {
@@ -1880,6 +2025,31 @@ inline bool start_ggml_rpc_server(
         }
         gpu_device = device != nullptr;
     }
+#if defined(SILICA_WITH_OPENCL)
+    if (device == nullptr && !backend_dir.empty()) {
+        const char* env_ocl = std::getenv("SILICA_ENABLE_OPENCL");
+        const bool allow_opencl = (env_ocl == nullptr || std::string(env_ocl) != "0");
+        std::string ocl_name;
+        if (allow_opencl && probe_opencl_adreno_device(&ocl_name)) {
+            const std::string ocl_so = backend_dir + "/libggml-opencl.so";
+#if defined(__linux__) || defined(__ANDROID__)
+            if (::access(ocl_so.c_str(), R_OK) == 0 && ggml_backend_load(ocl_so.c_str()) != nullptr) {
+#else
+            if (ggml_backend_load(ocl_so.c_str()) != nullptr) {
+#endif
+                device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                if (device == nullptr) {
+                    device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+                }
+                if (device != nullptr) {
+                    gpu_device = true;
+                    opencl_device = true;
+                    std::cout << "ggml_rpc_opencl_device=" << ocl_name << std::endl;
+                }
+            }
+        }
+    }
+#endif
     if (device == nullptr) {
         device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     }
@@ -1889,7 +2059,7 @@ inline bool start_ggml_rpc_server(
         std::cout << "ggml_rpc_device_type=none" << std::endl;
         return false;
     }
-    std::cout << "ggml_rpc_device_type=" << (gpu_device ? "GPU" : "CPU") << std::endl;
+    std::cout << "ggml_rpc_device_type=" << (opencl_device ? "GPU_OPENCL" : (gpu_device ? "GPU" : "CPU")) << std::endl;
     std::thread([start_server_fn, endpoint, cache_dir, worker_threads, device]() {
         // Lambda captures are const, but ggml takes a mutable dev handle.
         ggml_backend_dev_t served = device;

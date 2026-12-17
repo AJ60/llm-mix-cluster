@@ -20,6 +20,7 @@ use std::time::Duration;
 pub async fn record_live_chat_ema_observation(
     state: AppState,
     observed_tps: f64,
+    observed_prompt_tps: Option<f64>,
     observed_ttft_ms: f64,
 ) {
     let Some(card) = state.active_card.read().await.clone() else {
@@ -58,6 +59,7 @@ pub async fn record_live_chat_ema_observation(
     let obs = RunObservation {
         profile_key,
         observed_tok_per_sec: observed_tps,
+        observed_prompt_tok_per_sec: observed_prompt_tps,
         observed_ttft_ms,
         peak_vram_mb: (hw.vram_total_mb - hw.vram_free_mb).max(0.0),
         observed_link_bandwidth_mbps: None,
@@ -180,10 +182,52 @@ pub async fn chat_completions_handler(
     if state.upstream_pool.is_empty().await {
         sync_upstream_pool_from_state(&state).await;
     }
-    let Some((first_backend, first_replica_guard)) = state.upstream_pool.select_backend(&[]).await
+    let req_profile = classify_chat_request(&payload);
+    let is_stream = payload
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let Some((first_backend, first_replica_guard)) = state
+        .upstream_pool
+        .select_backend_for_request(&[], Some(&req_profile))
+        .await
     else {
         let status = state.engine.status().await;
         if status.upstream_url.is_none() {
+            let allow_browser = std::env::var("CLUSTER_ALLOW_BROWSER_WORKERS")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            if !is_stream && allow_browser {
+                let has_browser_worker =
+                    state
+                        .registry
+                        .active_verified_workers()
+                        .await
+                        .iter()
+                        .any(|w| {
+                            w.os == crate::planner::NodeOs::WebGPU
+                                || w.label.to_ascii_lowercase().contains("webgpu")
+                        });
+                if has_browser_worker {
+                    if let Ok(content) = state
+                        .webgpu_queue
+                        .dispatch(payload.clone(), Duration::from_secs(30))
+                        .await
+                    {
+                        return Json(serde_json::json!({
+                            "id": "chatcmpl-webgpu",
+                            "object": "chat.completion",
+                            "model": "webgpu-replica",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": content },
+                                "finish_reason": "stop"
+                            }]
+                        }))
+                        .into_response();
+                    }
+                }
+            }
             let is_loading = state.reload_active_job.read().await.is_some();
             let (code, message, recovery) = if is_loading {
                 (
@@ -223,11 +267,6 @@ pub async fn chat_completions_handler(
             .into_response();
     };
 
-    let is_stream = payload
-        .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
     if !is_stream {
         let Some(_turn_guard) = state.engine.turns.try_acquire() else {
             return (
@@ -263,7 +302,10 @@ pub async fn chat_completions_handler(
                             .await;
                         if let Some((next_backend, next_guard)) = state
                             .upstream_pool
-                            .select_backend(&[active_backend.url.clone()])
+                            .select_backend_for_request(
+                                &[active_backend.url.clone()],
+                                Some(&req_profile),
+                            )
                             .await
                         {
                             active_backend = next_backend;
@@ -303,15 +345,25 @@ pub async fn chat_completions_handler(
                                         (pred_n as f64) * 1000.0 / (wall_ms - ttft_ms).max(50.0)
                                     })
                                     .clamp(0.05, 500.0);
+                                let obs_prompt_tps = parsed
+                                    .get("timings")
+                                    .and_then(|t| t.get("prompt_per_second"))
+                                    .and_then(|x| x.as_f64())
+                                    .filter(|x| x.is_finite() && *x > 0.0);
                                 let st_clone = state.clone();
                                 let backend_url = active_backend.url.clone();
                                 tokio::spawn(async move {
                                     st_clone
                                         .upstream_pool
-                                        .update_ema(&backend_url, obs_tps)
+                                        .update_ema_split(&backend_url, obs_tps, obs_prompt_tps)
                                         .await;
-                                    record_live_chat_ema_observation(st_clone, obs_tps, ttft_ms)
-                                        .await;
+                                    record_live_chat_ema_observation(
+                                        st_clone,
+                                        obs_tps,
+                                        obs_prompt_tps,
+                                        ttft_ms,
+                                    )
+                                    .await;
                                 });
                             }
                         }
@@ -327,7 +379,10 @@ pub async fn chat_completions_handler(
                             .await;
                         if let Some((next_backend, next_guard)) = state
                             .upstream_pool
-                            .select_backend(&[active_backend.url.clone()])
+                            .select_backend_for_request(
+                                &[active_backend.url.clone()],
+                                Some(&req_profile),
+                            )
                             .await
                         {
                             active_backend = next_backend;
@@ -365,6 +420,7 @@ pub async fn chat_completions_handler(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
     let turns = state.engine.turns.clone();
     let feedback_state = state.clone();
+    let req_profile_stream = req_profile.clone();
     tokio::spawn(async move {
         let Some(_active_turn) = turns.try_acquire() else {
             let _ = tx
@@ -415,8 +471,10 @@ pub async fn chat_completions_handler(
                             .mark_unhealthy(&selected_backend.url)
                             .await;
                         excluded.push(selected_backend.url.clone());
-                        if let Some((next_b, next_g)) =
-                            feedback_state.upstream_pool.select_backend(&excluded).await
+                        if let Some((next_b, next_g)) = feedback_state
+                            .upstream_pool
+                            .select_backend_for_request(&excluded, Some(&req_profile_stream))
+                            .await
                         {
                             selected_backend = next_b;
                             _selected_guard = next_g;
@@ -433,8 +491,10 @@ pub async fn chat_completions_handler(
                             .mark_unhealthy(&selected_backend.url)
                             .await;
                         excluded.push(selected_backend.url.clone());
-                        if let Some((next_b, next_g)) =
-                            feedback_state.upstream_pool.select_backend(&excluded).await
+                        if let Some((next_b, next_g)) = feedback_state
+                            .upstream_pool
+                            .select_backend_for_request(&excluded, Some(&req_profile_stream))
+                            .await
                         {
                             selected_backend = next_b;
                             _selected_guard = next_g;
@@ -468,6 +528,7 @@ pub async fn chat_completions_handler(
         let mut first_token_ms: Option<f64> = None;
         let mut observed_gen_tokens: u32 = 0;
         let mut observed_tps: Option<f64> = None;
+        let mut observed_prompt_tps: Option<f64> = None;
         let mut observed_ttft_ms: Option<f64> = None;
         let mut sse_line_buf = String::new();
         let mut aborted = false;
@@ -565,6 +626,13 @@ pub async fn chat_completions_handler(
                                         {
                                             observed_ttft_ms = Some(pms);
                                         }
+                                        if let Some(prps) = timings
+                                            .get("prompt_per_second")
+                                            .and_then(|x| x.as_f64())
+                                            .filter(|x| x.is_finite() && *x > 0.0)
+                                        {
+                                            observed_prompt_tps = Some(prps);
+                                        }
                                     }
                                 }
                             }
@@ -612,9 +680,15 @@ pub async fn chat_completions_handler(
             tokio::spawn(async move {
                 feedback_state
                     .upstream_pool
-                    .update_ema(&selected_url, final_tps)
+                    .update_ema_split(&selected_url, final_tps, observed_prompt_tps)
                     .await;
-                record_live_chat_ema_observation(feedback_state, final_tps, ttft_ms).await;
+                record_live_chat_ema_observation(
+                    feedback_state,
+                    final_tps,
+                    observed_prompt_tps,
+                    ttft_ms,
+                )
+                .await;
             });
         }
     });

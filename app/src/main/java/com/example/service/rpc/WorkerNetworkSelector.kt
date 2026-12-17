@@ -52,6 +52,32 @@ object WorkerNetworkSelector {
         return anyNonLoopback?.let { it.ipv4 to "Wi-Fi LAN" }
     }
 
+    fun hasActiveUsbTetheringInterface(): Boolean = runCatching {
+        val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+        while (ifaces != null && ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            val name = (nif.name ?: "").lowercase()
+            val up = runCatching { nif.isUp }.getOrDefault(false)
+            if (up && (name.startsWith("ncm") || name.startsWith("rndis") || name.startsWith("usb"))) {
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    if (addrs.nextElement() is java.net.Inet4Address) {
+                        return@runCatching true
+                    }
+                }
+            }
+        }
+        false
+    }.getOrDefault(false)
+
+    fun shouldSuggestUsbTetheringBoost(usbBridgeOnly: Boolean, linkType: String): Boolean {
+        val lower = linkType.lowercase()
+        val alreadyTethered = lower.contains("rndis") || lower.contains("ncm") || lower.contains("ethernet")
+        return (usbBridgeOnly || lower.contains("usb-c tunnel")) &&
+            !alreadyTethered &&
+            !hasActiveUsbTetheringInterface()
+    }
+
     fun detectLocalLanIpv4(targetHost: String = "192.168.1.1"): String {
         return runCatching {
             java.net.DatagramSocket().use { sock ->

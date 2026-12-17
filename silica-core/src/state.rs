@@ -32,6 +32,7 @@ pub struct UpstreamBackend {
     pub node_id: String,
     pub active_turns: Arc<AtomicUsize>,
     pub ema_tok_per_sec: Arc<AtomicU64>,
+    pub prompt_ema_tok_per_sec: Arc<AtomicU64>,
     pub healthy: Arc<AtomicBool>,
 }
 
@@ -42,11 +43,17 @@ impl UpstreamBackend {
         } else {
             10.0
         };
+        let initial_prompt = if node_id == "master-host" {
+            (clamped_tps * 4.0).max(40.0)
+        } else {
+            (clamped_tps * 2.0).max(15.0)
+        };
         Self {
             url,
             node_id,
             active_turns: Arc::new(AtomicUsize::new(0)),
             ema_tok_per_sec: Arc::new(AtomicU64::new(clamped_tps.to_bits())),
+            prompt_ema_tok_per_sec: Arc::new(AtomicU64::new(initial_prompt.to_bits())),
             healthy: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -60,15 +67,70 @@ impl UpstreamBackend {
         }
     }
 
-    pub fn update_ema(&self, observed_tps: f64) {
-        if !observed_tps.is_finite() || observed_tps <= 0.0 {
-            return;
+    pub fn prompt_ema_tps(&self) -> f64 {
+        let val = f64::from_bits(self.prompt_ema_tok_per_sec.load(Ordering::Acquire));
+        if val.is_finite() && val > 0.0 {
+            val
+        } else {
+            self.ema_tps()
         }
-        let prev = self.ema_tps();
-        let next = (0.3 * observed_tps + 0.7 * prev).clamp(0.25, 500.0);
-        self.ema_tok_per_sec
-            .store(next.to_bits(), Ordering::Release);
     }
+
+    pub fn update_ema_split(&self, decode_tps: f64, prompt_tps: Option<f64>) {
+        if decode_tps.is_finite() && decode_tps > 0.0 {
+            let prev = self.ema_tps();
+            let next = (0.3 * decode_tps + 0.7 * prev).clamp(0.25, 500.0);
+            self.ema_tok_per_sec
+                .store(next.to_bits(), Ordering::Release);
+        }
+        if let Some(pps) = prompt_tps.filter(|v| v.is_finite() && *v > 0.0) {
+            let prev = self.prompt_ema_tps();
+            let next = (0.3 * pps + 0.7 * prev).clamp(0.5, 10_000.0);
+            self.prompt_ema_tok_per_sec
+                .store(next.to_bits(), Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestProfile {
+    pub estimated_prompt_chars: usize,
+    pub has_vision: bool,
+}
+
+impl RequestProfile {
+    pub fn is_heavy_prefill(&self) -> bool {
+        self.has_vision || self.estimated_prompt_chars >= 6000
+    }
+}
+
+pub fn classify_chat_request(payload: &serde_json::Value) -> RequestProfile {
+    let mut profile = RequestProfile::default();
+    if let Some(messages) = payload.get("messages").and_then(|v| v.as_array()) {
+        for msg in messages {
+            match msg.get("content") {
+                Some(serde_json::Value::String(s)) => {
+                    profile.estimated_prompt_chars =
+                        profile.estimated_prompt_chars.saturating_add(s.len());
+                }
+                Some(serde_json::Value::Array(parts)) => {
+                    for part in parts {
+                        if part.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                            || part.get("image_url").is_some()
+                        {
+                            profile.has_vision = true;
+                        }
+                        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                            profile.estimated_prompt_chars =
+                                profile.estimated_prompt_chars.saturating_add(text.len());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    profile
 }
 
 pub struct ReplicaTurnGuard {
@@ -113,11 +175,20 @@ impl UpstreamPool {
         self.backends.read().await.is_empty()
     }
 
-    pub async fn select_backend(
+    pub async fn select_backend_for_request(
         &self,
         exclude_urls: &[String],
+        profile: Option<&RequestProfile>,
     ) -> Option<(UpstreamBackend, ReplicaTurnGuard)> {
         let guard = self.backends.read().await;
+        let heavy_prefill = profile.is_some_and(RequestProfile::is_heavy_prefill);
+        let any_idle_replica = guard.iter().any(|b| {
+            b.healthy.load(Ordering::Acquire)
+                && !exclude_urls
+                    .iter()
+                    .any(|u| u.trim_end_matches('/') == b.url)
+                && b.active_turns.load(Ordering::Acquire) == 0
+        });
         let mut best_idx: Option<usize> = None;
         let mut best_score = f64::INFINITY;
         for (idx, backend) in guard.iter().enumerate() {
@@ -131,7 +202,24 @@ impl UpstreamPool {
                 continue;
             }
             let turns = backend.active_turns.load(Ordering::Acquire) as f64;
-            let score = (turns + 1.0) / backend.ema_tps().max(0.5);
+            let eff_tps = if heavy_prefill {
+                backend.prompt_ema_tps().max(backend.ema_tps()).max(0.5)
+            } else {
+                backend.ema_tps().max(0.5)
+            };
+            let mut score = (turns + 1.0) / eff_tps;
+            if heavy_prefill && backend.node_id == "master-host" {
+                if turns < 2.0 || !any_idle_replica {
+                    score *= 0.35;
+                }
+            } else if profile.is_some()
+                && !heavy_prefill
+                && backend.node_id != "master-host"
+                && turns == 0.0
+            {
+                // Keep Master GPU slightly freer for heavy prefills when idle replicas exist.
+                score *= 0.90;
+            }
             if score < best_score {
                 best_score = score;
                 best_idx = Some(idx);
@@ -155,12 +243,12 @@ impl UpstreamPool {
         }
     }
 
-    pub async fn update_ema(&self, url: &str, observed_tps: f64) {
+    pub async fn update_ema_split(&self, url: &str, decode_tps: f64, prompt_tps: Option<f64>) {
         let target = url.trim_end_matches('/');
         let guard = self.backends.read().await;
         for backend in guard.iter() {
             if backend.url == target {
-                backend.update_ema(observed_tps);
+                backend.update_ema_split(decode_tps, prompt_tps);
                 backend.healthy.store(true, Ordering::Release);
             }
         }
@@ -176,10 +264,96 @@ impl UpstreamPool {
                     "nodeId": b.node_id,
                     "activeTurns": b.active_turns.load(Ordering::Acquire),
                     "emaTokPerSec": round2(b.ema_tps()),
+                    "promptEmaTokPerSec": round2(b.prompt_ema_tps()),
                     "healthy": b.healthy.load(Ordering::Acquire),
                 })
             })
             .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoDeployedReplica {
+    pub node_id: String,
+    pub ip: String,
+    pub control_port: u16,
+    pub replica_url: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebGpuQueuedTask {
+    pub task_id: String,
+    pub payload: serde_json::Value,
+    #[serde(skip_serializing)]
+    pub created_at: std::time::Instant,
+}
+
+type WebGpuReplyTx = tokio::sync::oneshot::Sender<Result<String, String>>;
+type WebGpuPendingQueue =
+    Arc<tokio::sync::Mutex<std::collections::VecDeque<(WebGpuQueuedTask, WebGpuReplyTx)>>>;
+type WebGpuInflightMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, WebGpuReplyTx>>>;
+
+#[derive(Clone, Default)]
+pub struct WebGpuTaskQueue {
+    pending: WebGpuPendingQueue,
+    inflight: WebGpuInflightMap,
+    next_id: Arc<AtomicU64>,
+}
+
+impl WebGpuTaskQueue {
+    pub async fn dispatch(
+        &self,
+        payload: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let id_num = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let task_id = format!("wgpu-{}", id_num);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut q = self.pending.lock().await;
+            if q.len() >= 32 {
+                return Err("WebGPU task queue full".to_string());
+            }
+            q.push_back((
+                WebGpuQueuedTask {
+                    task_id: task_id.clone(),
+                    payload,
+                    created_at: std::time::Instant::now(),
+                },
+                tx,
+            ));
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("WebGPU worker channel dropped".to_string()),
+            Err(_) => {
+                self.inflight.lock().await.remove(&task_id);
+                Err("WebGPU worker task timed out".to_string())
+            }
+        }
+    }
+
+    pub async fn poll_next(&self) -> Option<WebGpuQueuedTask> {
+        let mut q = self.pending.lock().await;
+        while let Some((task, tx)) = q.pop_front() {
+            if task.created_at.elapsed() > Duration::from_secs(30) {
+                let _ = tx.send(Err("WebGPU task expired before pickup".to_string()));
+                continue;
+            }
+            self.inflight.lock().await.insert(task.task_id.clone(), tx);
+            return Some(task);
+        }
+        None
+    }
+
+    pub async fn complete(&self, task_id: &str, result: Result<String, String>) -> bool {
+        if let Some(tx) = self.inflight.lock().await.remove(task_id) {
+            let _ = tx.send(result);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -189,6 +363,10 @@ pub struct AppState {
     pub engine: Arc<EngineSupervisor>,
     pub upstream_pool: UpstreamPool,
     pub registered_replicas: Arc<RwLock<Vec<(String, String, f64)>>>,
+    pub auto_deployed_replicas: Arc<RwLock<Vec<AutoDeployedReplica>>>,
+    pub indexed_model_blobs: Arc<RwLock<std::collections::HashMap<String, std::path::PathBuf>>>,
+    pub blob_sha256_cache: Arc<RwLock<std::collections::HashMap<String, (u64, String)>>>,
+    pub webgpu_queue: WebGpuTaskQueue,
     pub history: Arc<RwLock<ClusterHistoryStore>>,
     pub last_history_save_epoch_s: Arc<AtomicU64>,
     pub chat_sessions: Arc<RwLock<ChatSessionStore>>,
@@ -345,6 +523,9 @@ pub fn canonical_load_config_key(key: &str) -> &str {
         "moe_cache_mib" => "moeCacheMib",
         "moe_cache_cpu_share" => "moeCacheCpuShare",
         "threads_batch" => "threadsBatch",
+        "spec_stack_ngram_mod" => "specStackNgramMod",
+        "spec_draft_p_min" => "specDraftPMin",
+        "kv_cache_quant_v" => "kvCacheQuantV",
         "mmproj_path" => "mmprojPath",
         "binary_path" => "binaryPath",
         "windows_accelerator" => "windowsAccelerator",
@@ -392,9 +573,13 @@ pub async fn sync_upstream_pool_from_state(state: &AppState) {
     let status = state.engine.status().await;
     let failover = state.failover_url.read().await.clone();
     let replicas = state.registered_replicas.read().await.clone();
+    let auto_replicas = state.auto_deployed_replicas.read().await.clone();
     let mut entries: Vec<(String, String, f64)> = Vec::new();
     if let Some(url) = status.upstream_url {
         entries.push((url, "master-host".to_string(), 15.0));
+    }
+    for rep in auto_replicas {
+        entries.push((rep.replica_url, rep.node_id, 10.0));
     }
     for rep in replicas {
         entries.push(rep);
@@ -482,6 +667,11 @@ pub fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
         "masterPinnedOverheadMb": card.master_pinned_overhead_mb,
         "lazyEngramMb": card.lazy_engram_mb,
         "lazyEngramExternal": card.lazy_engram_external,
+        "suggestedDrafts": gguf::find_suggested_draft_paths(
+            PathBuf::from(&card.path).as_path(),
+            &card.vocab_hash,
+            card.vocab_size,
+        ),
         "perLayerProfiles": per_layer_profiles,
     })
 }

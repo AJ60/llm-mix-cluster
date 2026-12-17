@@ -279,7 +279,7 @@ fn file_type_to_quant_label(ft: u32) -> &'static str {
     }
 }
 
-fn kv_bytes_per_elem(kv_quant: &str) -> f64 {
+pub(crate) fn kv_bytes_per_elem(kv_quant: &str) -> f64 {
     match kv_quant.to_ascii_lowercase().as_str() {
         "q4_0" | "q4_1" => 0.5625,
         "q8_0" => 1.0625,
@@ -519,6 +519,60 @@ impl TensorAccumulator {
         }
         parsed_tensors
     }
+}
+
+/// Scans `path.parent()` for compact (`20 MB ..= 2500 MB`) sibling GGUF files sharing the exact
+/// `(vocab_hash, vocab_size)` so users can pick a compatible local draft model in 1 click.
+pub fn find_suggested_draft_paths(
+    model_path: &Path,
+    vocab_hash: &str,
+    vocab_size: u32,
+) -> Vec<String> {
+    if vocab_size == 0 || vocab_hash.trim().is_empty() {
+        return Vec::new();
+    }
+    let Some(dir) = model_path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let self_name = model_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+    let mut matches: Vec<(u64, String)> = Vec::new();
+    for entry in entries.flatten().take(32) {
+        let cand = entry.path();
+        if !cand.is_file() {
+            continue;
+        }
+        let Some(fname) = cand
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if Some(&fname) == self_name.as_ref()
+            || !fname.ends_with(".gguf")
+            || fname.contains("mmproj")
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        if !(20 * 1024 * 1024..=2500 * 1024 * 1024).contains(&len) {
+            continue;
+        }
+        if let Ok(card) = inspect_gguf_file(&cand, 4096, "f16") {
+            if card.vocab_size == vocab_size && card.vocab_hash == vocab_hash {
+                matches.push((len, cand.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    matches.sort_by_key(|(len, _)| *len);
+    matches.into_iter().take(3).map(|(_, p)| p).collect()
 }
 
 /// Parses a binary GGUF v2/v3 file header + tensor table to construct a full ModelCard

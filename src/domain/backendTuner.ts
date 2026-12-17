@@ -55,10 +55,20 @@ export const ALLOWED_STOCK_LLAMA_CPP_FLAGS = new Set([
   '--mlock',
   '--spec-type',
   '--spec-draft-n-max',
+  '--spec-draft-n-min',
+  '--spec-draft-p-min',
   '--spec-ngram-simple-size-m',
   '--spec-ngram-mod-n-max',
+  '--spec-ngram-mod-n-min',
+  '--spec-ngram-mod-n-match',
+  '-ngld',
+  '--spec-draft-ngl',
+  '-devd',
+  '--spec-draft-device',
   '--model-draft',
   '--lookup-cache-static',
+  '-no-kvu',
+  '--no-kv-unified',
   '--ctx-shift',
   '-np',
   '--parallel',
@@ -350,7 +360,9 @@ export function buildTunedOsBackendProfile(
   const effectiveMmproj = config.mmprojPath?.trim() || model.mmprojPath || '';
   const useFlashAttn = Boolean(config.enableFlashAttn && usesGpu && !isNativeTernary);
   // Quantized V-cache requires FlashAttention in stock llama.cpp; keep V-cache f16 when FA is off.
-  const effectiveCtv: KvCacheQuantOption = useFlashAttn ? config.kvCacheQuant : 'f16';
+  const effectiveCtv: KvCacheQuantOption = useFlashAttn
+    ? (config.kvCacheQuantV ?? config.kvCacheQuant)
+    : 'f16';
 
   const cliFlags: string[] = [
     `-m "${targetModelArg}"`,
@@ -375,8 +387,11 @@ export function buildTunedOsBackendProfile(
   if (useFlashAttn) {
     cliFlags.push('-fa on');
   }
-  if (config.kvUnified !== false) {
+  const asymmetricQ4Kv = effectiveCtv === 'q4_0' || config.kvCacheQuant === 'q4_0';
+  if (config.kvUnified !== false && !asymmetricQ4Kv) {
     cliFlags.push('--kv-unified');
+  } else {
+    cliFlags.push('--no-kv-unified');
   }
   if (workerRpcAddrs.length > 0) {
     cliFlags.push('--cache-ram 0');
@@ -417,14 +432,20 @@ export function buildTunedOsBackendProfile(
     cliFlags.push(`--cache-reuse ${config.cacheReuse ?? 256}`);
   }
   if (config.speculativeMode === 'native_mtp' && workerRpcAddrs.length === 0) {
-    cliFlags.push('--spec-type draft-mtp');
+    cliFlags.push(config.specStackNgramMod ? '--spec-type draft-mtp,ngram-mod' : '--spec-type draft-mtp');
     cliFlags.push(`--spec-draft-n-max ${config.draftMaxTokens ?? 3}`);
   } else if (config.speculativeMode === 'prompt_lookup') {
-    cliFlags.push('--spec-type ngram-simple');
-    cliFlags.push(`--spec-ngram-simple-size-m ${config.draftMaxTokens ?? 8}`);
+    cliFlags.push('--spec-type ngram-mod');
+    cliFlags.push(`--spec-ngram-mod-n-max ${config.draftMaxTokens ?? 8}`);
   } else if (config.speculativeMode === 'external_draft' && config.draftModelPath?.trim()) {
     cliFlags.push(`--model-draft "${config.draftModelPath.trim()}"`);
+    if (config.specStackNgramMod) {
+      cliFlags.push('--spec-type draft-simple,ngram-mod');
+    }
     cliFlags.push(`--spec-draft-n-max ${config.draftMaxTokens ?? 8}`);
+  } else if (workerRpcAddrs.length > 0 && config.contextLength >= 8192 && config.executionTopology !== 'replica_pool') {
+    cliFlags.push('--spec-type ngram-mod');
+    cliFlags.push(`--spec-ngram-mod-n-max ${Math.min(16, Math.max(4, config.draftMaxTokens ?? 8))}`);
   }
 
   const envVars: Array<{ key: string; value: string; reason: string }> = isWindows

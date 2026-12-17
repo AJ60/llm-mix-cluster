@@ -380,8 +380,16 @@ impl EngineSupervisor {
                 | "--moe-cache-cpu-share"
                 | "--spec-type"
                 | "--spec-draft-n-max"
+                | "--spec-draft-n-min"
+                | "--spec-draft-p-min"
                 | "--spec-ngram-simple-size-m"
                 | "--spec-ngram-mod-n-max"
+                | "--spec-ngram-mod-n-min"
+                | "--spec-ngram-mod-n-match"
+                | "-ngld"
+                | "--spec-draft-ngl"
+                | "-devd"
+                | "--spec-draft-device"
                 | "--model-draft" => {
                     let _ = iter.next();
                     changed = true;
@@ -936,6 +944,9 @@ impl EngineSupervisor {
                 drop(guard);
 
                 let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                if !cli_args.iter().any(|a| a == "--no-mmap") {
+                    spawn_nvme_mmap_prefetch(&cli_args, Arc::clone(&self.generation), generation);
+                }
                 let mut st = self.status.lock().await;
                 st.running = false;
                 st.upstream_url = None;
@@ -1105,6 +1116,22 @@ impl EngineSupervisor {
                 let _ = self.events_tx.send(st.last_event.clone());
                 let snapshot = st.clone();
                 drop(st);
+                if let Ok(slot_file) = std::env::var("SILICA_WARM_PREFIX_SLOT") {
+                    if !slot_file.trim().is_empty()
+                        && !cli_args
+                            .windows(2)
+                            .any(|w| w[0] == "--cache-ram" && w[1] == "0")
+                    {
+                        if let Some(ref upstream) = snapshot.upstream_url {
+                            let url_clone = upstream.clone();
+                            tokio::spawn(async move {
+                                let client = reqwest::Client::new();
+                                let _ =
+                                    warm_prefix_slot_cache(&url_clone, &client, &slot_file).await;
+                            });
+                        }
+                    }
+                }
                 self.spawn_exit_monitor(generation);
                 Ok(snapshot)
             }
@@ -1182,6 +1209,97 @@ pub fn verify_llama_server_version(binary: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Computes strict <= 40% available-RAM NVMe page-cache prefetch cap in bytes.
+pub fn nvme_prefetch_budget_bytes(available_ram_mb: f64) -> u64 {
+    if !available_ram_mb.is_finite() || available_ram_mb < 512.0 {
+        return 0;
+    }
+    let cap_mb = (available_ram_mb * 0.40).min(12_288.0);
+    (cap_mb as u64) * 1024 * 1024
+}
+
+fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_gen: u64) {
+    let Some(m_idx) = cli_args.iter().position(|a| a == "-m" || a == "--model") else {
+        return;
+    };
+    let Some(model_path_str) = cli_args.get(m_idx + 1).cloned() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let hw = crate::hardware::probe_real_host_hardware();
+        let budget = nvme_prefetch_budget_bytes(hw.available_ram_mb);
+        if budget < 64 * 1024 * 1024 {
+            return;
+        }
+        let mut files_to_warm: Vec<PathBuf> = vec![PathBuf::from(&model_path_str)];
+        if let Some(parent) = PathBuf::from(&model_path_str).parent() {
+            let engram_dir = parent.join("engram");
+            if let Ok(entries) = std::fs::read_dir(&engram_dir) {
+                for entry in entries.flatten().take(32) {
+                    let p = entry.path();
+                    if p.is_file() {
+                        files_to_warm.push(p);
+                    }
+                }
+            }
+        }
+        let mut remaining = budget;
+        let mut chunk_buf = vec![0u8; 1024 * 1024];
+        for (idx, path) in files_to_warm.into_iter().enumerate() {
+            if remaining == 0 || generation.load(Ordering::Acquire) != my_gen {
+                break;
+            }
+            let Ok(mut file) = fs::File::open(&path) else {
+                continue;
+            };
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let target_len = if idx == 0 {
+                (file_len / 4).max(64 * 1024 * 1024).min(file_len)
+            } else {
+                file_len
+            }
+            .min(remaining);
+            let mut read_total = 0u64;
+            let mut iter = 0u64;
+            while read_total < target_len && generation.load(Ordering::Acquire) == my_gen {
+                let to_read = ((target_len - read_total) as usize).min(chunk_buf.len());
+                match file.read(&mut chunk_buf[..to_read]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        read_total += n as u64;
+                        remaining = remaining.saturating_sub(n as u64);
+                    }
+                }
+                iter += 1;
+                if iter.is_multiple_of(16) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    });
+}
+
+/// Optional `/slots/0?action=save` prefix cache warmup helper for repeated agentic turns.
+pub async fn warm_prefix_slot_cache(
+    upstream_url: &str,
+    client: &reqwest::Client,
+    slot_filename: &str,
+) -> Result<bool, String> {
+    if slot_filename.trim().is_empty() {
+        return Ok(false);
+    }
+    let endpoint = format!("{}/slots/0?action=save", upstream_url.trim_end_matches('/'));
+    let resp = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(10))
+        .json(&serde_json::json!({ "filename": slot_filename }))
+        .send()
+        .await
+        .map_err(|e| format!("slot save request failed: {}", e))?;
+    Ok(resp.status().is_success())
 }
 
 #[cfg(test)]
@@ -1431,6 +1549,17 @@ mod tests {
             "failed to initialize the context: failed to allocate compute pp buffers"
         ));
         assert!(!EngineSupervisor::is_vram_oom("model loaded successfully"));
+    }
+
+    #[test]
+    fn nvme_prefetch_budget_caps_at_40pct_and_ignores_tight_ram() {
+        assert_eq!(nvme_prefetch_budget_bytes(384.0), 0);
+        let budget_10g = nvme_prefetch_budget_bytes(10_240.0);
+        assert_eq!(budget_10g, 4096 * 1024 * 1024);
+        assert_eq!(
+            nvme_prefetch_budget_bytes(100_000.0),
+            12 * 1024 * 1024 * 1024
+        );
     }
 
     #[test]

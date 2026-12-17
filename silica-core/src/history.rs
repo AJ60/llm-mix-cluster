@@ -13,6 +13,10 @@ pub const DEFAULT_EMA_ALPHA: f64 = 0.30;
 pub struct LearnedProfile {
     pub runs: u32,
     pub ema_tok_per_sec: f64,
+    #[serde(default)]
+    pub ema_prompt_tok_per_sec: f64,
+    #[serde(default)]
+    pub ema_decode_tok_per_sec: f64,
     pub ema_ttft_ms: f64,
     pub ema_peak_vram_mb: f64,
     #[serde(default)]
@@ -37,6 +41,8 @@ pub struct RunObservation {
     pub profile_key: String,
     #[serde(alias = "observed_tok_per_sec")]
     pub observed_tok_per_sec: f64,
+    #[serde(default, alias = "observed_prompt_tok_per_sec")]
+    pub observed_prompt_tok_per_sec: Option<f64>,
     #[serde(alias = "observed_ttft_ms")]
     pub observed_ttft_ms: f64,
     #[serde(alias = "peak_vram_mb")]
@@ -104,6 +110,11 @@ impl ClusterHistoryStore {
             .or_insert_with(|| LearnedProfile {
                 runs: 0,
                 ema_tok_per_sec: obs.observed_tok_per_sec.max(0.1),
+                ema_prompt_tok_per_sec: obs
+                    .observed_prompt_tok_per_sec
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0),
+                ema_decode_tok_per_sec: obs.observed_tok_per_sec.max(0.1),
                 ema_ttft_ms: obs.observed_ttft_ms.max(1.0),
                 ema_peak_vram_mb: obs.peak_vram_mb.max(0.0),
                 ema_link_bandwidth_mbps: 0.0,
@@ -121,11 +132,35 @@ impl ClusterHistoryStore {
         entry.runs += 1;
         if entry.runs == 1 {
             entry.ema_tok_per_sec = obs.observed_tok_per_sec.max(0.1);
+            entry.ema_decode_tok_per_sec = obs.observed_tok_per_sec.max(0.1);
             entry.ema_ttft_ms = obs.observed_ttft_ms.max(1.0);
             entry.ema_peak_vram_mb = obs.peak_vram_mb.max(0.0);
+            if let Some(pps) = obs
+                .observed_prompt_tok_per_sec
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                entry.ema_prompt_tok_per_sec = pps;
+            }
         } else {
             entry.ema_tok_per_sec =
                 alpha * obs.observed_tok_per_sec + (1.0 - alpha) * entry.ema_tok_per_sec;
+            let prev_decode = if entry.ema_decode_tok_per_sec > 0.0 {
+                entry.ema_decode_tok_per_sec
+            } else {
+                entry.ema_tok_per_sec
+            };
+            entry.ema_decode_tok_per_sec =
+                alpha * obs.observed_tok_per_sec + (1.0 - alpha) * prev_decode;
+            if let Some(pps) = obs
+                .observed_prompt_tok_per_sec
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                entry.ema_prompt_tok_per_sec = if entry.ema_prompt_tok_per_sec > 0.0 {
+                    alpha * pps + (1.0 - alpha) * entry.ema_prompt_tok_per_sec
+                } else {
+                    pps
+                };
+            }
             entry.ema_ttft_ms = alpha * obs.observed_ttft_ms + (1.0 - alpha) * entry.ema_ttft_ms;
             entry.ema_peak_vram_mb =
                 alpha * obs.peak_vram_mb + (1.0 - alpha) * entry.ema_peak_vram_mb;
@@ -210,6 +245,7 @@ mod tests {
         let p1 = store.record_run(RunObservation {
             profile_key: "qwen3moe:2nodes".into(),
             observed_tok_per_sec: 20.0,
+            observed_prompt_tok_per_sec: Some(120.0),
             observed_ttft_ms: 400.0,
             peak_vram_mb: 3400.0,
             observed_link_bandwidth_mbps: Some(450.0),
@@ -233,6 +269,7 @@ mod tests {
         let p2 = store.record_run(RunObservation {
             profile_key: "qwen3moe:2nodes".into(),
             observed_tok_per_sec: 30.0,
+            observed_prompt_tok_per_sec: Some(220.0),
             observed_ttft_ms: 300.0,
             peak_vram_mb: 3900.0,
             observed_link_bandwidth_mbps: Some(550.0),
@@ -245,8 +282,10 @@ mod tests {
             node_observed_efficiency: eff2,
             timestamp_epoch_s: 1100,
         });
-        // 0.3 * 30 + 0.7 * 20 = 23.0
+        // 0.3 * 30 + 0.7 * 20 = 23.0; 0.3 * 220 + 0.7 * 120 = 150.0
         assert!((p2.ema_tok_per_sec - 23.0).abs() < 1e-6);
+        assert!((p2.ema_decode_tok_per_sec - 23.0).abs() < 1e-6);
+        assert!((p2.ema_prompt_tok_per_sec - 150.0).abs() < 1e-6);
         assert!((p2.ema_link_bandwidth_mbps - 480.0).abs() < 1e-6);
         assert!((p2.ema_link_rtt_ms - 7.0).abs() < 1e-6);
         assert_eq!(p2.measured_samples, 2);

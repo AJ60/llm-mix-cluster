@@ -369,6 +369,7 @@ export interface GgufModelPreset {
   masterPinnedOverheadMb?: number;
   lazyEngramMb?: number;
   lazyEngramExternal?: boolean;
+  suggestedDrafts?: string[];
   perLayerProfiles?: LayerMemoryProfile[];
 }
 
@@ -744,6 +745,7 @@ export interface BackendTuningConfig {
   linuxAccelerator: LinuxAccelerator;
   contextLength: ContextLengthOption;
   kvCacheQuant: KvCacheQuantOption;
+  kvCacheQuantV?: KvCacheQuantOption | null;
   enableFlashAttn: boolean;
   reasoningMode?: 'auto' | 'off' | 'on';
   moeCpuOffload: boolean;
@@ -759,6 +761,8 @@ export interface BackendTuningConfig {
   speculativeMode?: SpeculativeMode;
   draftModelPath?: string;
   draftMaxTokens?: number;
+  specStackNgramMod?: boolean;
+  specDraftPMin?: number | null;
   cacheReuse?: number;
   kvUnified?: boolean;
   noKvOffload?: boolean | null; // null = auto (-nkvo on <=4GB GPUs at >=32K ctx)

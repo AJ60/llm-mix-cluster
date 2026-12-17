@@ -779,3 +779,43 @@ export async function createInitialTelemetryState(developerModeEnabled: boolean)
     eventLogs: [`[${new Date().toTimeString().slice(0, 8)}] Node worker ready (${hw.platformLabel})`],
   };
 }
+
+export async function pollAndExecuteBrowserWorkerTask(
+  masterBaseUrl: string,
+  nodeId: string,
+  executor: (taskPayload: Record<string, unknown>) => Promise<string>,
+  apiToken?: string
+): Promise<boolean> {
+  const base = masterBaseUrl.replace(/\/+$/, '');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
+  const res = await fetch(`${base}/api/worker/webgpu/poll`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ nodeId }),
+  });
+  if (res.status === 204 || !res.ok) return false;
+  const data = (await res.json()) as { task?: { taskId?: string; payload?: Record<string, unknown> } };
+  const taskId = data?.task?.taskId;
+  if (!taskId) return false;
+  try {
+    const content = await executor(data.task?.payload ?? {});
+    await fetch(`${base}/api/worker/webgpu/result`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ nodeId, taskId, content }),
+    });
+    return true;
+  } catch (err) {
+    await fetch(`${base}/api/worker/webgpu/result`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        nodeId,
+        taskId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    });
+    return false;
+  }
+}

@@ -597,6 +597,16 @@ int main() {
         assert(!is_loopback_bind_host("192.168.1.22"));
     }
 
+    // 102. ARM SME /proc/cpuinfo token check & Adreno OpenCL name check
+    {
+        using namespace silica;
+        assert(features_line_has_arm_sme("Features\t: fp asimd evtstrm asimddp i8mm sme sme2\n"));
+        assert(features_line_has_arm_sme("Features\t: fp asimd sme\n"));
+        assert(!features_line_has_arm_sme("Features\t: fp asimd asimddp fphp asimdhp i8mm sve2\n"));
+        assert(is_adreno_opencl_renderer("QUALCOMM Adreno(TM) 740"));
+        assert(!is_adreno_opencl_renderer("ARM Mali-G78"));
+    }
+
     std::cout << "All rpc_server.cpp Vulkan PhysicalDeviceProperties, ARMv8.0-A NEON, v10/v11 handshake & BWPR socket tests passed!" << std::endl;
     return 0;
 }

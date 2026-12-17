@@ -78,6 +78,7 @@ pub async fn inspect_gguf_handler(
                 &preview_plan,
                 mmproj_missing,
             );
+            register_indexed_model_blob(&state, &card).await;
             *state.active_card.write().await = Some(card.clone());
             (
                 StatusCode::OK,
@@ -545,6 +546,8 @@ pub async fn execute_transactional_reload(
     );
     let epoch = state.assignment_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     report_reload_progress(&state, None, "planning", 45, "Layer placement planned").await;
+    register_indexed_model_blob(&state, &card).await;
+    unload_auto_deployed_replicas(&state).await;
 
     let assigned_control_workers: Vec<(LiveNodeInput, planner::PlannedNodeAllocation)> = plan
         .nodes
@@ -951,7 +954,12 @@ pub async fn execute_transactional_reload(
                 plan.degraded_reason = status.rpc_fallback_reason.clone();
             }
             *state.active_card.write().await = Some(card.clone());
-            *state.load_config.write().await = cfg;
+            *state.load_config.write().await = cfg.clone();
+            if cfg.execution_topology == planner::ExecutionTopology::ReplicaPool
+                && !status.rpc_fallback_active
+            {
+                deploy_replicas_for_pool(&state, &card, &nodes, &cfg, &plan).await;
+            }
             sync_upstream_pool_from_state(&state).await;
             invalidate_snapshot_cache(&state).await;
             save_cluster_state(&state).await;
@@ -1067,7 +1075,7 @@ pub async fn local_models_handler(
     let scan_dir = expanded.clone();
     let scanned = tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&scan_dir);
-        let mut models = Vec::new();
+        let mut cards = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&path) {
             for entry in entries.flatten().take(256) {
                 let file = entry.path();
@@ -1075,14 +1083,18 @@ pub async fn local_models_handler(
                     continue;
                 }
                 if let Ok(card) = inspect_gguf_file(&file, ctx, &kvq) {
-                    models.push(model_card_to_preset(&card));
+                    cards.push(card);
                 }
             }
         }
-        models
+        cards
     })
     .await;
-    let models = scanned.unwrap_or_default();
+    let cards = scanned.unwrap_or_default();
+    for card in &cards {
+        register_indexed_model_blob(&state, card).await;
+    }
+    let models: Vec<serde_json::Value> = cards.iter().map(model_card_to_preset).collect();
     Json(serde_json::json!({ "directory": expanded, "models": models, "count": models.len() }))
 }
 
@@ -1108,6 +1120,7 @@ pub async fn models_activate_handler(
             .unwrap_or_else(|error| Err(format!("Model inspect task failed: {}", error)));
     match inspected {
         Ok(card) => {
+            register_indexed_model_blob(&state, &card).await;
             let defaults = ModelLoadConfig::for_card(&card);
             *state.load_config.write().await = defaults;
             *state.active_card.write().await = Some(card);
@@ -1141,6 +1154,7 @@ pub async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResp
                 .await;
             }
             *state.hw_cache.write().await = None;
+            unload_auto_deployed_replicas(&state).await;
             sync_upstream_pool_from_state(&state).await;
             invalidate_snapshot_cache(&state).await;
             (
@@ -1601,6 +1615,7 @@ pub async fn local_models_add_handler(
     let (ctx, kvq) = inspect_context(&state).await;
     match inspect_gguf_async(PathBuf::from(path), ctx, kvq).await {
         Ok(card) => {
+            register_indexed_model_blob(&state, &card).await;
             *state.active_card.write().await = Some(card.clone());
             (
                 StatusCode::OK,
@@ -1611,5 +1626,404 @@ pub async fn local_models_add_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e })),
         ),
+    }
+}
+
+pub async fn register_indexed_model_blob(state: &AppState, card: &GgufModelCard) {
+    let fp = planner::compute_model_fingerprint(card);
+    state
+        .indexed_model_blobs
+        .write()
+        .await
+        .insert(fp, PathBuf::from(&card.path));
+}
+
+async fn resolve_indexed_blob_path(state: &AppState, fingerprint: &str) -> Option<PathBuf> {
+    if let Some(p) = state
+        .indexed_model_blobs
+        .read()
+        .await
+        .get(fingerprint)
+        .cloned()
+    {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(ref active) = *state.active_card.read().await {
+        if planner::compute_model_fingerprint(active) == fingerprint {
+            let p = PathBuf::from(&active.path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn parse_single_byte_range(header_val: &str, file_len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || file_len == 0 {
+        return Some(Err(()));
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = match end_s.parse() {
+            Ok(v) if v > 0 => v,
+            _ => return Some(Err(())),
+        };
+        let len = suffix.min(file_len);
+        return Some(Ok((file_len - len, file_len - 1)));
+    }
+    let start: u64 = match start_s.parse() {
+        Ok(v) => v,
+        Err(_) => return Some(Err(())),
+    };
+    if start >= file_len {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        file_len - 1
+    } else {
+        match end_s.parse::<u64>() {
+            Ok(v) if v >= start => v.min(file_len - 1),
+            _ => return Some(Err(())),
+        }
+    };
+    Some(Ok((start, end)))
+}
+
+/// Bearer-protected, index-scoped, Range-resumable GGUF weight streamer for ReplicaPool workers.
+pub async fn model_blob_handler(
+    State(state): State<AppState>,
+    Path(fingerprint): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let Some(path) = resolve_indexed_blob_path(&state, &fingerprint).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Indexed GGUF blob not found" })),
+        )
+            .into_response();
+    };
+    if path.extension().and_then(|e| e.to_str()) != Some("gguf") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Only indexed GGUF files are downloadable" })),
+        )
+            .into_response();
+    }
+
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let file_len = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let range_hdr = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    let (status, start, end) = match range_hdr.and_then(|r| parse_single_byte_range(r, file_len)) {
+        Some(Ok((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e),
+        Some(Err(())) => {
+            let mut resp = Response::new(axum::body::Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(val) = axum::http::HeaderValue::from_str(&format!("bytes */{}", file_len)) {
+                resp.headers_mut()
+                    .insert(axum::http::header::CONTENT_RANGE, val);
+            }
+            return resp;
+        }
+        None => {
+            if file_len == 0 {
+                return (
+                    StatusCode::OK,
+                    [
+                        (axum::http::header::ACCEPT_RANGES, "bytes"),
+                        (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                    ],
+                    Vec::<u8>::new(),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, 0, file_len - 1)
+        }
+    };
+
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let content_len = end - start + 1;
+    let stream =
+        futures_util::stream::unfold((file, content_len), |(mut f, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let to_read = (remaining.min(64 * 1024)) as usize;
+            let mut buf = vec![0u8; to_read];
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(buf)),
+                        (f, remaining - n as u64),
+                    ))
+                }
+                Err(e) => Some((Err(e), (f, 0))),
+            }
+        });
+
+    let mut builder = axum::http::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(axum::http::header::ACCEPT_RANGES, "bytes")
+        .header(axum::http::header::CONTENT_LENGTH, content_len.to_string())
+        .header(
+            axum::http::header::ETAG,
+            format!("\"{}-{}\"", fingerprint, file_len),
+        );
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            axum::http::header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", start, end, file_len),
+        );
+    }
+    builder
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn cached_blob_sha256(state: &AppState, fp: &str, path: &std::path::Path) -> Option<String> {
+    let file_len = tokio::fs::metadata(path).await.ok()?.len();
+    if let Some((cached_len, hex)) = state.blob_sha256_cache.read().await.get(fp).cloned() {
+        if cached_len == file_len {
+            return Some(hex);
+        }
+    }
+    let p_clone = path.to_path_buf();
+    let hex = tokio::task::spawn_blocking(move || crate::protocol::sha256_file_hex(&p_clone))
+        .await
+        .ok()?
+        .ok()?;
+    state
+        .blob_sha256_cache
+        .write()
+        .await
+        .insert(fp.to_string(), (file_len, hex.clone()));
+    Some(hex)
+}
+
+pub async fn unload_auto_deployed_replicas(state: &AppState) {
+    let previous = {
+        let mut guard = state.auto_deployed_replicas.write().await;
+        std::mem::take(&mut *guard)
+    };
+    for rep in previous {
+        let url = format!(
+            "http://{}:{}/worker/replica/unload",
+            rep.ip, rep.control_port
+        );
+        let mut req = state
+            .http_client
+            .post(&url)
+            .timeout(Duration::from_secs(5))
+            .json(&serde_json::json!({}));
+        if let Some(ref token) = state.api_token {
+            req = req.bearer_auth(token);
+        }
+        let _ = req.send().await;
+    }
+}
+
+async fn deploy_replicas_for_pool(
+    state: &AppState,
+    card: &GgufModelCard,
+    nodes: &[LiveNodeInput],
+    cfg: &ModelLoadConfig,
+    plan: &planner::ClusterPlanOutput,
+) {
+    let needed_mb = card.file_size_mb + plan.kv_cache_total_mb;
+    let eligible: Vec<&LiveNodeInput> = nodes
+        .iter()
+        .filter(|n| {
+            !n.is_master
+                && n.os != planner::NodeOs::Android
+                && n.control_port.is_some_and(|p| p > 0)
+                && (n.vram_free_mb.max(0.0) + n.available_ram_mb.max(0.0)) >= needed_mb * 1.05
+        })
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+
+    let model_path = PathBuf::from(&card.path);
+    let expected_sha = cached_blob_sha256(state, &plan.model_fingerprint, &model_path).await;
+    let lan_host = crate::auth::resolve_lan_ipv4().unwrap_or_else(|| state.bind_host.clone());
+    let mut deployed = Vec::new();
+
+    for node in eligible {
+        let Some(ctrl_port) = node.control_port.filter(|p| *p > 0) else {
+            continue;
+        };
+        let master_host =
+            if node.ip.starts_with("127.") || node.ip == "::1" || node.ip == "localhost" {
+                "127.0.0.1"
+            } else {
+                lan_host.as_str()
+            };
+        let blob_url = format!(
+            "http://{}:{}/api/models/{}/blob",
+            master_host, state.port, plan.model_fingerprint
+        );
+        let payload = serde_json::json!({
+            "modelFingerprint": plan.model_fingerprint,
+            "modelId": card.basename,
+            "blobUrl": blob_url,
+            "localModelPath": card.path,
+            "expectedSha256": expected_sha,
+            "contextLength": plan.effective_context,
+            "kvCacheQuant": cfg.kv_cache_quant,
+            "kvCacheQuantV": cfg.kv_cache_quant_v,
+            "flashAttn": cfg.flash_attn,
+            "batchSize": cfg.batch_size,
+            "ubatchSize": cfg.ubatch_size,
+        });
+        let url = format!("http://{}:{}/worker/replica/load", node.ip, ctrl_port);
+        let mut req = state
+            .http_client
+            .post(&url)
+            .timeout(Duration::from_secs(120))
+            .json(&payload);
+        if let Some(ref token) = state.api_token {
+            req = req.bearer_auth(token);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(rep_url) = json.get("url").and_then(|v| v.as_str()) {
+                        deployed.push(AutoDeployedReplica {
+                            node_id: node.node_id.clone(),
+                            ip: node.ip.clone(),
+                            control_port: ctrl_port,
+                            replica_url: rep_url.to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(
+                    "ReplicaPool deploy on {} returned HTTP {}",
+                    node.node_id,
+                    resp.status()
+                );
+            }
+            Err(e) => {
+                tracing::warn!("ReplicaPool deploy on {} failed: {}", node.node_id, e);
+            }
+        }
+    }
+
+    *state.auto_deployed_replicas.write().await = deployed;
+}
+
+#[cfg(test)]
+mod replica_blob_tests {
+    use super::*;
+    use crate::discovery::WorkerRegistry;
+    use axum::http::{header, StatusCode};
+    use http_body_util::BodyExt;
+    use tokio::sync::RwLock;
+
+    #[tokio::test]
+    async fn model_blob_endpoint_serves_range_and_rejects_unindexed_fingerprint() {
+        let dir = std::env::temp_dir().join("silica_blob_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let model_file = dir.join("tiny-model.gguf");
+        let raw = b"GGUF-BLOB-STREAM-0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+        std::fs::write(&model_file, &raw).unwrap();
+
+        let state = AppState {
+            registry: WorkerRegistry::new("test-secret".to_string()),
+            engine: Arc::new(crate::engine::EngineSupervisor::new()),
+            upstream_pool: UpstreamPool::default(),
+            registered_replicas: Arc::new(RwLock::new(Vec::new())),
+            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
+            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            webgpu_queue: WebGpuTaskQueue::default(),
+            history: Arc::new(RwLock::new(crate::history::ClusterHistoryStore::default())),
+            last_history_save_epoch_s: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            chat_sessions: Arc::new(RwLock::new(
+                crate::chat_sessions::ChatSessionStore::default(),
+            )),
+            active_card: Arc::new(RwLock::new(None)),
+            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
+            http_client: reqwest::Client::new(),
+            stream_http_client: reqwest::Client::new(),
+            api_token: None,
+            benchmarks: Arc::new(RwLock::new(Vec::new())),
+            failover_url: Arc::new(RwLock::new(None)),
+            hw_cache: Arc::new(RwLock::new(None)),
+            adb_cache: Arc::new(RwLock::new(None)),
+            snapshot_cache: Arc::new(RwLock::new(None)),
+            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            reload_active_job: Arc::new(RwLock::new(None)),
+            reload_job_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            reload_event_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            assignment_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            reload_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
+            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+            pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            cluster_secret: "test-secret".to_string(),
+            boot_id: generate_boot_id(),
+            bind_host: "127.0.0.1".to_string(),
+            port: 3000,
+        };
+        state
+            .indexed_model_blobs
+            .write()
+            .await
+            .insert("fp-ok".to_string(), model_file.clone());
+
+        let missing = model_blob_handler(
+            State(state.clone()),
+            Path("fp-missing".to_string()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=5-15".parse().unwrap());
+        let ranged = model_blob_handler(State(state), Path("fp-ok".to_string()), headers).await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            ranged.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 5-15/{}", raw.len())
+        );
+        let body = ranged.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], &raw[5..=15]);
+
+        let _ = std::fs::remove_file(&model_file);
     }
 }

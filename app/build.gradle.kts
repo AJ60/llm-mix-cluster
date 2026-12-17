@@ -21,9 +21,11 @@ android {
     versionName = "1.0"
 
     val silicaWithVulkan = (project.findProperty("silicaWithVulkan") as String?)?.toBoolean() ?: false
+    val silicaWithOpenCL = (project.findProperty("silicaWithOpenCL") as String?)?.toBoolean() ?: false
     val silicaWithGgml = (project.findProperty("silicaWithGgml") as String?)?.toBoolean() ?: true
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
+    buildConfigField("boolean", "SILICA_OPENCL_RPC", silicaWithOpenCL.toString())
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
@@ -37,6 +39,7 @@ android {
           "-DANDROID_STL=c++_static",
           "-DSILICA_WITH_GGML=$silicaWithGgml",
           "-DSILICA_WITH_VULKAN=$silicaWithVulkan",
+          "-DSILICA_WITH_OPENCL=$silicaWithOpenCL",
         )
         val cmakeTargets = mutableListOf("rpc_server_probe", "rpc_server_exec")
         if (silicaWithGgml) {
@@ -49,10 +52,14 @@ android {
             "ggml-cpu-android_armv8.0_1",
             "ggml-cpu-android_armv8.2_1",
             "ggml-cpu-android_armv8.2_2",
-            "ggml-cpu-android_armv8.6_1"
+            "ggml-cpu-android_armv8.6_1",
+            "ggml-cpu-android_armv9.2_1"
           )
           if (silicaWithVulkan) {
             cmakeTargets += "ggml-vulkan"
+          }
+          if (silicaWithOpenCL) {
+            cmakeTargets += "ggml-opencl"
           }
         }
         targets += cmakeTargets
@@ -76,7 +83,10 @@ android {
       // librpc_server_exec*.so directly (Android W^X blocks exec from app data dir, and
       // extractNativeLibs=false skips unpacking .so binaries from base.apk).
       useLegacyPackaging = true
-      excludes += setOf("**/libggml-cpu-android_armv9*.so")
+      excludes += setOf(
+        "**/libggml-cpu-android_armv9.0*.so",
+        "**/libggml-cpu-android_armv9.2_2*.so"
+      )
     }
   }
 
