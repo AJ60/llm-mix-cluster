@@ -28,7 +28,8 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_blocked_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    // Covers both ::ffff:a.b.c.d (mapped) and ::a.b.c.d (IPv4-compatible) forms.
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
         return is_blocked_v4(v4);
     }
     let segs = ip.segments();
@@ -153,6 +154,8 @@ mod tests {
         assert!(validate_public_http_url("http://198.18.0.1/").is_err());
         assert!(validate_public_http_url("http://240.0.0.1/").is_err());
         assert!(validate_public_http_url("http://[64:ff9b::127.0.0.1]/").is_err());
+        assert!(validate_public_http_url("http://[::127.0.0.1]/").is_err());
+        assert!(validate_public_http_url("http://[::ffff:169.254.169.254]/").is_err());
         assert!(validate_public_http_url("http://[100::1]/").is_err());
         assert!(validate_public_http_url("http://[fec0::1]/").is_err());
         assert!(validate_public_http_url("http://localhost:3000/").is_err());

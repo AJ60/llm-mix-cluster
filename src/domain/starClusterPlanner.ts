@@ -689,10 +689,18 @@ export function planStarCluster(
   const rawLazyEngramMb = Math.max(0, model.lazyEngramMb ?? 0);
   const lazyModeEffective =
     effectiveConfig.lazyMode ?? (rawLazyEngramMb > 0 ? 'on' : undefined);
-  const lazyEngramStreamed = rawLazyEngramMb > 0 && lazyModeEffective !== 'off';
-  const residentModelSizeMb = lazyEngramStreamed
-    ? Math.max(64, model.sizeMb - rawLazyEngramMb)
-    : model.sizeMb;
+  const lazyStreamingRequested =
+    rawLazyEngramMb > 0 &&
+    (lazyModeEffective === 'on' || lazyModeEffective === 'auto') &&
+    (lazyModeEffective !== 'auto' || rawLazyEngramMb > 4096);
+  // `--lazy-mode on/auto` requires mmap; an explicit forceNoMmap keeps engram resident.
+  const lazyEngramStreamed =
+    lazyStreamingRequested &&
+    effectiveConfig.forceNoMmap !== true;
+  const residentModelSizeMb =
+    lazyEngramStreamed && !model.lazyEngramExternal
+      ? Math.max(64, model.sizeMb - rawLazyEngramMb)
+      : model.sizeMb;
   const neededMb = Math.round(
     residentModelSizeMb +
       imatrixScratchMb +
@@ -790,9 +798,11 @@ export function planStarCluster(
   const useNoMmap =
     effectiveConfig.forceNoMmap !== null && effectiveConfig.forceNoMmap !== undefined
       ? effectiveConfig.forceNoMmap
-      : neededMb > 10000
-        ? totalSafePoolMb >= neededMb * 2.0
-        : totalSafePoolMb >= neededMb * 1.15;
+      : lazyEngramStreamed
+        ? false
+        : neededMb > 10000
+          ? totalSafePoolMb >= neededMb * 2.0
+          : totalSafePoolMb >= neededMb * 1.15;
 
   // Reset layer allocations across all evaluated nodes
   for (const n of evaluated) {
@@ -1402,9 +1412,6 @@ export function planStarCluster(
   if ((effectiveConfig.cacheReuse ?? 256) > 0) cliArgs.push('--cache-reuse', String(effectiveConfig.cacheReuse ?? 256));
   if (useNoMmap) {
     cliArgs.push('-lm', 'none');
-    if (lazyModeEffective) {
-      cliArgs.push('-lzm', lazyModeEffective);
-    }
   } else if (lazyModeEffective) {
     cliArgs.push('-lm', 'mmap', '-lzm', lazyModeEffective);
   }

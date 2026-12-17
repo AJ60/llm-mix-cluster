@@ -912,17 +912,23 @@ fn detect_cluster_package(serial: &str) -> String {
     FALLBACK_ANDROID_PACKAGE.to_string()
 }
 
-fn adb_reverse_present(serial: &str, guest_port: u16) -> bool {
-    let needle = format!("tcp:{}", guest_port);
-    Command::new("adb")
-        .args(["-s", serial, "reverse", "--list"])
-        .output()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|line| line.contains(&needle))
-        })
-        .unwrap_or(false)
+/// Recreates the device→master reverse unconditionally. `adb reverse --list` can
+/// report entries whose transport went stale (master restart, device/adb reconnect),
+/// and trusting the list leaves the app unable to reach the master while the entry
+/// still "looks present".
+fn ensure_adb_reverse(serial: &str, master_port: u16) {
+    let _ = Command::new("adb")
+        .args(["-s", serial, "reverse", "--remove", "tcp:3000"])
+        .output();
+    let _ = Command::new("adb")
+        .args([
+            "-s",
+            serial,
+            "reverse",
+            "tcp:3000",
+            &format!("tcp:{}", master_port),
+        ])
+        .output();
 }
 
 /// Ensures `adb reverse` and `adb forward` tunnels exist for all attached devices
@@ -963,17 +969,7 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         used_ports.insert(rpc_port);
         used_ports.insert(http_port);
         new_cache.insert(serial.clone(), control_port);
-        if !adb_reverse_present(serial, 3000) {
-            let _ = Command::new("adb")
-                .args([
-                    "-s",
-                    serial,
-                    "reverse",
-                    "tcp:3000",
-                    &format!("tcp:{}", master_port),
-                ])
-                .output();
-        }
+        ensure_adb_reverse(serial, master_port);
         ensure_forward(&existing, serial, control_port);
         ensure_forward(&existing, serial, rpc_port);
         ensure_forward(&existing, serial, http_port);

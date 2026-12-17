@@ -492,6 +492,7 @@ pub fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
         "mmprojSizeMb": card.mmproj_size_mb,
         "masterPinnedOverheadMb": card.master_pinned_overhead_mb,
         "lazyEngramMb": card.lazy_engram_mb,
+        "lazyEngramExternal": card.lazy_engram_external,
         "perLayerProfiles": per_layer_profiles,
     })
 }
@@ -818,6 +819,7 @@ pub fn plan_to_ui(
         "compatibility": compatibility,
         "overallThermalState": overall_thermal,
         "estimatedClusterTokPerSec": plan.estimated_cluster_tok_per_sec,
+        "lazyEngramMb": plan.lazy_engram_mb,
         "activeParamsPerTokenB": card.active_params_b,
         "totalParamsB": card.estimated_params_b,
         "nodes": node_values,

@@ -55,6 +55,8 @@ pub struct GgufModelCard {
     pub master_pinned_overhead_mb: f64,
     #[serde(default)]
     pub lazy_engram_mb: f64,
+    #[serde(default)]
+    pub lazy_engram_external: bool,
     pub per_layer_profiles: Vec<LayerFootprint>,
     pub estimated_params_b: f64,
     pub active_params_b: f64,
@@ -342,43 +344,40 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<(PathBuf, f64)> {
     best.map(|(_, p, mb)| (p, mb))
 }
 
-/// Auto-detects an external companion PLE/engram file in `<dir>/engram/` or `<dir>`
+/// Auto-detects an external companion PLE/engram file in `<dir>/engram/`
 /// (for split GGUFs where `per_layer_token_embd` was moved into `engram/*.gguf*`).
+/// Sibling files in the model directory are intentionally ignored because unrelated
+/// models there may contain "engram" in their names.
 pub fn find_companion_engram(model_path: &Path) -> Option<(PathBuf, f64)> {
-    let dir = model_path.parent()?;
-    let candidates = [dir.join("engram"), dir.to_path_buf()];
-    let mut best: Option<(i32, PathBuf, f64)> = None;
-    for search_dir in candidates {
-        let Ok(entries) = fs::read_dir(&search_dir) else {
+    let engram_dir = model_path.parent()?.join("engram");
+    let entries = fs::read_dir(engram_dir).ok()?;
+    let mut best: Option<(PathBuf, f64)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = fname.to_ascii_lowercase();
-            let is_gguf_like = lower.ends_with(".gguf") || lower.ends_with(".gguf_file");
-            if is_gguf_like && lower.contains("engram") {
-                let size_mb = entry
-                    .metadata()
-                    .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-                    .unwrap_or(0.0);
-                let score = if path.parent() == Some(dir.join("engram").as_path()) {
-                    20
-                } else {
-                    10
-                };
-                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-                    best = Some((score, path, size_mb));
-                }
-            }
+        let lower = fname.to_ascii_lowercase();
+        let is_gguf_like = lower.ends_with(".gguf") || lower.ends_with(".gguf_file");
+        if !is_gguf_like || !lower.contains("engram") {
+            continue;
+        }
+        let size_mb = entry
+            .metadata()
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        if best
+            .as_ref()
+            .map(|(_, best_mb)| size_mb > *best_mb)
+            .unwrap_or(true)
+        {
+            best = Some((path, size_mb));
         }
     }
-    best.map(|(_, p, mb)| (p, mb))
+    best
 }
 
 /// Detects llama.cpp / HuggingFace split GGUF filenames like
@@ -696,12 +695,12 @@ pub fn inspect_gguf_file(
     let layer_ffn_bytes = acc.layer_ffn_bytes;
     let master_pinned_bytes = acc.master_pinned_bytes;
     let has_native_mtp = kv_native_mtp || acc.saw_nextn_tensor;
-    let lazy_engram_mb = if acc.lazy_engram_bytes > 0.0 {
-        acc.lazy_engram_bytes / (1024.0 * 1024.0)
+    let (lazy_engram_mb, lazy_engram_external) = if acc.lazy_engram_bytes > 0.0 {
+        (acc.lazy_engram_bytes / (1024.0 * 1024.0), false)
     } else if let Some((_, mb)) = find_companion_engram(path) {
-        mb
+        (mb, true)
     } else {
-        0.0
+        (0.0, false)
     };
     let saw_ternary_tensor = acc.saw_ternary_tensor;
     let quant_label = acc.quant_label;
@@ -810,6 +809,7 @@ pub fn inspect_gguf_file(
         mmproj_size_mb,
         master_pinned_overhead_mb,
         lazy_engram_mb,
+        lazy_engram_external,
         per_layer_profiles,
         estimated_params_b,
         active_params_b,
@@ -1179,6 +1179,38 @@ mod tests {
             "engram must not inflate master_pinned_overhead_mb, got {}",
             card.master_pinned_overhead_mb
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_engram_requires_dedicated_subdir_and_marks_external() {
+        let dir = std::env::temp_dir().join(format!(
+            "silica-engram-companion-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("Model-engram.gguf");
+        fs::write(
+            &model_path,
+            build_synthetic_gguf("qwen3", 4, 0, 12, &["<bos>", "hello"]),
+        )
+        .unwrap();
+        // An unrelated sibling containing "engram" must never be treated as this model's PLE file.
+        fs::write(dir.join("Other-engram.gguf"), vec![0u8; 512 * 1024]).unwrap();
+        assert!(find_companion_engram(&model_path).is_none());
+        let inline = inspect_gguf_file(&model_path, 8192, "q8_0").unwrap();
+        assert_eq!(inline.lazy_engram_mb, 0.0);
+        assert!(!inline.lazy_engram_external);
+
+        let engram_dir = dir.join("engram");
+        fs::create_dir_all(&engram_dir).unwrap();
+        fs::write(engram_dir.join("Model-engram.gguf"), vec![0u8; 1024 * 1024]).unwrap();
+        let card = inspect_gguf_file(&model_path, 8192, "q8_0").unwrap();
+        assert!(card.lazy_engram_external);
+        assert!((card.lazy_engram_mb - 1.0).abs() < 0.05);
         let _ = fs::remove_dir_all(&dir);
     }
 }

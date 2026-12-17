@@ -87,4 +87,40 @@ describe('backendTuner', () => {
     );
     assert.equal(validateStockLlamaFlags(profile.cliFlags).ok, true);
   });
+
+  it('does not emit lazy-mode flags for tuned no-mmap plans', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const lazyModel = {
+      ...denseModel,
+      sizeMb: 20000,
+      lazyEngramMb: 2048,
+    };
+    const config = {
+      ...createDefaultBackendTuningConfig(lazyModel),
+      lazyMode: 'on' as const,
+      forceNoMmap: true,
+    };
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
+    const plan = planStarCluster(nodes, lazyModel, undefined, config);
+    const profile = buildTunedOsBackendProfile('windows', lazyModel, plan, config);
+
+    assert.ok(profile.cliFlags.includes('-lm none'));
+    assert.ok(!profile.cliFlags.some((f) => f.startsWith('-lzm')));
+    assert.equal(validateStockLlamaFlags(profile.cliFlags).ok, true);
+  });
+
+  it('honors explicit batch thread tuning in generated profiles', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const config = {
+      ...createDefaultBackendTuningConfig(moeModel),
+      threads: 4,
+      threadsBatch: 7,
+    };
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
+    const plan = planStarCluster(nodes, moeModel, undefined, config);
+    const profile = buildTunedOsBackendProfile('windows', moeModel, plan, config);
+
+    assert.ok(profile.cliFlags.includes('-t 4'));
+    assert.ok(profile.cliFlags.includes('--threads-batch 7'));
+  });
 });

@@ -610,6 +610,7 @@ mod tests {
             mmproj_size_mb: 0.0,
             master_pinned_overhead_mb: 400.0,
             lazy_engram_mb: 0.0,
+            lazy_engram_external: false,
             per_layer_profiles,
             estimated_params_b: 14.0,
             active_params_b: 14.0,

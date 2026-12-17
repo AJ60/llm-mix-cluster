@@ -308,6 +308,10 @@ export function buildTunedOsBackendProfile(
     config.threads && config.threads > 0
       ? config.threads
       : Math.max(2, Math.min(16, isWindows ? Math.min(physicalCores, 12) : physicalCores));
+  const recommendedThreadsBatch =
+    config.threadsBatch && config.threadsBatch > 0
+      ? config.threadsBatch
+      : recommendedThreads;
 
   const accelerator = isWindows ? config.windowsAccelerator : config.linuxAccelerator;
   const usesGpu = !accelerator.startsWith('CPU');
@@ -354,7 +358,7 @@ export function buildTunedOsBackendProfile(
     `--port 8080`,
     `-c ${config.contextLength}`,
     `-t ${recommendedThreads}`,
-    `--threads-batch ${recommendedThreads}`,
+    `--threads-batch ${recommendedThreadsBatch}`,
     `-ngl ${gpuOffloadLayers}`,
     `-b ${batchSize}`,
     `-ub ${ubatchSize}`,
@@ -386,14 +390,13 @@ export function buildTunedOsBackendProfile(
   if (config.moeCpuOffload && model.architecture === 'MoE') {
     cliFlags.push('-ot ".ffn_.*_exps.=CPU"');
   }
+  const lazyMode =
+    config.lazyMode ?? (model.lazyEngramMb && model.lazyEngramMb > 0 ? 'on' : undefined);
   if (plan.useNoMmap) {
     cliFlags.push('-lm none');
-    if (config.lazyMode || (model.lazyEngramMb && model.lazyEngramMb > 0)) {
-      cliFlags.push(`-lzm ${config.lazyMode ?? 'on'}`);
-    }
-  } else if (config.lazyMode || (model.lazyEngramMb && model.lazyEngramMb > 0)) {
+  } else if (lazyMode) {
     cliFlags.push('-lm mmap');
-    cliFlags.push(`-lzm ${config.lazyMode ?? 'on'}`);
+    cliFlags.push(`-lzm ${lazyMode}`);
   }
   if (config.moeCacheMib && config.moeCacheMib > 0 && config.moeCpuOffload && model.architecture === 'MoE') {
     cliFlags.push(`--moe-cache-mib ${config.moeCacheMib}`);

@@ -841,4 +841,59 @@ describe('starClusterPlanner', () => {
     assert.equal(zeroPlan.nodes[0].allocatedLayers, 0);
     assert.equal(zeroPlan.nodes[0].allocatedMb, 0);
   });
+
+  it('keeps lazy engram resident and never emits -lzm when mmap is disabled', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const denseModel = GGUF_MODEL_PRESETS.find((m) => m.architecture === 'Dense')!;
+    const lazyModel: GgufModelPreset = {
+      ...denseModel,
+      sizeMb: 20000,
+      lazyEngramMb: 2048,
+    };
+    const baseConfig: BackendTuningConfig = {
+      ...createDefaultBackendTuningConfig(lazyModel),
+      lazyMode: 'on',
+      forceNoMmap: false,
+    };
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, baseConfig);
+    const streamPlan = planStarCluster(nodes, lazyModel, undefined, baseConfig);
+    const noMmapPlan = planStarCluster(nodes, lazyModel, undefined, {
+      ...baseConfig,
+      forceNoMmap: true,
+    });
+
+    assert.equal(noMmapPlan.useNoMmap, true);
+    assert.ok(noMmapPlan.cliArgs.includes('-lm'));
+    assert.ok(!noMmapPlan.cliArgs.includes('-lzm'), 'no-mmap plan must not emit -lzm');
+    assert.ok(
+      noMmapPlan.neededMb > streamPlan.neededMb + 1000,
+      'Engram must stay resident when streaming is unavailable'
+    );
+  });
+
+  it('accounts sub-4GiB engram as resident in auto lazy mode', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const denseModel = GGUF_MODEL_PRESETS.find((m) => m.architecture === 'Dense')!;
+    const lazyModel: GgufModelPreset = {
+      ...denseModel,
+      sizeMb: 20000,
+      lazyEngramMb: 512,
+    };
+    const baseConfig: BackendTuningConfig = {
+      ...createDefaultBackendTuningConfig(lazyModel),
+      lazyMode: 'on',
+      forceNoMmap: false,
+    };
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, baseConfig);
+    const onPlan = planStarCluster(nodes, lazyModel, undefined, baseConfig);
+    const autoPlan = planStarCluster(nodes, lazyModel, undefined, {
+      ...baseConfig,
+      lazyMode: 'auto',
+    });
+
+    assert.ok(
+      autoPlan.neededMb > onPlan.neededMb + 400,
+      'Small auto-mode engram must be accounted as resident'
+    );
+  });
 });

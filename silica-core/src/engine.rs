@@ -374,10 +374,14 @@ impl EngineSupervisor {
                         changed = true;
                     }
                 }
-                "--moe-cache-mib"
+                "-ncmoe"
+                | "--n-cpu-moe"
+                | "--moe-cache-mib"
                 | "--moe-cache-cpu-share"
                 | "--spec-type"
                 | "--spec-draft-n-max"
+                | "--spec-ngram-simple-size-m"
+                | "--spec-ngram-mod-n-max"
                 | "--model-draft" => {
                     let _ = iter.next();
                     changed = true;
@@ -1303,18 +1307,27 @@ mod tests {
             "mmap",
             "-lzm",
             "on",
+            "-ncmoe",
+            "4",
             "--moe-cache-mib",
             "512",
             "--spec-type",
-            "draft-mtp",
+            "ngram-simple",
             "--spec-draft-n-max",
             "3",
+            "--spec-ngram-simple-size-m",
+            "8",
+            "--spec-ngram-mod-n-max",
+            "64",
         ]);
         let out = EngineSupervisor::safe_retry_args(&args).expect("should strip cache/spec");
         assert!(out.windows(2).any(|w| w[0] == "-lm" && w[1] == "mmap"));
         assert!(out.windows(2).any(|w| w[0] == "-lzm" && w[1] == "on"));
+        assert!(!out.iter().any(|a| a == "-ncmoe"));
         assert!(!out.iter().any(|a| a == "--moe-cache-mib"));
         assert!(!out.iter().any(|a| a == "--spec-type"));
+        assert!(!out.iter().any(|a| a == "--spec-ngram-simple-size-m"));
+        assert!(!out.iter().any(|a| a == "--spec-ngram-mod-n-max"));
         assert!(validate_stock_llama_cpp_flags(&out).is_ok());
     }
 

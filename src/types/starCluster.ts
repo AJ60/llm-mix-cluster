@@ -368,6 +368,7 @@ export interface GgufModelPreset {
   mmprojSizeMb?: number;
   masterPinnedOverheadMb?: number;
   lazyEngramMb?: number;
+  lazyEngramExternal?: boolean;
   perLayerProfiles?: LayerMemoryProfile[];
 }
 

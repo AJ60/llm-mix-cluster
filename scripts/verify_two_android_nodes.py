@@ -730,11 +730,11 @@ def main() -> int:
         time.sleep(1.0)
     wait_health(args.master_url)
     active_model_tmp = None
+    assigned_ports: list[int] = []
 
     try:
         active_model_tmp = ensure_active_model(args.master_url, api_token=api_token)
         used_ports: set[int] = set()
-        assigned_ports: list[int] = []
         for serial in serials:
             host_port = pick_free_adb_port(ADB_BIN, serial, port_base, used_ports, PACKAGE)
             assigned_ports.append(host_port)
@@ -796,7 +796,12 @@ def main() -> int:
     finally:
         for index, serial in enumerate(serials):
             adb(serial, "shell", "am", "force-stop", PACKAGE, check=False)
-            for p in (port_base + index, port_base + 10):
+            # pick_free_adb_port can shift a worker off port_base+index; always remove
+            # the triple that was actually forwarded (plus the legacy fallback ports).
+            cleanup_ports = {port_base + index, port_base + 10}
+            if index < len(assigned_ports):
+                cleanup_ports.add(assigned_ports[index])
+            for p in cleanup_ports:
                 adb(serial, "forward", "--remove", f"tcp:{p}", check=False)
                 adb(serial, "forward", "--remove", f"tcp:{p + 2000}", check=False)
                 if args.native_rpc:
