@@ -36,10 +36,38 @@ foreach ($t in $rawTargets) {
     }
 }
 
+function Get-FreeAdbPort([string]$Serial, [int]$BasePort, [System.Collections.Generic.HashSet[int]]$UsedPorts) {
+    $pkgInfo = ((adb -s $Serial shell dumpsys package $pkg 2>$null) | Out-String)
+    $appUid = $null
+    if ($pkgInfo -match "(?:userId|appId)=(\d+)") { $appUid = [int]$Matches[1] }
+    $tcpDump = ((adb -s $Serial shell "cat /proc/net/tcp /proc/net/tcp6" 2>$null) | Out-String)
+    $busy = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($line in ($tcpDump -split "`r?`n")) {
+        $cols = ($line.Trim() -split "\s+")
+        if ($cols.Count -lt 8 -or $cols[0] -eq "sl") { continue }
+        $st = 0
+        try { $st = [Convert]::ToInt32($cols[3], 16) } catch { continue }
+        if (($st -band 0x0F) -ne 0x0A) { continue }
+        $portHex = ($cols[1] -split ":")[-1]
+        $port = 0; $uid = -1
+        try { $port = [Convert]::ToInt32($portHex, 16); $uid = [int]$cols[7] } catch { continue }
+        if ($port -gt 0 -and ($null -eq $appUid -or $uid -ne $appUid)) { [void]$busy.Add($port) }
+    }
+    for ($cand = $BasePort; $cand -le ($BasePort + 80); $cand++) {
+        $triple = @($cand, ($cand + 1000), ($cand + 2000))
+        if (-not ($triple | Where-Object { $UsedPorts.Contains($_) -or $busy.Contains($_) })) {
+            foreach ($p in $triple) { [void]$UsedPorts.Add($p) }
+            return $cand
+        }
+    }
+    return $BasePort
+}
+
+$usedPorts = New-Object 'System.Collections.Generic.HashSet[int]'
 $targets = @($dedup.Values)
 for ($i = 0; $i -lt $targets.Count; $i++) {
     $target = $targets[$i]
-    $controlPort = $basePort + $i
+    $controlPort = Get-FreeAdbPort $target $basePort $usedPorts
     $ggmlPort = $controlPort + 1000
     $httpPort = $controlPort + 2000
 

@@ -560,3 +560,85 @@ class ClusterVmTestHarness:
         if self._tmp_models_dir:
             shutil.rmtree(self._tmp_models_dir, ignore_errors=True)
             self._tmp_models_dir = None
+
+
+def parse_proc_net_tcp_busy_ports(
+    proc_net_text: str, app_uid: int | None = None
+) -> set[int]:
+    """Return listening TCP ports in /proc/net/tcp{,6} not owned by `app_uid`."""
+    busy: set[int] = set()
+    for line in proc_net_text.splitlines():
+        parts = line.split()
+        if len(parts) < 8 or parts[0] == "sl":
+            continue
+        try:
+            st_val = int(parts[3], 16)
+        except ValueError:
+            continue
+        if (st_val & 0x0F) != 0x0A:
+            continue
+        if ":" not in parts[1]:
+            continue
+        _, port_hex = parts[1].rsplit(":", 1)
+        try:
+            port = int(port_hex, 16)
+            uid = int(parts[7])
+        except ValueError:
+            continue
+        if port <= 0:
+            continue
+        if app_uid is not None and uid == app_uid:
+            continue
+        busy.add(port)
+    return busy
+
+
+def query_adb_device_busy_ports(
+    adb_bin: str, serial: str, package: str = "com.aistudio.clusterlab.kxmpzq"
+) -> set[int]:
+    app_uid: int | None = None
+    pkg_res = subprocess.run(
+        [adb_bin, "-s", serial, "shell", "dumpsys", "package", package],
+        capture_output=True,
+        text=True,
+    )
+    if pkg_res.returncode == 0:
+        for line in pkg_res.stdout.splitlines():
+            trimmed = line.strip()
+            for prefix in ("userId=", "appId="):
+                if trimmed.startswith(prefix):
+                    try:
+                        app_uid = int(trimmed[len(prefix) :].split()[0])
+                        break
+                    except ValueError:
+                        pass
+            if app_uid is not None:
+                break
+    tcp_res = subprocess.run(
+        [adb_bin, "-s", serial, "shell", "cat /proc/net/tcp /proc/net/tcp6"],
+        capture_output=True,
+        text=True,
+    )
+    if tcp_res.returncode != 0:
+        return set()
+    return parse_proc_net_tcp_busy_ports(tcp_res.stdout, app_uid=app_uid)
+
+
+def pick_free_adb_port(
+    adb_bin: str,
+    serial: str,
+    base_port: int,
+    used_ports: set[int],
+    package: str = "com.aistudio.clusterlab.kxmpzq",
+) -> int:
+    busy = query_adb_device_busy_ports(adb_bin, serial, package=package)
+    for candidate in range(base_port, base_port + 81):
+        triple = (candidate, candidate + 1000, candidate + 2000)
+        if any(p in used_ports or p in busy for p in triple):
+            continue
+        used_ports.update(triple)
+        return candidate
+    fallback = base_port
+    used_ports.update((fallback, fallback + 1000, fallback + 2000))
+    return fallback
+

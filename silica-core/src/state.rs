@@ -284,7 +284,7 @@ pub async fn save_cluster_state(state: &AppState) {
 pub async fn cached_hardware(state: &AppState) -> hardware::HostHardwareSnapshot {
     let now = std::time::Instant::now();
     if let Some((timestamp, snapshot)) = state.hw_cache.read().await.as_ref() {
-        if now.duration_since(*timestamp) < Duration::from_secs(2) {
+        if now.duration_since(*timestamp) < Duration::from_secs(5) {
             return snapshot.clone();
         }
     }
@@ -298,7 +298,7 @@ pub async fn cached_hardware(state: &AppState) -> hardware::HostHardwareSnapshot
 pub async fn cached_adb_tunnels(state: &AppState) -> Vec<AdbTunnelMapping> {
     let now = std::time::Instant::now();
     if let Some((timestamp, tunnels)) = state.adb_cache.read().await.as_ref() {
-        if now.duration_since(*timestamp) < Duration::from_secs(2) {
+        if now.duration_since(*timestamp) < Duration::from_secs(5) {
             return tunnels.clone();
         }
     }
@@ -1064,7 +1064,10 @@ pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
             "hasMmproj": eng.has_mmproj,
             "mmprojPath": card.as_ref().and_then(|c| c.mmproj_path.clone()),
             "lastError": serde_json::Value::Null,
-            "detectedLlamaBin": serde_json::Value::Null,
+            "detectedLlamaBin": hardware::resolve_llama_server_binary(
+                cfg.binary_path.as_deref(),
+                Some(&cfg.windows_accelerator),
+            ),
             "reloadProgressPct": 0,
             "lastEvent": eng.last_event,
             "stderrTail": eng.stderr_tail,

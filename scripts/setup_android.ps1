@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Automated Host Setup for Android Node(s) over USB ADB or LAN
 .DESCRIPTION
@@ -45,11 +45,49 @@ if ($serials.Count -eq 0) {
     exit 1
 }
 
-# 3. Configure each device
+# 3. Configure each device (deduplicating USB + Wireless ADB, skipping system-occupied ports)
 Write-Host "[2/4] Disabling Android Phantom Process Killer & configuring USB tunnels..." -ForegroundColor Yellow
-for ($i = 0; $i -lt $serials.Count; $i++) {
-    $serial = $serials[$i]
-    $controlPort = $BaseRpcPort + $i
+$pkg = "com.aistudio.clusterlab.kxmpzq"
+function Get-FreeAdbPortTriple([string]$Serial, [int]$BasePort, [System.Collections.Generic.HashSet[int]]$UsedPorts) {
+    $pkgInfo = ((& $adbCmd -s $Serial shell dumpsys package $pkg 2>$null) | Out-String)
+    $appUid = $null
+    if ($pkgInfo -match "(?:userId|appId)=(\d+)") { $appUid = [int]$Matches[1] }
+    $tcpDump = ((& $adbCmd -s $Serial shell "cat /proc/net/tcp /proc/net/tcp6" 2>$null) | Out-String)
+    $busy = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($line in ($tcpDump -split "`r?`n")) {
+        $cols = ($line.Trim() -split "\s+")
+        if ($cols.Count -lt 8 -or $cols[0] -eq "sl") { continue }
+        $st = 0
+        try { $st = [Convert]::ToInt32($cols[3], 16) } catch { continue }
+        if (($st -band 0x0F) -ne 0x0A) { continue }
+        $portHex = ($cols[1] -split ":")[-1]
+        $port = 0; $uid = -1
+        try { $port = [Convert]::ToInt32($portHex, 16); $uid = [int]$cols[7] } catch { continue }
+        if ($port -gt 0 -and ($null -eq $appUid -or $uid -ne $appUid)) { [void]$busy.Add($port) }
+    }
+    for ($cand = $BasePort; $cand -le ($BasePort + 80); $cand++) {
+        $triple = @($cand, ($cand + 1000), ($cand + 2000))
+        if (-not ($triple | Where-Object { $UsedPorts.Contains($_) -or $busy.Contains($_) })) {
+            foreach ($p in $triple) { [void]$UsedPorts.Add($p) }
+            return $cand
+        }
+    }
+    return $BasePort
+}
+
+$byHw = [ordered]@{}
+foreach ($t in $serials) {
+    $hw = ((& $adbCmd -s $t shell getprop ro.serialno 2>$null) | Out-String).Trim()
+    if (-not $hw) { $hw = $t }
+    if (-not $byHw.Contains($hw) -or (($t -notmatch ":") -and ($byHw[$hw] -match ":"))) {
+        $byHw[$hw] = $t
+    }
+}
+$dedupSerials = @($byHw.Values)
+$usedPorts = New-Object 'System.Collections.Generic.HashSet[int]'
+for ($i = 0; $i -lt $dedupSerials.Count; $i++) {
+    $serial = $dedupSerials[$i]
+    $controlPort = Get-FreeAdbPortTriple $serial $BaseRpcPort $usedPorts
     $ggmlPort = $controlPort + 1000
     $httpControlPort = $controlPort + 2000
     try {

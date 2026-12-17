@@ -18,7 +18,7 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 
-from cluster_test_lib import probe_tcp_rpc_handshake  # noqa: E402
+from cluster_test_lib import pick_free_adb_port, probe_tcp_rpc_handshake  # noqa: E402
 
 def _find_adb() -> str:
     found = shutil.which("adb")
@@ -364,6 +364,7 @@ def run_fault_tests(
     secret: str,
     baseline_state: dict,
     api_token: str | None = None,
+    assigned_ports: list[int] | None = None,
 ) -> None:
     print("\nRunning two-Android fault-injection & parity suite...")
     baseline_workers = baseline_state.get("verifiedWorkers", [])
@@ -455,16 +456,17 @@ def run_fault_tests(
     print(f"  [PASS] 3/5 ADB port reassignment recovery ({serials[0]} -> {reassigned_port})")
 
     # 4. Transient disconnect & reconnect recovery on device 1
+    dev1_port = assigned_ports[1] if assigned_ports and len(assigned_ports) > 1 else port_base + 1
     adb(serials[1], "shell", "am", "force-stop", PACKAGE)
-    wait_tcp_closed(port_base + 1, timeout=8.0)
+    wait_tcp_closed(dev1_port, timeout=8.0)
     launch_android_worker(
         serials[1],
-        port_base + 1,
+        dev1_port,
         native_rpc,
         api_token=api_token,
         secret=secret,
     )
-    wait_handshake_ok(port_base + 1, secret)
+    wait_handshake_ok(dev1_port, secret)
     recovered_hw = wait_workers(base_url, len(serials), api_token=api_token)
     if len(recovered_hw.get("verifiedWorkers", [])) < len(serials):
         raise RuntimeError(f"fault-test 4 failed: worker count did not recover: {recovered_hw}")
@@ -731,8 +733,11 @@ def main() -> int:
 
     try:
         active_model_tmp = ensure_active_model(args.master_url, api_token=api_token)
-        for index, serial in enumerate(serials):
-            host_port = port_base + index
+        used_ports: set[int] = set()
+        assigned_ports: list[int] = []
+        for serial in serials:
+            host_port = pick_free_adb_port(ADB_BIN, serial, port_base, used_ports, PACKAGE)
+            assigned_ports.append(host_port)
             print(
                 f"[{serial}] reverse :{MASTER_PORT}, forward {host_port}/{host_port + 1000}/{host_port + 2000}"
             )
@@ -747,15 +752,15 @@ def main() -> int:
             )
 
         time.sleep(1.5)
-        for index in range(len(serials)):
-            wait_handshake_ok(port_base + index, SECRET)
-            verify_worker_control_http(port_base + index + 2000, api_token=api_token)
+        for host_port in assigned_ports:
+            wait_handshake_ok(host_port, SECRET)
+            verify_worker_control_http(host_port + 2000, api_token=api_token)
 
         state = wait_workers(args.master_url, len(serials), api_token=api_token)
         if args.native_rpc:
             state = wait_native_ready(args.master_url, len(serials), api_token=api_token)
             rpc_ports = [
-                int(w.get("ggmlRpcPort") or w.get("ggml_rpc_port") or (port_base + 1000 + i))
+                int(w.get("ggmlRpcPort") or w.get("ggml_rpc_port") or (assigned_ports[i] + 1000))
                 for i, w in enumerate(state.get("verifiedWorkers", []))
             ]
             verify_ggml_rpc_list_devices(rpc_ports, state.get("verifiedWorkers", []))
@@ -769,11 +774,12 @@ def main() -> int:
             run_fault_tests(
                 args.master_url,
                 serials,
-                port_base,
+                assigned_ports[0],
                 args.native_rpc,
                 SECRET,
                 state,
                 api_token=api_token,
+                assigned_ports=assigned_ports,
             )
 
         model_path = args.model or os.environ.get("SILICA_TEST_MODEL")

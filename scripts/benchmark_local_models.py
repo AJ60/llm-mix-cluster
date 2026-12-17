@@ -14,6 +14,8 @@ import urllib.request
 from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+from cluster_test_lib import pick_free_adb_port  # noqa: E402
 MASTER_PORT = 3000
 BASE_URL = f"http://127.0.0.1:{MASTER_PORT}"
 API_TOKEN = os.environ.get("CLUSTER_API_TOKEN", "").strip()
@@ -199,8 +201,9 @@ def adb(serial, *args, check=True):
 def start_workers(handshake_only=False, serials=None):
     serials = (serials if serials is not None else adb_devices())[:10]
     base_port = int(os.environ.get("SILICA_BASE_RPC_PORT", "50055"))
-    for index, serial in enumerate(serials):
-        control_port = base_port + index
+    used_ports = set()
+    for serial in serials:
+        control_port = pick_free_adb_port("adb", serial, base_port, used_ports, PACKAGE)
         ggml_rpc_port = control_port + 1000
         adb(serial, "reverse", f"tcp:{MASTER_PORT}", f"tcp:{MASTER_PORT}")
         adb(serial, "forward", f"tcp:{control_port}", f"tcp:{control_port}")

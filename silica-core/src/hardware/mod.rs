@@ -165,20 +165,79 @@ fn wait_with_timeout(
     }
 }
 
+/// Resolves the preferred `llama-server` executable path.
+/// Honors explicit caller path and `SILICA_LLAMA_SERVER_BINARY` first (preserving test
+/// harnesses), then auto-discovers a native CUDA build on Windows when appropriate.
+pub fn resolve_llama_server_binary(
+    explicit: Option<&str>,
+    accelerator_hint: Option<&str>,
+) -> String {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    if let Ok(env_bin) = std::env::var("SILICA_LLAMA_SERVER_BINARY") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let prefer_cuda = accelerator_hint
+            .map(|h| h.to_ascii_lowercase().contains("cuda") || h.trim().is_empty())
+            .unwrap_or(true);
+        if prefer_cuda {
+            if let Some(cuda_bin) = find_windows_cuda_llama_server() {
+                return cuda_bin;
+            }
+        }
+    }
+    let _ = accelerator_hint;
+    "llama-server".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_cuda_llama_server() -> Option<String> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for var in ["USERPROFILE", "LOCALAPPDATA", "ProgramFiles"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                roots.push(std::path::PathBuf::from(val));
+            }
+        }
+    }
+    roots.push(std::path::PathBuf::from("C:\\"));
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !(dir_name.contains("llama.cpp") && dir_name.contains("cuda")) {
+                continue;
+            }
+            for rel in ["llama-server.exe", "build\\bin\\llama-server.exe"] {
+                let exe = path.join(rel);
+                if exe.is_file() {
+                    candidates.push((dir_name.clone(), exe.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
 pub fn probe_llama_local_devices(
     binary_path: Option<&str>,
     host_total_ram_mb: f64,
 ) -> Vec<LocalGpuDevice> {
-    let bin = binary_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("SILICA_LLAMA_SERVER_BINARY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "llama-server".to_string());
+    let bin = resolve_llama_server_binary(binary_path, None);
     type GpuCacheMap = Mutex<HashMap<String, (Instant, Vec<LocalGpuDevice>)>>;
     static CACHE: OnceLock<GpuCacheMap> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -318,5 +377,12 @@ mod tests {
         let (tot, free) = apply_uma_vram_fallback(None, 0.0, 0.0, 16384.0, 8192.0);
         assert!((tot - 0.0).abs() < 1e-9);
         assert!((free - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resolve_binary_honors_explicit_path_first() {
+        let resolved =
+            resolve_llama_server_binary(Some("C:\\custom\\llama-server.exe"), Some("CUDA 12.6"));
+        assert_eq!(resolved, "C:\\custom\\llama-server.exe");
     }
 }

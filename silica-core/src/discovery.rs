@@ -205,6 +205,13 @@ impl WorkerRegistry {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
 
+        let is_loopback_probe = sock_addr.ip().is_loopback();
+        let probe_timeout = if is_loopback_probe {
+            Duration::from_millis(900)
+        } else {
+            Duration::from_millis(1800)
+        };
+
         let (frame, link, bw_probe_ts) = if browser_worker {
             (
                 GgufHandshakeFrame {
@@ -232,7 +239,7 @@ impl WorkerRegistry {
                 let bg_secret = self.cluster_secret.clone();
                 tokio::spawn(async move {
                     if let Ok(Ok(measured_mbps)) = tokio::task::spawn_blocking(move || {
-                        probe_worker_bandwidth(sock_addr, &bg_secret, Duration::from_millis(3000))
+                        probe_worker_bandwidth(sock_addr, &bg_secret, probe_timeout)
                     })
                     .await
                     {
@@ -251,12 +258,10 @@ impl WorkerRegistry {
             }
             let secret = self.cluster_secret.clone();
             let probe_res = tokio::task::spawn_blocking(move || {
-                probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000)).or_else(
-                    |_| {
-                        std::thread::sleep(Duration::from_millis(250));
-                        probe_worker_handshake(sock_addr, &secret, Duration::from_millis(3000))
-                    },
-                )
+                probe_worker_handshake(sock_addr, &secret, probe_timeout).or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(120));
+                    probe_worker_handshake(sock_addr, &secret, probe_timeout)
+                })
             })
             .await
             .map_err(|e| format!("Handshake task panicked: {}", e))?;
@@ -317,7 +322,7 @@ impl WorkerRegistry {
         } else {
             let secret = self.cluster_secret.clone();
             tokio::task::spawn_blocking(move || {
-                probe_worker_link_quality(sock_addr, &secret, Duration::from_millis(3000))
+                probe_worker_link_quality(sock_addr, &secret, probe_timeout)
             })
             .await
             .map_err(|e| format!("Handshake task panicked: {}", e))?
@@ -715,15 +720,152 @@ fn list_adb_serials() -> Vec<String> {
     })
 }
 
+static ADB_ASSIGNED_PORTS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, u16>>> =
+    std::sync::OnceLock::new();
+
+fn adb_assigned_ports_cache() -> &'static std::sync::Mutex<BTreeMap<String, u16>> {
+    ADB_ASSIGNED_PORTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Parses `/proc/net/tcp` and `/proc/net/tcp6` output to find all listening TCP ports
+/// owned by *other* UIDs (for example Qualcomm system/RIL `uid 1001` holding `50055..50061`).
+/// Supports both standard `0A` (`TCP_LISTEN`) and Android kernel `8A` (`0x80 | 0x0A`) states.
+pub fn parse_proc_net_tcp_busy_ports(
+    proc_net_text: &str,
+    app_uid: Option<u32>,
+) -> std::collections::HashSet<u16> {
+    let mut busy = std::collections::HashSet::new();
+    for line in proc_net_text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 8 || parts[0] == "sl" {
+            continue;
+        }
+        let Ok(st_byte) = u8::from_str_radix(parts[3], 16) else {
+            continue;
+        };
+        if (st_byte & 0x0F) != 0x0A {
+            continue;
+        }
+        let Some((_, port_hex)) = parts[1].rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let uid_opt = parts[7].parse::<u32>().ok();
+        let owned_by_our_app = app_uid.is_some() && uid_opt == app_uid;
+        if !owned_by_our_app {
+            busy.insert(port);
+        }
+    }
+    busy
+}
+
+/// Picks the lowest control port `c >= base_port` whose triple `(c, c+1000, c+2000)` does not
+/// collide with already-allocated worker triples, non-Silica device listeners, or host listeners.
+pub fn pick_free_adb_triple(
+    base_port: u16,
+    used_ports: &std::collections::HashSet<u16>,
+    device_busy_ports: &std::collections::HashSet<u16>,
+    host_busy_ports: &std::collections::HashSet<u16>,
+) -> u16 {
+    for candidate in base_port..=base_port.saturating_add(80) {
+        let Some(ggml) = candidate.checked_add(1000) else {
+            continue;
+        };
+        let Some(ctrl) = candidate.checked_add(2000) else {
+            continue;
+        };
+        let collision = [candidate, ggml, ctrl].iter().any(|p| {
+            used_ports.contains(p) || device_busy_ports.contains(p) || host_busy_ports.contains(p)
+        });
+        if !collision {
+            return candidate;
+        }
+    }
+    base_port
+}
+
+fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
+    let out = Command::new("adb")
+        .args(["-s", serial, "shell", "dumpsys", "package", package])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("userId=")
+            .or_else(|| trimmed.strip_prefix("appId="))
+        {
+            if let Ok(uid) = rest.split_whitespace().next().unwrap_or("").parse::<u32>() {
+                return Some(uid);
+            }
+        }
+    }
+    None
+}
+
+fn query_device_busy_ports(serial: &str, app_uid: Option<u32>) -> std::collections::HashSet<u16> {
+    let Ok(out) = Command::new("adb")
+        .args(["-s", serial, "shell", "cat /proc/net/tcp /proc/net/tcp6"])
+        .output()
+    else {
+        return std::collections::HashSet::new();
+    };
+    if !out.status.success() {
+        return std::collections::HashSet::new();
+    }
+    parse_proc_net_tcp_busy_ports(&String::from_utf8_lossy(&out.stdout), app_uid)
+}
+
+fn is_host_loopback_port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 /// Pure read of the expected per-device tunnels. Never mutates ADB state, so it is
 /// safe to call from the hot `/api/cluster/hardware` path.
 pub fn read_adb_tunnels() -> Vec<AdbTunnelMapping> {
     let base_port = adb_base_port();
-    list_adb_serials()
+    let serials = list_adb_serials();
+    let cached = adb_assigned_ports_cache()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut used = std::collections::HashSet::new();
+    for s in &serials {
+        if let Some(&p) = cached.get(s) {
+            used.insert(p);
+            used.insert(p.saturating_add(1000));
+            used.insert(p.saturating_add(2000));
+        }
+    }
+    serials
         .into_iter()
         .enumerate()
         .map(|(index, serial)| {
-            let (control_port, rpc_port) = adb_tunnel_ports(base_port, index);
+            let control_port = if let Some(&p) = cached.get(&serial) {
+                p
+            } else {
+                let (default_c, _) = adb_tunnel_ports(base_port, index);
+                if used.contains(&default_c) {
+                    pick_free_adb_triple(
+                        base_port,
+                        &used,
+                        &std::collections::HashSet::new(),
+                        &std::collections::HashSet::new(),
+                    )
+                } else {
+                    used.insert(default_c);
+                    default_c
+                }
+            };
+            let rpc_port = control_port.saturating_add(1000);
             AdbTunnelMapping {
                 serial,
                 control_port,
@@ -784,7 +926,8 @@ fn adb_reverse_present(serial: &str, guest_port: u16) -> bool {
 }
 
 /// Ensures `adb reverse` and `adb forward` tunnels exist for all attached devices
-/// without restarting already-running worker processes.
+/// without restarting already-running worker processes, dynamically skipping device
+/// or host port collisions (e.g. RIL/system daemons holding `50056..50061`).
 pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
     let serials = list_adb_serials();
     if serials.is_empty() {
@@ -796,9 +939,30 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
+    let mut used_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut mappings = Vec::with_capacity(serials.len());
-    for (index, serial) in serials.iter().enumerate() {
-        let (control_port, rpc_port) = adb_tunnel_ports(base_port, index);
+    let mut new_cache: BTreeMap<String, u16> = BTreeMap::new();
+    for serial in &serials {
+        let package = detect_cluster_package(serial);
+        let app_uid = query_device_app_uid(serial, &package);
+        let device_busy = query_device_busy_ports(serial, app_uid);
+        let mut host_busy = std::collections::HashSet::new();
+        for p in base_port..=base_port.saturating_add(80) {
+            for offset in [0u16, 1000, 2000] {
+                let port = p.saturating_add(offset);
+                let already_forwarded_to_self = adb_forward_present(&existing, serial, port);
+                if !already_forwarded_to_self && !is_host_loopback_port_free(port) {
+                    host_busy.insert(port);
+                }
+            }
+        }
+        let control_port = pick_free_adb_triple(base_port, &used_ports, &device_busy, &host_busy);
+        let rpc_port = control_port.saturating_add(1000);
+        let http_port = adb_http_control_port(control_port);
+        used_ports.insert(control_port);
+        used_ports.insert(rpc_port);
+        used_ports.insert(http_port);
+        new_cache.insert(serial.clone(), control_port);
         if !adb_reverse_present(serial, 3000) {
             let _ = Command::new("adb")
                 .args([
@@ -812,12 +976,15 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         }
         ensure_forward(&existing, serial, control_port);
         ensure_forward(&existing, serial, rpc_port);
-        ensure_forward(&existing, serial, adb_http_control_port(control_port));
+        ensure_forward(&existing, serial, http_port);
         mappings.push(AdbTunnelMapping {
             serial: serial.clone(),
             control_port,
             rpc_port,
         });
+    }
+    if let Ok(mut guard) = adb_assigned_ports_cache().lock() {
+        *guard = new_cache;
     }
     mappings
 }
@@ -1285,5 +1452,25 @@ mod tests {
         );
         assert!((default_transport_rtt_ms(&LinkTransport::UsbC) - 12.0).abs() < 1e-6);
         assert!((default_transport_rtt_ms(&LinkTransport::Ethernet1G) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skips_system_uid_listening_ports_when_picking_adb_triple() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+  29: 00000000000000000000000000000000:C388 00000000000000000000000000000000:0000 8A 00000000:00000000 00:00000000 00000000  1001 0 1 0 0 0\n\
+  30: 00000000000000000000000000000000:C389 00000000000000000000000000000000:0000 8A 00000000:00000000 00:00000000 00000000  1001 0 1 0 0 0\n\
+  31: 0100007F:C387 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10163 0 1 0 0 0\n";
+        let busy = parse_proc_net_tcp_busy_ports(sample, Some(10163));
+        assert!(busy.contains(&50056));
+        assert!(busy.contains(&50057));
+        assert!(!busy.contains(&50055));
+
+        let mut used = std::collections::HashSet::new();
+        used.insert(50055);
+        used.insert(51055);
+        used.insert(52055);
+        let picked = pick_free_adb_triple(50055, &used, &busy, &std::collections::HashSet::new());
+        assert_eq!(picked, 50058);
     }
 }

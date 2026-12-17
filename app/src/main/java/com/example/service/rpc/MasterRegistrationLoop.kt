@@ -173,7 +173,7 @@ object MasterRegistrationLoop {
         val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 3000
-            readTimeout = 8000
+            readTimeout = 12000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             bearerToken?.takeIf { it.isNotBlank() }?.let { tok ->

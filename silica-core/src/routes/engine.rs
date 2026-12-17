@@ -539,18 +539,10 @@ pub async fn execute_transactional_reload(
         flag: Arc::clone(&state.reload_in_progress),
     };
 
-    let binary = cfg
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("SILICA_LLAMA_SERVER_BINARY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "llama-server".to_string());
+    let binary = crate::hardware::resolve_llama_server_binary(
+        cfg.binary_path.as_deref(),
+        Some(&cfg.windows_accelerator),
+    );
     let epoch = state.assignment_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     report_reload_progress(&state, None, "planning", 45, "Layer placement planned").await;
 
@@ -1592,8 +1584,7 @@ pub async fn failover_config_handler(
 }
 
 pub async fn engine_binaries_handler() -> impl IntoResponse {
-    let binary =
-        std::env::var("SILICA_LLAMA_SERVER_BINARY").unwrap_or_else(|_| "llama-server".to_string());
+    let binary = crate::hardware::resolve_llama_server_binary(None, None);
     Json(serde_json::json!({ "binaries": [binary] }))
 }
 

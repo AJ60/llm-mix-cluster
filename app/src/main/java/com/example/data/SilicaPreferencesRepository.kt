@@ -14,16 +14,21 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.service.DynamicLoadBalancer
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private const val PREFS_NAME = "silica_cluster_engine_prefs"
 private val prefsDataStoreLock = Any()
 private val prefsDataStoresByPath = ConcurrentHashMap<String, DataStore<Preferences>>()
+private val prefsWriteMutex = Mutex()
 
 private fun getOrCreateSilicaPrefsDataStore(context: Context): DataStore<Preferences> {
     val appCtx = context.applicationContext ?: context
@@ -132,62 +137,76 @@ class SilicaPreferencesRepository(private val context: Context) {
     }
 
     suspend fun updateConfig(transform: (SilicaEngineConfig) -> SilicaEngineConfig) {
-        prefsDataStore.edit { prefs ->
-            val current = SilicaEngineConfig(
-                nodeRole = prefs[Keys.NODE_ROLE] ?: "WORKER",
-                selectedModelId = prefs[Keys.SELECTED_MODEL_ID] ?: "small-1.5b",
-                localGgufUri = prefs[Keys.LOCAL_GGUF_URI] ?: "",
-                localGgufName = prefs[Keys.LOCAL_GGUF_NAME] ?: "",
-                threadCountOverride = prefs[Keys.THREAD_OVERRIDE] ?: 0,
-                safeRamPercent = DynamicLoadBalancer.clampSafeRamPercent(
-                    prefs[Keys.SAFE_RAM_PERCENT] ?: DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT
-                ),
-                contextLength = prefs[Keys.CONTEXT_LENGTH] ?: 4096,
-                kvCacheQuant = prefs[Keys.KV_CACHE_QUANT] ?: "Q8_0",
-                usbBridgeOnly = prefs[Keys.USB_BRIDGE_ONLY] ?: true,
-                masterBaseUrl = prefs[Keys.MASTER_BASE_URL] ?: "http://127.0.0.1:3000",
-                clusterSecret = prefs[Keys.CLUSTER_SECRET] ?: "clusterd-default-hmac-key",
-                tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
-                tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
-                tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
-                tensorCacheLowFlashAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] ?: true,
-                tensorCacheLowFlashThresholdMb = (prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] ?: 500).coerceIn(100, 4096),
-                tensorCacheMaxAgeAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] ?: false,
-                tensorCacheMaxAgeHours = (prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] ?: 168).coerceIn(1, 2160),
-                pinnedCacheModelKeys = prefs[Keys.PINNED_CACHE_MODELS] ?: emptySet(),
-                temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0f, 1.5f),
-                systemPrompt = prefs[Keys.SYSTEM_PROMPT]
-                    ?: "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
-                darkTheme = prefs[Keys.DARK_THEME] ?: true,
-                onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-                webToolsEnabled = prefs[Keys.WEB_TOOLS_ENABLED] ?: false
-            )
-            val next = transform(current)
-            prefs[Keys.NODE_ROLE] = next.nodeRole
-            prefs[Keys.SELECTED_MODEL_ID] = next.selectedModelId
-            prefs[Keys.LOCAL_GGUF_URI] = next.localGgufUri
-            prefs[Keys.LOCAL_GGUF_NAME] = next.localGgufName
-            prefs[Keys.THREAD_OVERRIDE] = next.threadCountOverride.coerceAtLeast(0)
-            prefs[Keys.SAFE_RAM_PERCENT] =
-                DynamicLoadBalancer.clampSafeRamPercent(next.safeRamPercent)
-            prefs[Keys.CONTEXT_LENGTH] = next.contextLength
-            prefs[Keys.KV_CACHE_QUANT] = next.kvCacheQuant
-            prefs[Keys.USB_BRIDGE_ONLY] = next.usbBridgeOnly
-            prefs[Keys.MASTER_BASE_URL] = next.masterBaseUrl.trim().trimEnd('/')
-            prefs[Keys.CLUSTER_SECRET] = next.clusterSecret
-            prefs[Keys.TENSOR_CACHE_ENABLED] = next.tensorCacheEnabled
-            prefs[Keys.TENSOR_CACHE_CAP_MB] = next.tensorCacheCapMb.coerceIn(256, 8192)
-            prefs[Keys.TENSOR_CACHE_AUTO_EVICT] = next.tensorCacheAutoEvictEnabled
-            prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] = next.tensorCacheLowFlashAutoEvictEnabled
-            prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] = next.tensorCacheLowFlashThresholdMb.coerceIn(100, 4096)
-            prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] = next.tensorCacheMaxAgeAutoEvictEnabled
-            prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] = next.tensorCacheMaxAgeHours.coerceIn(1, 2160)
-            prefs[Keys.PINNED_CACHE_MODELS] = next.pinnedCacheModelKeys
-            prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 1.5f)
-            prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
-            prefs[Keys.DARK_THEME] = next.darkTheme
-            prefs[Keys.ONBOARDING_COMPLETED] = next.onboardingCompleted
-            prefs[Keys.WEB_TOOLS_ENABLED] = next.webToolsEnabled
+        prefsWriteMutex.withLock {
+            var attempt = 0
+            while (true) {
+                try {
+                    prefsDataStore.edit { prefs ->
+                        val current = SilicaEngineConfig(
+                            nodeRole = prefs[Keys.NODE_ROLE] ?: "WORKER",
+                            selectedModelId = prefs[Keys.SELECTED_MODEL_ID] ?: "small-1.5b",
+                            localGgufUri = prefs[Keys.LOCAL_GGUF_URI] ?: "",
+                            localGgufName = prefs[Keys.LOCAL_GGUF_NAME] ?: "",
+                            threadCountOverride = prefs[Keys.THREAD_OVERRIDE] ?: 0,
+                            safeRamPercent = DynamicLoadBalancer.clampSafeRamPercent(
+                                prefs[Keys.SAFE_RAM_PERCENT] ?: DynamicLoadBalancer.SAFE_RAM_PERCENT_DEFAULT
+                            ),
+                            contextLength = prefs[Keys.CONTEXT_LENGTH] ?: 4096,
+                            kvCacheQuant = prefs[Keys.KV_CACHE_QUANT] ?: "Q8_0",
+                            usbBridgeOnly = prefs[Keys.USB_BRIDGE_ONLY] ?: true,
+                            masterBaseUrl = prefs[Keys.MASTER_BASE_URL] ?: "http://127.0.0.1:3000",
+                            clusterSecret = prefs[Keys.CLUSTER_SECRET] ?: "clusterd-default-hmac-key",
+                            tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
+                            tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
+                            tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
+                            tensorCacheLowFlashAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] ?: true,
+                            tensorCacheLowFlashThresholdMb = (prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] ?: 500).coerceIn(100, 4096),
+                            tensorCacheMaxAgeAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] ?: false,
+                            tensorCacheMaxAgeHours = (prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] ?: 168).coerceIn(1, 2160),
+                            pinnedCacheModelKeys = prefs[Keys.PINNED_CACHE_MODELS] ?: emptySet(),
+                            temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0f, 1.5f),
+                            systemPrompt = prefs[Keys.SYSTEM_PROMPT]
+                                ?: "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
+                            darkTheme = prefs[Keys.DARK_THEME] ?: true,
+                            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+                            webToolsEnabled = prefs[Keys.WEB_TOOLS_ENABLED] ?: false
+                        )
+                        val next = transform(current)
+                        prefs[Keys.NODE_ROLE] = next.nodeRole
+                        prefs[Keys.SELECTED_MODEL_ID] = next.selectedModelId
+                        prefs[Keys.LOCAL_GGUF_URI] = next.localGgufUri
+                        prefs[Keys.LOCAL_GGUF_NAME] = next.localGgufName
+                        prefs[Keys.THREAD_OVERRIDE] = next.threadCountOverride.coerceAtLeast(0)
+                        prefs[Keys.SAFE_RAM_PERCENT] =
+                            DynamicLoadBalancer.clampSafeRamPercent(next.safeRamPercent)
+                        prefs[Keys.CONTEXT_LENGTH] = next.contextLength
+                        prefs[Keys.KV_CACHE_QUANT] = next.kvCacheQuant
+                        prefs[Keys.USB_BRIDGE_ONLY] = next.usbBridgeOnly
+                        prefs[Keys.MASTER_BASE_URL] = next.masterBaseUrl.trim().trimEnd('/')
+                        prefs[Keys.CLUSTER_SECRET] = next.clusterSecret
+                        prefs[Keys.TENSOR_CACHE_ENABLED] = next.tensorCacheEnabled
+                        prefs[Keys.TENSOR_CACHE_CAP_MB] = next.tensorCacheCapMb.coerceIn(256, 8192)
+                        prefs[Keys.TENSOR_CACHE_AUTO_EVICT] = next.tensorCacheAutoEvictEnabled
+                        prefs[Keys.TENSOR_CACHE_LOW_FLASH_AUTO_EVICT] = next.tensorCacheLowFlashAutoEvictEnabled
+                        prefs[Keys.TENSOR_CACHE_LOW_FLASH_THRESHOLD_MB] = next.tensorCacheLowFlashThresholdMb.coerceIn(100, 4096)
+                        prefs[Keys.TENSOR_CACHE_MAX_AGE_AUTO_EVICT] = next.tensorCacheMaxAgeAutoEvictEnabled
+                        prefs[Keys.TENSOR_CACHE_MAX_AGE_HOURS] = next.tensorCacheMaxAgeHours.coerceIn(1, 2160)
+                        prefs[Keys.PINNED_CACHE_MODELS] = next.pinnedCacheModelKeys
+                        prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 1.5f)
+                        prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
+                        prefs[Keys.DARK_THEME] = next.darkTheme
+                        prefs[Keys.ONBOARDING_COMPLETED] = next.onboardingCompleted
+                        prefs[Keys.WEB_TOOLS_ENABLED] = next.webToolsEnabled
+                    }
+                    return@withLock
+                } catch (ioe: IOException) {
+                    if (attempt >= 4 || ioe.message?.contains("Unable to rename") != true) {
+                        throw ioe
+                    }
+                    attempt += 1
+                    delay(25L * attempt)
+                }
+            }
         }
     }
 }

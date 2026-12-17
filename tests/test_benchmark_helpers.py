@@ -219,6 +219,18 @@ class CliArgTests(unittest.TestCase):
         )
         self.assertIsNone(bench.extract_cli_flag(args, "-ngl"))
 
+    def test_parse_proc_net_tcp_busy_ports_skips_system_uid_listeners(self):
+        import cluster_test_lib as ctl
+
+        sample = (
+            "  sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n"
+            "  29: 00000000000000000000000000000000:C388 0000:0000 8A 0:0 0:0 0 1001 0 1\n"
+            "  30: 0100007F:C387 0000:0000 0A 0:0 0:0 0 10163 0 1\n"
+        )
+        busy = ctl.parse_proc_net_tcp_busy_ports(sample, app_uid=10163)
+        self.assertIn(50056, busy)
+        self.assertNotIn(50055, busy)
+
 
 if __name__ == "__main__":
     unittest.main()

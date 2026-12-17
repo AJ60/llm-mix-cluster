@@ -36,12 +36,51 @@ for TARGET in $RAW_TARGETS; do
     fi
 done
 
+pick_free_port() {
+    local target="$1"
+    local base="$2"
+    shift 2
+    local used="$*"
+    local app_uid=""
+    app_uid=$(adb -s "$target" shell dumpsys package "$PKG" 2>/dev/null | sed -n 's/.*\(userId\|appId\)=\([0-9][0-9]*\).*/\2/p' | head -n1 || true)
+    local busy=""
+    busy=$(adb -s "$target" shell "cat /proc/net/tcp /proc/net/tcp6" 2>/dev/null | awk -v au="$app_uid" '
+        NR>1 && $1!="sl" && NF>=8 {
+            st = strtonum("0x"$4)
+            if (and(st, 15) == 10) {
+                n = split($2, a, ":")
+                p = strtonum("0x"a[n])
+                u = $8 + 0
+                if (p > 0 && (au == "" || u != au + 0)) print p
+            }
+        }' || true)
+    local cand
+    for ((cand=base; cand<=base+80; cand++)); do
+        local g=$((cand + 1000))
+        local h=$((cand + 2000))
+        local hit=0
+        for p in $cand $g $h; do
+            if grep -qw "$p" <<<"$used $busy"; then
+                hit=1
+                break
+            fi
+        done
+        if [ "$hit" -eq 0 ]; then
+            echo "$cand"
+            return
+        fi
+    done
+    echo "$base"
+}
+
+USED_PORTS=""
 IDX=0
 for HW_SERIAL in "${ORDERED_TARGETS[@]}"; do
     TARGET="${SERIAL_MAP[$HW_SERIAL]}"
-    CTRL_PORT=$((BASE_PORT + IDX))
+    CTRL_PORT=$(pick_free_port "$TARGET" "$BASE_PORT" "$USED_PORTS")
     GGML_PORT=$((CTRL_PORT + 1000))
     HTTP_PORT=$((CTRL_PORT + 2000))
+    USED_PORTS="$USED_PORTS $CTRL_PORT $GGML_PORT $HTTP_PORT"
     echo "[OK] Provisioning Android device #$IDX ($HW_SERIAL via $TARGET): v11=$CTRL_PORT ggml=$GGML_PORT http=$HTTP_PORT"
 
     adb -s "$TARGET" shell "settings put global settings_enable_monitor_phantom_procs false" >/dev/null 2>&1 || true

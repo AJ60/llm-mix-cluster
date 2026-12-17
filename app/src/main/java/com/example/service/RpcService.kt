@@ -1658,10 +1658,15 @@ class RpcService : Service(), ComponentCallbacks2 {
     @Volatile private var measuredMemBwGbps: Double = 0.0
     @Volatile private var lastAppliedAssignmentEpoch: Long = 0L
     @Volatile private var lastResidency: LayerResidency? = null
+    private val registerInFlight = AtomicBoolean(false)
 
     private fun hasResidentWorkerShard(): Boolean {
         val ls = WorkerLoadController.snapshot()
-        return ls.assignedLayers > 0 && ls.phase != "idle" && ls.phase != "failed"
+        if (ls.assignedLayers > 0 && ls.phase != "idle" && ls.phase != "failed") {
+            return true
+        }
+        val alive = runCatching { nativeProcess?.isAlive == true }.getOrDefault(false)
+        return alive && _telemetry.value.workerVmRssMb >= 64L
     }
     @Volatile private var lastSampledTempC: Float = Float.NaN
     @Volatile private var lastSampledTempEpochMs: Long = 0L
@@ -2434,9 +2439,14 @@ class RpcService : Service(), ComponentCallbacks2 {
     private fun writeHttpJsonResponse(out: OutputStream, status: Int, body: String) =
         WorkerControlHttpServer.writeHttpJsonResponse(out, status, body)
 
-    private fun isPortFree(port: Int): Boolean {
+    private fun isPortFree(port: Int, hostIp: String = "0.0.0.0"): Boolean {
+        if (port !in 1..65535) return false
         return try {
-            ServerSocket(port).use { true }
+            ServerSocket().use { sock ->
+                sock.reuseAddress = true
+                sock.bind(InetSocketAddress(hostIp, port))
+                true
+            }
         } catch (_: Exception) {
             false
         }
@@ -2449,8 +2459,12 @@ class RpcService : Service(), ComponentCallbacks2 {
     ) {
         rpcServerJob?.cancel()
         runCatching { serverSocket?.close() }
-        runCatching { nativeProcess?.destroyForcibly() }
-        runCatching { secondaryCpuProcess?.destroyForcibly() }
+        serverSocket = null
+        val prevNative = nativeProcess
+        val prevSecondary = secondaryCpuProcess
+        runCatching { prevNative?.destroyForcibly() }
+        runCatching { prevSecondary?.destroyForcibly() }
+        nativeProcess = null
         secondaryCpuProcess = null
         secondaryCpuGgmlPort = 0
         secondaryCpuSafeCapMb = 0L
@@ -2468,11 +2482,25 @@ class RpcService : Service(), ComponentCallbacks2 {
         val (activeBin, nativeDir) = resolveNativeRpcBinary()
 
         rpcServerJob = serviceScope.launch(Dispatchers.IO) {
+            runCatching { prevNative?.waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            runCatching { prevSecondary?.waitFor(400, java.util.concurrent.TimeUnit.MILLISECONDS) }
             val cacheDir = TensorCacheManager.getCacheDir(applicationContext)
             var chosenPort = effectiveRpcPort()
+            val bindCheckHost = if (usbOnly) "127.0.0.1" else "0.0.0.0"
+
+            // Wait briefly for kernel socket teardown on our pinned ADB/control port before
+            // treating the port as occupied by an external process.
+            var portAvailable = isPortFree(chosenPort, bindCheckHost)
+            if (!portAvailable && prevNative != null) {
+                repeat(20) {
+                    if (!isActive || portAvailable) return@repeat
+                    delay(75L)
+                    portAvailable = isPortFree(chosenPort, bindCheckHost)
+                }
+            }
 
             // If port is already bound (e.g. orphan process or system daemon), check if it's a live Silica RPC server
-            if (!isPortFree(chosenPort)) {
+            if (!portAvailable) {
                 val isRpcAlive = try {
                     Socket().use { s ->
                         s.soTimeout = 600
@@ -2498,13 +2526,15 @@ class RpcService : Service(), ComponentCallbacks2 {
                         )
                     }
                     updateNotification()
-                    while (isActive && !isPortFree(chosenPort)) {
+                    while (isActive && !isPortFree(chosenPort, bindCheckHost)) {
                         delay(2500L)
                     }
                     if (!isActive) return@launch
                 } else {
-                    val fallbackPort = ((chosenPort + 1)..(chosenPort + 30)).firstOrNull { candidate ->
-                        isPortFree(candidate) && isPortFree(candidate + 1000) && isPortFree(candidate + 2000)
+                    val fallbackPort = ((chosenPort + 1)..(chosenPort + 40)).firstOrNull { candidate ->
+                        isPortFree(candidate, bindCheckHost) &&
+                            isPortFree(candidate + 1000, bindCheckHost) &&
+                            isPortFree(candidate + 2000, bindCheckHost)
                     }
                     if (fallbackPort != null) {
                         appendLog("Port $chosenPort is occupied by another process — switching RPC listener to free port $fallbackPort.")
@@ -2807,6 +2837,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                                     lines.forEach { line ->
                                         appendLog("[rpc] $line")
                                         applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
+                                        if (line.contains("Starting RPC server")) {
+                                            lastPairedMasterHostPort?.let { master ->
+                                                notifyMasterViaUdpOrHttp(master, usbOnly)
+                                            }
+                                        }
                                         if (useGpu && VulkanComputeProber.isVulkan16BitStorageFailureLine(line)) {
                                             if (vulkanRuntimeFailureDetected.compareAndSet(false, true)) {
                                                 appendLog("[vulkan-guard] Runtime Vulkan VK_KHR_16bit_storage/driver fault -> triggering immediate ARM NEON fallback")
@@ -2823,6 +2858,11 @@ class RpcService : Service(), ComponentCallbacks2 {
                                     lines.forEach { line ->
                                         appendLog("[rpc] $line")
                                         applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
+                                        if (line.contains("Starting RPC server")) {
+                                            lastPairedMasterHostPort?.let { master ->
+                                                notifyMasterViaUdpOrHttp(master, usbOnly)
+                                            }
+                                        }
                                         if (useGpu && VulkanComputeProber.isVulkan16BitStorageFailureLine(line)) {
                                             if (vulkanRuntimeFailureDetected.compareAndSet(false, true)) {
                                                 appendLog("[vulkan-guard] Runtime Vulkan error detected -> triggering immediate ARM NEON fallback")
@@ -3211,7 +3251,10 @@ class RpcService : Service(), ComponentCallbacks2 {
 
                         if (threadsChanged || ctxChanged || tierChanged || shedFlagChanged) {
                             nextThermalThrottleThreads = desiredThrottle
-                            if (decision.shouldReloadRpcProcess) {
+                            val isStepDown = decision.tier == ThermalScalingTier.THROTTLE_HOT ||
+                                decision.shouldShedLayers ||
+                                (desiredThrottle in 1 until current.thermalThrottleThreads)
+                            if (decision.shouldReloadRpcProcess && (isStepDown || nativeProcess?.isAlive != true)) {
                                 triggerThermalThreadReload = true
                             }
                             appendLog("[load-balancer] ${decision.tier.label}: ${decision.reason} (availRam=${mem.availableMb}MB, status=${bat.thermalStatusLabel}, reload=$triggerThermalThreadReload)")
@@ -3697,7 +3740,9 @@ class RpcService : Service(), ComponentCallbacks2 {
     }
 
     internal fun notifyMasterViaUdpOrHttp(masterHostPort: String, isUsb: Boolean = false) {
+        if (!registerInFlight.compareAndSet(false, true)) return
         serviceScope.launch {
+          try {
             val host = masterHostPort.substringBefore(":")
             val httpPort = masterHostPort.substringAfter(":", "3000").toIntOrNull() ?: 3000
 
@@ -3994,8 +4039,12 @@ class RpcService : Service(), ComponentCallbacks2 {
                                                     )
                                                 }
                                                 val threadsActuallyChanged = reconciled.targetThreads != activePrevThreads
+                                                val isStepDown = reconciled.tier == ThermalScalingTier.THROTTLE_HOT ||
+                                                    reconciled.shouldShedLayers ||
+                                                    reconciled.targetThreads < activePrevThreads
                                                 if (reconciled.shouldReloadRpcProcess &&
                                                     threadsActuallyChanged &&
+                                                    (isStepDown || nativeProcess?.isAlive != true) &&
                                                     (curState.workerState == WorkerRunState.RUNNING_USB || curState.workerState == WorkerRunState.RUNNING_WIFI)
                                                 ) {
                                                     if (hasResidentWorkerShard()) {
@@ -4026,6 +4075,9 @@ class RpcService : Service(), ComponentCallbacks2 {
                     if (ok) break
                 }
             }.onFailure { appendLog("notify payload error -> ${it::class.simpleName}: ${it.message}") }
+          } finally {
+            registerInFlight.set(false)
+          }
         }
     }
 

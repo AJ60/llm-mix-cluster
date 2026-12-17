@@ -1211,11 +1211,20 @@ pub fn compute_cluster_plan(
         .collect();
     let low_vram_gpu = master_vram_total > 0.0 && master_vram_total <= 4300.0;
     let quantized_kv = cfg.kv_cache_quant != "f16";
+    let has_cuda_dgpu = active_indices
+        .first()
+        .and_then(|&idx| evaluated.get(idx))
+        .map(|(n, _, _, _)| {
+            n.local_gpus
+                .iter()
+                .any(|g| g.is_discrete && g.dev_id.to_ascii_uppercase().starts_with("CUDA"))
+        })
+        .unwrap_or(false);
     let auto_nkvo = cfg.no_kv_offload.unwrap_or_else(|| {
         let low_vram_long_ctx = low_vram_gpu && effective_context >= 32768;
-        // Quantized KV on a 4 GB GPU can stall llama-server at load time; keep the
-        // KV cache in host RAM so the model upload stays within VRAM.
-        let low_vram_quantized_kv = low_vram_gpu && quantized_kv;
+        // Quantized KV on a 4 GB Vulkan/non-CUDA GPU can stall llama-server at load time;
+        // CUDA handles quantized KV cleanly in VRAM and `-nkvo` halves CUDA MoE decode speed.
+        let low_vram_quantized_kv = low_vram_gpu && quantized_kv && !has_cuda_dgpu;
         let learned_flag = learned.map(|l| l.learned_kv_offload).unwrap_or(false);
         low_vram_long_ctx || low_vram_quantized_kv || learned_flag
     });
@@ -1787,12 +1796,46 @@ pub fn compute_cluster_plan(
         && card.file_size_mb >= 9000.0;
     let master_local_gpus = &evaluated[master_idx].0.local_gpus;
     let has_discrete_gpu = master_local_gpus.iter().any(|g| g.is_discrete);
-    // Low-VRAM large MoE: CPU-only + `-ot .ffn_.*_exps.=CPU` measured faster than partial
-    // Vulkan offload (7.24 vs 4.96-5.24 tok/s on RTX 3050 4 GB), so GPU assist is opt-in
-    // via `gpu_assist` instead of being implied by `moe_cpu_offload`.
-    let dgpu_moe_assist =
-        cfg.gpu_assist || (cfg.moe_cpu_offload && has_discrete_gpu && !low_vram_large_moe);
-    let auto_ngl = if low_vram_large_moe && dgpu_moe_assist {
+    let planned_master_layers = allocations[master_idx].layer_count;
+    let avg_kv_mb = if profiles.is_empty() {
+        0.0
+    } else {
+        total_kv_mb / profiles.len() as f64
+    };
+    let master_attn_unit_mb = if avg_attn_weight_mb > 0.0 {
+        avg_attn_weight_mb.max(48.0)
+    } else {
+        (avg_layer_weight_mb * 0.25).max(48.0)
+    };
+    let full_attn_vram_need_mb = (planned_master_layers as f64)
+        * (master_attn_unit_mb + if auto_nkvo { 0.0 } else { avg_kv_mb })
+        + 600.0;
+    let best_dgpu_free_budget_mb = master_local_gpus
+        .iter()
+        .filter(|g| g.is_discrete)
+        .map(|g| {
+            if g.free_mb > 0.0 {
+                g.free_mb
+            } else {
+                g.total_mb * 0.85
+            }
+        })
+        .fold(0.0_f64, f64::max);
+    // When `-ot .ffn_.*_exps.=CPU` keeps all routed MoE experts in RAM and ALL Master
+    // attention + KV fits cleanly inside dGPU VRAM (no PCIe layer ping-pong), offloading
+    // the full attention stack delivers 1.38x (Vulkan) to 2.01x (CUDA) measured speedups
+    // over CPU-only without the slow partial-offload regression.
+    let all_master_attn_fits_in_dgpu = low_vram_large_moe
+        && cfg.moe_cpu_offload
+        && has_discrete_gpu
+        && planned_master_layers > 0
+        && best_dgpu_free_budget_mb >= full_attn_vram_need_mb;
+    let dgpu_moe_assist = cfg.gpu_assist
+        || all_master_attn_fits_in_dgpu
+        || (cfg.moe_cpu_offload && has_discrete_gpu && !low_vram_large_moe);
+    let auto_ngl = if all_master_attn_fits_in_dgpu {
+        planned_master_layers
+    } else if low_vram_large_moe && dgpu_moe_assist {
         let moe_layer_mb = if cfg.moe_cpu_offload && avg_attn_weight_mb > 0.0 {
             avg_attn_weight_mb.max(96.0)
         } else {
@@ -1856,7 +1899,9 @@ pub fn compute_cluster_plan(
                         (dev.total_mb * 0.08).max(256.0)
                     };
                     let capped = (free - reserve).max(0.0);
-                    if low_vram_large_moe && dgpu_moe_assist {
+                    if all_master_attn_fits_in_dgpu {
+                        capped.max(full_attn_vram_need_mb - 600.0)
+                    } else if low_vram_large_moe && dgpu_moe_assist {
                         capped * 0.65
                     } else {
                         capped
@@ -1882,16 +1927,22 @@ pub fn compute_cluster_plan(
             };
             let effective_gpu_layer_cost_mb =
                 if low_vram_large_moe && cfg.moe_cpu_offload && dev.is_discrete {
-                    let attn_cost = if avg_attn_weight_mb > 0.0 {
-                        avg_attn_weight_mb
+                    if all_master_attn_fits_in_dgpu {
+                        master_attn_unit_mb + if auto_nkvo { 0.0 } else { avg_kv_mb }
                     } else {
-                        avg_layer_cost_mb * 0.35
-                    };
-                    attn_cost.max(96.0)
+                        let attn_cost = if avg_attn_weight_mb > 0.0 {
+                            avg_attn_weight_mb
+                        } else {
+                            avg_layer_cost_mb * 0.35
+                        };
+                        attn_cost.max(96.0)
+                    }
                 } else {
                     avg_layer_cost_mb
                 };
-            let max_layers = if low_vram_large_moe && dgpu_moe_assist && dev.is_discrete {
+            let max_layers = if all_master_attn_fits_in_dgpu && dev.is_discrete {
+                planned_master_layers
+            } else if low_vram_large_moe && dgpu_moe_assist && dev.is_discrete {
                 if safe_mb > 0.0 {
                     (safe_mb / effective_gpu_layer_cost_mb)
                         .floor()
@@ -4196,5 +4247,41 @@ mod tests {
         let local_only = compute_cluster_plan(&card, &[master_node(8_000.0, 0.0)], &cfg, None);
         assert!(local_only.rpc_endpoints_csv.is_none());
         assert!(!local_only.cli_args.iter().any(|a| a == "--cache-ram"));
+    }
+
+    #[test]
+    fn large_moe_offloads_full_attention_on_cuda_4gb_dgpu_without_nkvo() {
+        let mut card = sample_card(40, 764.0, ModelArchMode::MoE, None);
+        card.file_size_mb = 30552.0;
+        card.expert_count = 256;
+        card.expert_used_count = 8;
+        for prof in &mut card.per_layer_profiles {
+            prof.attention_weight_mb = 42.0;
+            prof.ffn_or_expert_weight_mb = 722.0;
+            prof.kv_cache_mb = 8.0;
+        }
+        let mut master = master_node(32094.0, 4095.0);
+        master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+            dev_id: "CUDA0".to_string(),
+            name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+            is_discrete: true,
+            total_mb: 4095.0,
+            free_mb: 3305.0,
+        }];
+        let cfg = ModelLoadConfig::for_card(&card);
+        let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        assert!(!plan.auto_nkvo, "CUDA 4 GB dGPU must keep KV in VRAM");
+        assert_eq!(plan.device_list_arg.as_deref(), Some("CUDA0"));
+        assert!(
+            plan.cli_args
+                .windows(2)
+                .any(|w| w[0] == "-ngl" && w[1] == "40"),
+            "all 40 attention layers fit in CUDA0 VRAM: {:?}",
+            plan.cli_args
+        );
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-ot" && w[1] == ".ffn_.*_exps.=CPU"));
     }
 }
