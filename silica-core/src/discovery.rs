@@ -652,7 +652,41 @@ fn adb_base_port() -> u16 {
         .unwrap_or(DEFAULT_ADB_RPC_BASE_PORT)
 }
 
-/// Lists attached ADB serials in `adb devices` order (only fully `device` rows).
+/// Deduplicates ADB transport IDs (e.g., `ab52c291` USB vs `192.168.1.20:5555` Wi-Fi)
+/// using a hardware serial resolver, always preferring wired USB over `<ip>:<port>`.
+fn deduplicate_adb_targets<F>(raw_targets: Vec<String>, mut resolve_hw_serial: F) -> Vec<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !raw_targets.iter().any(|t| t.contains(':')) {
+        return raw_targets;
+    }
+    let mut order: Vec<String> = Vec::with_capacity(raw_targets.len());
+    let mut by_hw: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for target in raw_targets {
+        let hw = resolve_hw_serial(&target)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.clone());
+        match by_hw.get_mut(&hw) {
+            None => {
+                order.push(hw.clone());
+                by_hw.insert(hw, target);
+            }
+            Some(existing) => {
+                if !target.contains(':') && existing.contains(':') {
+                    *existing = target;
+                }
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|hw| by_hw.remove(&hw))
+        .collect()
+}
+
+/// Lists attached ADB serials in `adb devices` order (only fully `device` rows),
+/// deduplicating simultaneous USB + Wireless ADB entries for the same device.
 fn list_adb_serials() -> Vec<String> {
     let Ok(out) = Command::new("adb").args(["devices", "-l"]).output() else {
         return Vec::new();
@@ -660,7 +694,7 @@ fn list_adb_serials() -> Vec<String> {
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    let raw_targets: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -670,7 +704,15 @@ fn list_adb_serials() -> Vec<String> {
                 None
             }
         })
-        .collect()
+        .collect();
+    deduplicate_adb_targets(raw_targets, |target| {
+        Command::new("adb")
+            .args(["-s", target, "shell", "getprop", "ro.serialno"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    })
 }
 
 /// Pure read of the expected per-device tunnels. Never mutates ADB state, so it is
@@ -992,6 +1034,22 @@ mod tests {
         assert_eq!(adb_tunnel_ports(50055, 1), (50056, 51056));
         assert_eq!(adb_http_control_port(50055), 52055);
         assert_eq!(adb_http_control_port(50056), 52056);
+    }
+
+    #[test]
+    fn deduplicate_adb_targets_prefers_usb_over_wireless_same_device() {
+        let raw = vec![
+            "192.168.1.20:5555".to_string(),
+            "RZCT810AMVV".to_string(),
+            "ab52c291".to_string(),
+            "192.168.1.22:5556".to_string(),
+        ];
+        let dedup = deduplicate_adb_targets(raw, |t| match t {
+            "192.168.1.20:5555" | "ab52c291" => Some("ab52c291".to_string()),
+            "192.168.1.22:5556" | "RZCT810AMVV" => Some("RZCT810AMVV".to_string()),
+            _ => None,
+        });
+        assert_eq!(dedup, vec!["ab52c291", "RZCT810AMVV"]);
     }
 
     #[tokio::test]

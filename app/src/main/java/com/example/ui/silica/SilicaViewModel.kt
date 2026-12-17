@@ -30,6 +30,7 @@ import com.example.service.WorkerRunState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -857,6 +858,11 @@ class SilicaViewModel(
             }
             cacheRefreshNonce.update { it + 1 }
         }
+    }
+
+    internal fun clearForTest() {
+        viewModelScope.cancel()
+        onCleared()
     }
 
     fun setTensorCacheAutoEvict(enabled: Boolean) {

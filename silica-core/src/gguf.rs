@@ -340,6 +340,131 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<(PathBuf, f64)> {
     best.map(|(_, p, mb)| (p, mb))
 }
 
+/// Detects llama.cpp / HuggingFace split GGUF filenames like
+/// `Model-00001-of-00002.gguf` and returns all sibling shard paths in order.
+fn collect_split_gguf_paths(path: &Path) -> Vec<PathBuf> {
+    let fallback = vec![path.to_path_buf()];
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return fallback;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") || file_name.len() < 18 {
+        return fallback;
+    }
+    let stem = &file_name[..file_name.len() - 5];
+    let Some(of_pos) = stem.rfind("-of-") else {
+        return fallback;
+    };
+    let total_str = &stem[of_pos + 4..];
+    if of_pos < 6 || stem.as_bytes()[of_pos - 6] != b'-' {
+        return fallback;
+    }
+    let idx_str = &stem[of_pos - 5..of_pos];
+    if !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return fallback;
+    }
+    let Ok(total_shards) = total_str.parse::<u32>() else {
+        return fallback;
+    };
+    if total_shards <= 1 || total_shards > 256 {
+        return fallback;
+    }
+    let Some(parent) = path.parent() else {
+        return fallback;
+    };
+    let prefix = &stem[..of_pos - 5];
+    let width = total_str.len();
+    let mut found = Vec::with_capacity(total_shards as usize);
+    for idx in 1..=total_shards {
+        let candidate = parent.join(format!(
+            "{prefix}{idx:05}-of-{total_shards:0w$}.gguf",
+            w = width
+        ));
+        if candidate.is_file() {
+            found.push(candidate);
+        }
+    }
+    if found.len() > 1 {
+        found
+    } else {
+        fallback
+    }
+}
+
+struct TensorAccumulator {
+    block_count: usize,
+    layer_attn_bytes: Vec<f64>,
+    layer_ffn_bytes: Vec<f64>,
+    master_pinned_bytes: f64,
+    saw_ternary_tensor: bool,
+    quant_label: String,
+}
+
+impl TensorAccumulator {
+    fn new(block_count: usize, quant_label: String) -> Self {
+        Self {
+            block_count,
+            layer_attn_bytes: vec![0.0f64; block_count],
+            layer_ffn_bytes: vec![0.0f64; block_count],
+            master_pinned_bytes: 0.0f64,
+            saw_ternary_tensor: false,
+            quant_label,
+        }
+    }
+
+    fn accumulate<R: Read>(&mut self, reader: &mut R, tensor_count: u64) -> u64 {
+        let mut parsed_tensors = 0u64;
+        for _ in 0..tensor_count.min(32768) {
+            let Ok(tname) = read_string(reader) else {
+                break;
+            };
+            let Ok(ndims) = read_u32(reader) else {
+                break;
+            };
+            let mut elems: u64 = 1;
+            for _ in 0..ndims.min(8) {
+                let Ok(d) = read_u64(reader) else {
+                    break;
+                };
+                elems = elems.saturating_mul(d);
+            }
+            let Ok(ttype) = read_u32(reader) else {
+                break;
+            };
+            let Ok(_offset) = read_u64(reader) else {
+                break;
+            };
+            parsed_tensors += 1;
+
+            let (bpe, tlabel) = ggml_type_bytes_per_elem(ttype);
+            if ttype == 34 || ttype == 35 {
+                self.saw_ternary_tensor = true;
+                self.quant_label = tlabel.to_string();
+            }
+            let tensor_bytes = elems as f64 * bpe;
+
+            if let Some(rest) = tname.strip_prefix("blk.") {
+                if let Some((idx_str, suffix)) = rest.split_once('.') {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if idx < self.block_count {
+                            if suffix.contains("ffn") || suffix.contains("exp") {
+                                self.layer_ffn_bytes[idx] += tensor_bytes;
+                            } else {
+                                self.layer_attn_bytes[idx] += tensor_bytes;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.master_pinned_bytes += tensor_bytes;
+        }
+        parsed_tensors
+    }
+}
+
 /// Parses a binary GGUF v2/v3 file header + tensor table to construct a full ModelCard
 /// with non-uniform per-layer memory footprints and auto-paired companion mmproj.
 pub fn inspect_gguf_file(
@@ -347,8 +472,13 @@ pub fn inspect_gguf_file(
     target_context: u32,
     kv_quant: &str,
 ) -> Result<GgufModelCard, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Cannot stat {}: {}", path.display(), e))?;
-    let file_size_mb = meta.len() as f64 / (1024.0 * 1024.0);
+    let shard_paths = collect_split_gguf_paths(path);
+    let mut total_bytes: u64 = 0;
+    for sp in &shard_paths {
+        let meta = fs::metadata(sp).map_err(|e| format!("Cannot stat {}: {}", sp.display(), e))?;
+        total_bytes = total_bytes.saturating_add(meta.len());
+    }
+    let file_size_mb = total_bytes as f64 / (1024.0 * 1024.0);
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
     let mut reader = BufReader::new(file);
 
@@ -441,64 +571,70 @@ pub fn inspect_gguf_file(
         ),
     };
 
-    let mut quant_label = get_u32("general.file_type")
+    let quant_label = get_u32("general.file_type")
         .map(file_type_to_quant_label)
         .unwrap_or("Q4_K_M")
         .to_string();
 
-    // Parse tensor table for exact non-uniform per-layer byte sizes.
-    let mut layer_attn_bytes = vec![0.0f64; block_count as usize];
-    let mut layer_ffn_bytes = vec![0.0f64; block_count as usize];
-    let mut master_pinned_bytes = 0.0f64;
-    let mut saw_ternary_tensor = false;
-    let mut parsed_tensors = 0u64;
-
-    for _ in 0..tensor_count.min(32768) {
-        let Ok(tname) = read_string(&mut reader) else {
-            break;
+    // Parse tensor table across primary and any sibling split shards.
+    let mut acc = TensorAccumulator::new(block_count as usize, quant_label);
+    let mut parsed_tensors = acc.accumulate(&mut reader, tensor_count);
+    let mut expected_total_tensors = tensor_count;
+    let primary_canon = fs::canonicalize(path).ok();
+    for sp in &shard_paths {
+        if primary_canon
+            .as_ref()
+            .is_some_and(|p| fs::canonicalize(sp).ok().as_ref() == Some(p))
+            || sp == path
+        {
+            continue;
+        }
+        let Ok(f) = File::open(sp) else {
+            continue;
         };
-        let Ok(ndims) = read_u32(&mut reader) else {
-            break;
+        let mut r = BufReader::new(f);
+        let mut smagic = [0u8; 4];
+        if r.read_exact(&mut smagic).is_err() || &smagic != GGUF_MAGIC {
+            continue;
+        }
+        let Ok(sver) = read_u32(&mut r) else {
+            continue;
         };
-        let mut elems: u64 = 1;
-        for _ in 0..ndims.min(8) {
-            let Ok(d) = read_u64(&mut reader) else {
+        if !(2..=3).contains(&sver) {
+            continue;
+        }
+        let Ok(stensors) = read_u64(&mut r) else {
+            continue;
+        };
+        let Ok(skvs) = read_u64(&mut r) else {
+            continue;
+        };
+        let mut kv_ok = true;
+        for _ in 0..skvs.min(4096) {
+            if read_string(&mut r).is_err() {
+                kv_ok = false;
+                break;
+            }
+            let Ok(vt) = read_u32(&mut r) else {
+                kv_ok = false;
                 break;
             };
-            elems = elems.saturating_mul(d);
-        }
-        let Ok(ttype) = read_u32(&mut reader) else {
-            break;
-        };
-        let Ok(_offset) = read_u64(&mut reader) else {
-            break;
-        };
-        parsed_tensors += 1;
-
-        let (bpe, tlabel) = ggml_type_bytes_per_elem(ttype);
-        if ttype == 34 || ttype == 35 {
-            saw_ternary_tensor = true;
-            quant_label = tlabel.to_string();
-        }
-        let tensor_bytes = elems as f64 * bpe;
-
-        if let Some(rest) = tname.strip_prefix("blk.") {
-            if let Some((idx_str, suffix)) = rest.split_once('.') {
-                if let Ok(idx) = idx_str.parse::<usize>() {
-                    if idx < block_count as usize {
-                        if suffix.contains("ffn") || suffix.contains("exp") {
-                            layer_ffn_bytes[idx] += tensor_bytes;
-                        } else {
-                            layer_attn_bytes[idx] += tensor_bytes;
-                        }
-                        continue;
-                    }
-                }
+            if read_value(&mut r, vt, false).is_err() {
+                kv_ok = false;
+                break;
             }
         }
-        // Embedding, lm_head/output, and final norm tensors stay pinned on Master.
-        master_pinned_bytes += tensor_bytes;
+        if !kv_ok {
+            continue;
+        }
+        expected_total_tensors = expected_total_tensors.saturating_add(stensors);
+        parsed_tensors = parsed_tensors.saturating_add(acc.accumulate(&mut r, stensors));
     }
+    let layer_attn_bytes = acc.layer_attn_bytes;
+    let layer_ffn_bytes = acc.layer_ffn_bytes;
+    let master_pinned_bytes = acc.master_pinned_bytes;
+    let saw_ternary_tensor = acc.saw_ternary_tensor;
+    let quant_label = acc.quant_label;
 
     let arch_mode =
         if saw_ternary_tensor || quant_label.starts_with("TQ") || arch.contains("bitnet") {
@@ -528,7 +664,7 @@ pub fn inspect_gguf_file(
     let fallback_layer_mb = (file_size_mb * 0.90) / block_count as f64;
     let mut per_layer_profiles = Vec::with_capacity(block_count as usize);
     let exact_tensor_table =
-        kv_count <= 4096 && tensor_count <= 32768 && parsed_tensors == tensor_count;
+        kv_count <= 4096 && parsed_tensors == expected_total_tensors && expected_total_tensors > 0;
     for i in 0..block_count as usize {
         let (attn_mb, ffn_mb) =
             if exact_tensor_table && (layer_attn_bytes[i] + layer_ffn_bytes[i]) > 0.0 {
@@ -862,5 +998,43 @@ mod tests {
         assert_eq!(ggml_type_bytes_per_elem(20), (18.0 / 32.0, "IQ4_NL"));
         assert_eq!(ggml_type_bytes_per_elem(23), (136.0 / 256.0, "IQ4_XS"));
         assert_eq!(ggml_type_bytes_per_elem(42), (18.0 / 64.0, "Q2_0"));
+    }
+
+    #[test]
+    fn sums_all_shards_and_tensors_for_split_gguf() {
+        let dir = std::env::temp_dir().join(format!(
+            "silica-split-gguf-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let make_shard = |pad_bytes: usize| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(GGUF_MAGIC);
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            write_gguf_str(&mut buf, "general.architecture");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_gguf_str(&mut buf, "qwen35");
+            write_gguf_str(&mut buf, "qwen35.block_count");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.resize(buf.len() + pad_bytes, 0);
+            buf
+        };
+        let p1 = dir.join("Demo-IQ3_XXS-00001-of-00002.gguf");
+        let p2 = dir.join("Demo-IQ3_XXS-00002-of-00002.gguf");
+        fs::write(&p1, make_shard(1024 * 1024)).unwrap();
+        fs::write(&p2, make_shard(2 * 1024 * 1024)).unwrap();
+        let card = inspect_gguf_file(&p1, 4096, "q8_0").expect("split gguf inspect");
+        assert!(
+            card.file_size_mb > 2.9,
+            "expected sum of both shards >2.9 MB, got {}",
+            card.file_size_mb
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -98,6 +98,9 @@ class TensorCacheEndToEndTest {
 
     @After
     fun tearDown() {
+        if (::viewModel.isInitialized) {
+            viewModel.clearForTest()
+        }
         TensorCacheManager.updateRuntimePolicyConfig(EvictionPolicyConfig(enabled = false))
         TensorCacheManager.clearCache(context)
         db.close()

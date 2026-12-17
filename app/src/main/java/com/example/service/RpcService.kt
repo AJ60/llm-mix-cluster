@@ -2264,9 +2264,23 @@ class RpcService : Service(), ComponentCallbacks2 {
                 } else {
                     curTel.safeCapMb.toDouble()
                 }
-                val reqJson = runCatching {
-                    if (bodyText.isNotBlank()) org.json.JSONObject(bodyText) else org.json.JSONObject()
-                }.getOrDefault(org.json.JSONObject())
+                val reqJson = if (bodyText.isNotBlank()) {
+                    try {
+                        org.json.JSONObject(bodyText)
+                    } catch (_: Exception) {
+                        writeHttpJsonResponse(
+                            sock.getOutputStream(),
+                            400,
+                            org.json.JSONObject().apply {
+                                put("ok", false)
+                                put("error", "Malformed JSON request body")
+                            }.toString()
+                        )
+                        return
+                    }
+                } else {
+                    org.json.JSONObject()
+                }
                 val requestedSafeCapMb = reqJson.optDouble("safeCapMb", Double.NaN)
                 val guardSafeCapMb = if (requestedSafeCapMb.isFinite() && requestedSafeCapMb > 0.0) {
                     minOf(requestedSafeCapMb, localMaxSafeCapMb)

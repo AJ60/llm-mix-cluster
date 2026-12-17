@@ -2,21 +2,44 @@ package com.example.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.service.DynamicLoadBalancer
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-private val Context.silicaPrefsDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "silica_cluster_engine_prefs"
-)
+private const val PREFS_NAME = "silica_cluster_engine_prefs"
+private val prefsDataStoreLock = Any()
+private val prefsDataStoresByPath = ConcurrentHashMap<String, DataStore<Preferences>>()
+
+private fun getOrCreateSilicaPrefsDataStore(context: Context): DataStore<Preferences> {
+    val appCtx = context.applicationContext ?: context
+    val file = appCtx.preferencesDataStoreFile(PREFS_NAME)
+    val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+    prefsDataStoresByPath[key]?.let { return it }
+    return synchronized(prefsDataStoreLock) {
+        prefsDataStoresByPath.getOrPut(key) {
+            PreferenceDataStoreFactory.create(
+                corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+                scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+                produceFile = { file }
+            )
+        }
+    }
+}
 
 data class SilicaEngineConfig(
     val nodeRole: String = "WORKER", // "WORKER" | "MASTER_HUB"
@@ -74,7 +97,9 @@ class SilicaPreferencesRepository(private val context: Context) {
         val WEB_TOOLS_ENABLED = booleanPreferencesKey("web_tools_enabled")
     }
 
-    val configFlow: Flow<SilicaEngineConfig> = context.silicaPrefsDataStore.data.map { prefs ->
+    private val prefsDataStore: DataStore<Preferences> = getOrCreateSilicaPrefsDataStore(context)
+
+    val configFlow: Flow<SilicaEngineConfig> = prefsDataStore.data.map { prefs ->
         SilicaEngineConfig(
             nodeRole = prefs[Keys.NODE_ROLE] ?: "WORKER",
             selectedModelId = prefs[Keys.SELECTED_MODEL_ID] ?: "small-1.5b",
@@ -107,7 +132,7 @@ class SilicaPreferencesRepository(private val context: Context) {
     }
 
     suspend fun updateConfig(transform: (SilicaEngineConfig) -> SilicaEngineConfig) {
-        context.silicaPrefsDataStore.edit { prefs ->
+        prefsDataStore.edit { prefs ->
             val current = SilicaEngineConfig(
                 nodeRole = prefs[Keys.NODE_ROLE] ?: "WORKER",
                 selectedModelId = prefs[Keys.SELECTED_MODEL_ID] ?: "small-1.5b",

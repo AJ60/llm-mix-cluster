@@ -45,24 +45,19 @@ object WorkerControlHttpServer {
     fun readHttpRequest(input: InputStream): ParsedHttpRequest {
         val reader = BufferedInputStream(input)
         val headerBytes = ByteArrayOutputStream()
+        var tail = 0
         var b = reader.read()
         while (b != -1) {
             headerBytes.write(b)
-            val arr = headerBytes.toByteArray()
-            val len = arr.size
-            if (len >= 4 &&
-                arr[len - 4] == '\r'.code.toByte() &&
-                arr[len - 3] == '\n'.code.toByte() &&
-                arr[len - 2] == '\r'.code.toByte() &&
-                arr[len - 1] == '\n'.code.toByte()
-            ) {
+            tail = ((tail shl 8) or (b and 0xFF))
+            if (tail == 0x0D0A0D0A || (tail and 0xFFFF) == 0x0A0A) {
                 break
             }
-            if (len > 16384) break
+            if (headerBytes.size() > 16384) break
             b = reader.read()
         }
         val rawHeader = headerBytes.toString(StandardCharsets.UTF_8.name())
-        val lines = rawHeader.split("\r\n")
+        val lines = rawHeader.split(Regex("\r?\n"))
         val reqParts = lines.firstOrNull()?.split(" ") ?: emptyList()
         val method = reqParts.getOrNull(0)?.uppercase() ?: "GET"
         val path = reqParts.getOrNull(1)?.substringBefore("?") ?: "/"
@@ -88,6 +83,7 @@ object WorkerControlHttpServer {
     fun writeHttpJsonResponse(out: OutputStream, status: Int, body: String) {
         val statusText = when (status) {
             200 -> "OK"
+            400 -> "Bad Request"
             401 -> "Unauthorized"
             404 -> "Not Found"
             409 -> "Conflict"

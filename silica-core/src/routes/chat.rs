@@ -244,6 +244,7 @@ pub async fn chat_completions_handler(
         };
         let mut active_backend = first_backend;
         let mut _active_replica_guard = first_replica_guard;
+        let non_stream_started = std::time::Instant::now();
         for attempt in 0..2 {
             let req_builder = build_upstream_request(
                 &state.http_client,
@@ -272,6 +273,49 @@ pub async fn chat_completions_handler(
                     }
                     let code = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::BAD_GATEWAY);
                     let body = resp.text().await.unwrap_or_default();
+                    if code.is_success() {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                            let pred_n = parsed
+                                .get("timings")
+                                .and_then(|t| t.get("predicted_n"))
+                                .and_then(|x| x.as_u64())
+                                .or_else(|| {
+                                    parsed
+                                        .get("usage")
+                                        .and_then(|u| u.get("completion_tokens"))
+                                        .and_then(|x| x.as_u64())
+                                })
+                                .unwrap_or(0);
+                            if pred_n >= 16 {
+                                let wall_ms = non_stream_started.elapsed().as_secs_f64() * 1000.0;
+                                let ttft_ms = parsed
+                                    .get("timings")
+                                    .and_then(|t| t.get("prompt_ms"))
+                                    .and_then(|x| x.as_f64())
+                                    .filter(|x| x.is_finite() && *x > 0.0)
+                                    .unwrap_or((wall_ms * 0.25).max(1.0));
+                                let obs_tps = parsed
+                                    .get("timings")
+                                    .and_then(|t| t.get("predicted_per_second"))
+                                    .and_then(|x| x.as_f64())
+                                    .filter(|x| x.is_finite() && *x > 0.0)
+                                    .unwrap_or_else(|| {
+                                        (pred_n as f64) * 1000.0 / (wall_ms - ttft_ms).max(50.0)
+                                    })
+                                    .clamp(0.05, 500.0);
+                                let st_clone = state.clone();
+                                let backend_url = active_backend.url.clone();
+                                tokio::spawn(async move {
+                                    st_clone
+                                        .upstream_pool
+                                        .update_ema(&backend_url, obs_tps)
+                                        .await;
+                                    record_live_chat_ema_observation(st_clone, obs_tps, ttft_ms)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
                     return (code, [(header::CONTENT_TYPE, "application/json")], body)
                         .into_response();
                 }
@@ -397,10 +441,13 @@ pub async fn chat_completions_handler(
                             continue;
                         }
                     }
-                    let err_chunk = format!(
-                        "data: {{\"error\":{{\"message\":\"Upstream stream error: {}\"}}}}\n\n",
-                        e
-                    );
+                    let err_payload = serde_json::json!({
+                        "error": {
+                            "message": format!("Upstream stream error: {}", e),
+                            "code": "UPSTREAM_UNREACHABLE"
+                        }
+                    });
+                    let err_chunk = format!("data: {}\n\ndata: [DONE]\n\n", err_payload);
                     let _ = tx.send(Ok(bytes::Bytes::from(err_chunk))).await;
                     return;
                 }
