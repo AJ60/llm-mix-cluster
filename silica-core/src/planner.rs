@@ -1088,13 +1088,18 @@ pub fn compute_cluster_plan(
         .lazy_mode
         .as_deref()
         .map(|m| m.trim().to_ascii_lowercase());
-    let lazy_mode_effective: Option<String> = match requested_lazy.as_deref() {
-        Some("on") | Some("auto") | Some("off") => requested_lazy.clone(),
-        _ if card.lazy_engram_mb > 0.0 => Some("on".to_string()),
-        _ => None,
+    let lazy_mode_effective: Option<String> = if use_no_mmap {
+        None
+    } else {
+        match requested_lazy.as_deref() {
+            Some("on") | Some("auto") | Some("off") => requested_lazy.clone(),
+            _ if card.lazy_engram_mb > 0.0 => Some("on".to_string()),
+            _ => None,
+        }
     };
-    let lazy_engram_streamed =
-        card.lazy_engram_mb > 0.0 && lazy_mode_effective.as_deref() != Some("off");
+    let lazy_engram_streamed = card.lazy_engram_mb > 0.0
+        && matches!(lazy_mode_effective.as_deref(), Some("on") | Some("auto"))
+        && (lazy_mode_effective.as_deref() != Some("auto") || card.lazy_engram_mb > 4096.0);
     let effective_pinned_overhead_mb = card.master_pinned_overhead_mb
         + if card.lazy_engram_mb > 0.0 && !lazy_engram_streamed {
             card.lazy_engram_mb
@@ -1391,7 +1396,8 @@ pub fn compute_cluster_plan(
         0.0
     } else if total_model_need_mb > master_cap_mb && worker_tier_count > 0 {
         master_overflow_ratio
-    } else if has_discrete_gpu
+    } else if cfg.execution_topology != ExecutionTopology::ShardedRpcLayer
+        && has_discrete_gpu
         && total_model_need_mb <= master_cap_mb
         && ((low_vram_large_moe_master && cfg.moe_cpu_offload) || all_workers_cpu_only)
     {
@@ -1647,7 +1653,7 @@ pub fn compute_cluster_plan(
         let model_gb = if card.arch_mode == ModelArchMode::MoE && card.active_params_b > 0.0 {
             (card.active_params_b * 0.55).max(0.5)
         } else {
-            let active_mb = if lazy_engram_streamed {
+            let active_mb = if lazy_engram_streamed && !card.lazy_engram_external {
                 (card.file_size_mb - card.lazy_engram_mb).max(400.0)
             } else {
                 card.file_size_mb
@@ -1728,7 +1734,17 @@ pub fn compute_cluster_plan(
         } else {
             allocations[master_idx].safe_cap_mb
         };
-        if master_fast_tier_mb >= total_model_need_mb * 1.15 && card.file_size_mb <= 3500.0 {
+        let master_pool_mb =
+            allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb;
+        let master_total_phys_mb = evaluated[master_idx].0.total_ram_mb + master_vram_total;
+        let solo_small_fits =
+            master_fast_tier_mb >= total_model_need_mb * 1.15 && card.file_size_mb <= 3500.0;
+        let solo_mmap_nvme_beats_usb = !use_no_mmap
+            && has_discrete_gpu
+            && (all_workers_cpu_only || low_vram_large_moe_master)
+            && master_total_phys_mb >= total_model_need_mb * 1.05
+            && master_pool_mb >= total_model_need_mb * 0.85;
+        if solo_small_fits || solo_mmap_nvme_beats_usb {
             let mut solo_allocs = allocations.clone();
             solo_allocs[master_idx].layer_count = total_layers;
             solo_allocs[master_idx].layer_start = Some(0);
@@ -1747,11 +1763,19 @@ pub fn compute_cluster_plan(
                 solo_allocs[wi].handoff_count = 0;
                 solo_allocs[wi].estimated_handoff_ms = 0.0;
                 solo_allocs[wi].tensor_split_pct = 0.0;
-                solo_allocs[wi].prune_reason =
-                    Some("Auto-pruned for speed (Master fast tier fits solo)".to_string());
+                solo_allocs[wi].prune_reason = Some(if solo_small_fits {
+                    "Auto-pruned for speed (Master fast tier fits solo)".to_string()
+                } else {
+                    "Auto-pruned slow CPU RPC workers (Master CUDA+mmap streams faster; select ShardedRpcLayer to force split)".to_string()
+                });
             }
             let (solo_tps, solo_stage) = estimate_pipeline(&solo_allocs);
-            if estimated_cluster_tok_per_sec < solo_tps * 0.95 {
+            let speedup_gate = if solo_small_fits {
+                estimated_cluster_tok_per_sec < solo_tps * 0.95
+            } else {
+                estimated_cluster_tok_per_sec * 2.0 < solo_tps
+            };
+            if speedup_gate {
                 allocations = solo_allocs;
                 tensor_split.clear();
                 for &idx in &ordered_indices {
@@ -2448,7 +2472,7 @@ pub fn compute_cluster_plan(
         cli_args.push(t.to_string());
         if let Some(tb) = cfg.threads_batch.or_else(|| {
             if pure_cuda_dgpu || card.lazy_engram_mb > 0.0 {
-                Some((t.saturating_mul(2)).clamp(t, 16))
+                Some(t.saturating_mul(2).min(16).max(t))
             } else {
                 None
             }
@@ -2506,10 +2530,6 @@ pub fn compute_cluster_plan(
     if use_no_mmap {
         cli_args.push("-lm".to_string());
         cli_args.push("none".to_string());
-        if let Some(ref lm_mode) = lazy_mode_effective {
-            cli_args.push("-lzm".to_string());
-            cli_args.push(lm_mode.clone());
-        }
     } else if let Some(ref lm_mode) = lazy_mode_effective {
         // Explicit `-lm mmap` enables on-demand NVMe streaming via `--lazy-mode`.
         cli_args.push("-lm".to_string());
@@ -2529,12 +2549,18 @@ pub fn compute_cluster_plan(
     } else {
         0.0
     };
+    let mtp_vram_budget_mb = best_dgpu_free_budget_mb.max(master_vram_total * 0.88);
+    let mtp_spare_vram_mb = if pure_cuda_dgpu {
+        (mtp_vram_budget_mb - full_attn_vram_need_mb).max(0.0)
+    } else {
+        0.0
+    };
     let effective_mtp_active = cfg.speculative_mode == SpeculativeMode::NativeMtp
         && rpc_endpoints_csv.is_none()
         && !(pure_cuda_dgpu
             && master_vram_total <= 4300.0
             && best_dgpu_free_budget_mb > 0.0
-            && strata_spare_vram_mb < 750.0);
+            && mtp_spare_vram_mb < 750.0);
     let strata_moe_cache_mib: Option<u32> =
         if !cfg.moe_cpu_offload || card.arch_mode != ModelArchMode::MoE {
             None
@@ -2950,6 +2976,7 @@ mod tests {
             mmproj_size_mb: if mmproj.is_some() { 550.0 } else { 0.0 },
             master_pinned_overhead_mb: if mmproj.is_some() { 950.0 } else { 400.0 },
             lazy_engram_mb: 0.0,
+            lazy_engram_external: false,
             per_layer_profiles,
             estimated_params_b: 14.0,
             active_params_b: if mode == ModelArchMode::MoE {
@@ -4536,5 +4563,128 @@ mod tests {
         let plan_8gb = compute_cluster_plan(&card, &[master_8gb], &cfg, None);
         assert!(plan_8gb.cli_args.iter().any(|a| a == "--moe-cache-mib"));
         assert!(validate_stock_llama_cpp_flags(&plan_8gb.cli_args).is_ok());
+    }
+
+    #[test]
+    fn explicit_threads_above_16_do_not_panic_during_batch_thread_planning() {
+        let mut card = sample_card(4, 512.0, ModelArchMode::Dense, None);
+        card.lazy_engram_mb = 512.0;
+        let master = master_node(32768.0, 0.0);
+        let mut cfg = ModelLoadConfig::for_card(&card);
+        cfg.threads = Some(32);
+        let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-t" && w[1] == "32"));
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-tb" && w[1] == "32"));
+        assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
+    }
+
+    #[test]
+    fn forced_no_mmap_keeps_engram_resident_and_never_emits_lazy_mode() {
+        let mut card = sample_card(40, 480.0, ModelArchMode::MoE, None);
+        card.file_size_mb = 20000.0;
+        card.lazy_engram_mb = 2000.0;
+        card.master_pinned_overhead_mb = 500.0;
+        let master = master_node(65536.0, 0.0);
+        let mut cfg = ModelLoadConfig::for_card(&card);
+        cfg.lazy_mode = Some("on".to_string());
+
+        let streamed = compute_cluster_plan(&card, &[master_node(65536.0, 0.0)], &cfg, None);
+        cfg.force_no_mmap = Some(true);
+        let no_mmap = compute_cluster_plan(&card, &[master], &cfg, None);
+        assert!(no_mmap.use_no_mmap);
+        assert!(no_mmap
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-lm" && w[1] == "none"));
+        assert!(!no_mmap.cli_args.iter().any(|a| a == "-lzm"));
+        assert!(
+            (no_mmap.total_model_need_mb - streamed.total_model_need_mb - 2000.0).abs() < 0.5,
+            "no_mmap={} streamed={} delta={}",
+            no_mmap.total_model_need_mb,
+            streamed.total_model_need_mb,
+            no_mmap.total_model_need_mb - streamed.total_model_need_mb
+        );
+        assert!(validate_stock_llama_cpp_flags(&no_mmap.cli_args).is_ok());
+    }
+
+    #[test]
+    fn auto_lazy_mode_below_4gib_is_accounted_as_resident() {
+        let mut card = sample_card(40, 480.0, ModelArchMode::MoE, None);
+        card.file_size_mb = 20000.0;
+        card.lazy_engram_mb = 512.0;
+        card.master_pinned_overhead_mb = 500.0;
+        let master = master_node(65536.0, 0.0);
+        let mut cfg = ModelLoadConfig::for_card(&card);
+        cfg.lazy_mode = Some("on".to_string());
+        let on_plan = compute_cluster_plan(&card, std::slice::from_ref(&master), &cfg, None);
+        cfg.lazy_mode = Some("auto".to_string());
+        let auto_plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        assert!((auto_plan.total_model_need_mb - on_plan.total_model_need_mb - 512.0).abs() < 0.5);
+        assert!(validate_stock_llama_cpp_flags(&auto_plan.cli_args).is_ok());
+    }
+
+    #[test]
+    fn qwen4_auto_topology_prefers_nvme_streaming_solo_over_slow_usb_when_94pct_fits() {
+        let mut card = sample_card(41, 460.0, ModelArchMode::MoE, None);
+        card.file_size_mb = 30552.0;
+        card.lazy_engram_mb = 10986.6;
+        card.master_pinned_overhead_mb = 735.0;
+        card.has_native_mtp = true;
+        card.expert_count = 256;
+        card.expert_used_count = 8;
+        for (i, prof) in card.per_layer_profiles.iter_mut().enumerate() {
+            prof.attention_weight_mb = 32.0;
+            prof.ffn_or_expert_weight_mb = 425.0;
+            prof.total_weight_mb = 457.0;
+            prof.kv_cache_mb = if (i + 1) % 4 == 0 { 8.5 } else { 2.0 };
+        }
+        let mut master = master_node(32094.0, 4095.0);
+        master.available_ram_mb = 19971.0;
+        master.vram_free_mb = 2111.0;
+        master.temp_c = 75.5;
+        master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+            dev_id: "CUDA0".to_string(),
+            name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+            is_discrete: true,
+            total_mb: 4095.0,
+            free_mb: 3305.0,
+        }];
+        let mut samsung = android_worker("samsung", 7299.0, LinkTransport::UsbC, 5.4, 25.5);
+        samsung.ggml_rpc_port = Some(51055);
+        let mut redmi = android_worker("redmi", 3548.0, LinkTransport::UsbC, 5.6, 24.1);
+        redmi.ggml_rpc_port = Some(51062);
+
+        let cfg = ModelLoadConfig::for_card(&card);
+        let auto_plan = compute_cluster_plan(
+            &card,
+            &[master.clone(), samsung.clone(), redmi.clone()],
+            &cfg,
+            None,
+        );
+        assert!(
+            auto_plan.worker_endpoints.is_empty(),
+            "Auto topology should avoid slow USB slowdown when 94% fits Master mmap+NVMe: workers={:?}",
+            auto_plan.worker_endpoints
+        );
+        assert!(auto_plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "--spec-type" && w[1] == "draft-mtp"));
+        assert!(auto_plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "-lzm" && w[1] == "on"));
+
+        let mut sharded_cfg = cfg;
+        sharded_cfg.execution_topology = ExecutionTopology::ShardedRpcLayer;
+        let sharded_plan =
+            compute_cluster_plan(&card, &[master, samsung, redmi], &sharded_cfg, None);
+        assert!(!sharded_plan.worker_endpoints.is_empty());
     }
 }
