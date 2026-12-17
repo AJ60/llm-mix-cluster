@@ -2,7 +2,12 @@
 
 All notable changes to **ClusterLab** are documented in this file.
 
-## [Unreleased] - 2026-12-17
+## [1.0.0] - 2026-12-17
+
+### Release Readiness & Universal Hardware
+- **Universal OS Hardware Telemetry:** Implemented `silica-core/src/hardware/unix.rs` for real macOS (`sysctl` / `vm_stat` / Apple Metal UMA / `perflevel0`) and BSD/Unix hardware probing, plus Linux AMD ROCm/DRM sysfs GPU telemetry and cross-platform `llama-server` discovery across Windows, Linux, macOS (Homebrew), and Termux.
+- **Master Calibration & Layer Distribution:** Extracted shared CPU FLOPS & memory bandwidth calibration into `hardware/mod.rs` (eliminating Master hardcoded TFLOPS stubs), added `POST /api/cluster/calibrate` for live multi-worker RTT/loss/`BWPR` calibration and layer redistribution, and aligned macOS/Apple Silicon desktop memory classification (`NodeOs::Linux`).
+- **Release Cleanup & CI Pipeline Hardening:** Removed tracked `.aistudio/` artifacts and unused `bin/android-arm64/` binary blobs, sanitized hardware baseline docs, hardened `.github/workflows/ci.yml` (strict `-D warnings` Clippy, Windows & macOS cross-OS verification matrix, eliminated duplicate/flaky PR CI steps), and added [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md) and [docs/BENCHMARKS_AND_TESTS.md](docs/BENCHMARKS_AND_TESTS.md).
 
 ### Security & Upstream
 - **Upstream `llama.cpp v1.1.1` lockstep pin:** Pinned `app/src/main/cpp/CMakeLists.txt` (`SHA256=fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b`), `scripts/setup_linux.sh`, `scripts/setup_termux_android.sh`, and runtime version verification in `silica-core/src/engine.rs` (mitigating CVE-2026-137567 and CVE-2026-137057).
@@ -14,7 +19,7 @@ All notable changes to **ClusterLab** are documented in this file.
 - **Monolith Modularization & Safe Room Migration:** Split `silica-core/src/main.rs` (`dto`, `state`, `auth`, `routes/*`) and `RpcService.kt` (`service/rpc/*`) with full parity-guard preservation; replaced destructive Room migration with `MIGRATION_2_3`.
 
 ### Verified (Physical Hardware — 2026-12-17)
-- **Physical NEON baseline (`reports/neon-baseline.json`) & Vulkan honesty gate:** Both `RZCT810AMVV` (Samsung `SM_G990E`) and `ab52c291` (`Redmi_Note_7_Pro`) dynamically load `libggml-cpu-android_armv8.2_2.so` (`ggml_rpc_device_type=CPU`), pass `llama-server --list-devices` over `ggml-rpc` v11.0.0 (`7299 MiB` & `3548 MiB`), and remain on `SILICA_VULKAN_RPC=false` (both GPUs expose Vulkan 1.1 only). `capture_neon_baseline.py` measured `8.18 tok/s` (`cpu-q8-4k`) on `Nanbeige4.3-3B-AD-IQ3_XXS.gguf`.
+- **Physical NEON baseline & Vulkan honesty gate:** Reference ARMv8.2 devices (Mali-G78 and Adreno 612 class) dynamically load `libggml-cpu-android_armv8.2_2.so` (`ggml_rpc_device_type=CPU`), pass `llama-server --list-devices` over `ggml-rpc` v11.0.0, and remain on `SILICA_VULKAN_RPC=false` (Vulkan 1.1 devices rejected by the Vulkan 1.2 gate). `capture_neon_baseline.py` captures generic device NEON baselines (`cpu-q8-4k`).
 - **USB-C ADB & Wi-Fi LAN:** Verified 5/5 two-phone fault-injection checks, USB-C `preflight_local_hardware.py --strict`, live 2-phone USB-C streaming completion (`48 tokens`), simultaneous USB+Wireless ADB `ro.serialno` deduplication, and pure Wi-Fi LAN `--bind 0.0.0.0` cluster execution with `+2000` Bearer 401 enforcement and live LAN streaming completion.
 
 ## [Unreleased] - 2026-12-01
@@ -35,7 +40,7 @@ All notable changes to **ClusterLab** are documented in this file.
 - Android ggml/Vulkan CMake configure+link failures (FetchContent subdir skipping, `add_dependencies` on subproject targets, SPIRV-Headers package discovery, host Ninja/glslc/DLL/PATH issues, missing `vulkan.hpp`/`spirv.hpp` in NDK sysroot).
 
 ### Verified
-- **Two-device live verification (2026-12-01):** `scripts/verify_two_android_nodes.py --install` with the Vulkan APK — Samsung SM-G990E (`RZCT810AMVV` → :50055, safe cap 2807 MB, RTT p95 28.1 ms) and Redmi Note 7 Pro (`ab52c291` → :50056, cap 398 MB, RTT p95 15.6 ms) both passed the nonce-bound v10 handshake and registered as `verifiedWorkers` on the master. Native logs (`SilicaRpcNative`) show correct per-device Vulkan probing: Mali-G78 (api 1.1 < 1.2, 16-bit storage, NEON fallback) and Adreno 612 (api 1.1, no 16-bit, NEON fallback).
+- **Two-device live verification (2026-12-01):** `scripts/verify_two_android_nodes.py --install` verified dual-phone USB ADB tunneling (`:50055` and `:50056`) passing the nonce-bound handshake and registering as `verifiedWorkers` on the master. Native logs (`SilicaRpcNative`) confirm Vulkan 1.1 rejection and clean ARM NEON fallback on both Mali-G78 and Adreno 612 devices.
 
 ## [2.1.0] - 2026-11-22
 

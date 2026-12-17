@@ -8,8 +8,8 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
 
 | Component | Requirement |
 | :--- | :--- |
-| **Master Host (Windows / Linux / macOS)** | Node.js 22+, Rust stable (for `silica-core` `clusterd`), `llama-server` (built with `-DGGML_RPC=ON`) |
-| **Android Worker** | Android 10+ (API 29+, ARM64-v8a), Android NDK `26.1.10909125` + CMake `3.22.1`, ADB |
+| **Master Host (Windows / Linux / macOS)** | Node.js 22+, Rust stable (for `silica-core` `clusterd`), `llama-server` `v1.1.1+` (built with `-DGGML_RPC=ON`) |
+| **Android Worker** | Android 10+ (API 29+, ARM64-v8a), Android NDK `27.3.13750724` + CMake `3.22.1`, ADB |
 | **Browser Worker (`/join`)** | Chrome 113+, Edge 113+, Safari 18+, or any modern browser (automatic Float32 fallback if WebGPU is absent) |
 
 ---
@@ -21,21 +21,22 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
    npm install
    npm run build
    ```
-2. **Place local `.gguf` models** in `./models/` (or scan `~/Downloads`, `~/.cache/lm-studio/models`, `~/.ollama/models` from the **Models** tab). Companion `*mmproj*.gguf` vision projectors in the same folder are automatically paired and pinned to Master.
-3. **Ensure `llama-server` (with RPC support) is on `PATH` or configured in Load Config**:
+2. **Place local `.gguf` models** in `./models/` (or scan standard OS download/cache folders or custom directories from the **Models** tab). Companion `*mmproj*.gguf` vision projectors and `engram/` companion weights in the same folder are automatically discovered.
+3. **Ensure `llama-server` (`v1.1.1+` with RPC support) is on `PATH` or configured in Load Config**:
    ```bash
-   cmake -B build -DGGML_RPC=ON -DGGML_VULKAN=ON   # or -DGGML_CUDA=ON
+   cmake -B build -DGGML_RPC=ON -DGGML_VULKAN=ON -DLLAMA_BUILD_UI=OFF  # or -DGGML_CUDA=ON / -DGGML_METAL=ON
    cmake --build build --target llama-server rpc-server -j
    ```
-4. **Build `clusterd` and start the coordinator on port `3000`**:
+4. **Build `clusterd` and start the coordinator on port `3000`** (`npm run build:client` must precede Cargo because `rust-embed` packs `../dist/`):
    ```bash
+   npm run build:client
    cargo build --manifest-path silica-core/Cargo.toml --release
-   npm run dev        # builds client + launches clusterd on port 3000
-   # or production:
-   npm run start      # NODE_ENV=production tsx bin/silica.ts serve
+   npm run dev:clusterd   # builds client + launches clusterd on port 3000
    ```
-5. **Run the built-in 6-Check Diagnostic Sentinel**:
-   - Open `http://localhost:3000` -> **Connect** tab -> **Run 6-Check Sentinel**, or query `GET /api/diagnostics/sentinel`.
+5. **Run the built-in 6-Check Diagnostic Sentinel & Cluster Calibration**:
+   - Open `http://localhost:3000` -> **Connect** tab -> **Run 6-Check Sentinel**, query `GET /api/diagnostics/sentinel`, or calibrate connected workers via `POST /api/cluster/calibrate`.
+
+> For full OS-by-OS walkthroughs (Windows, Linux/Unix, macOS, ARM SBCs, and Android), see [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md).
 
 ---
 
@@ -54,7 +55,7 @@ This guide covers deploying the **Silica Cluster Hybrid Trinity** (Master Coordi
    ```
 2. **Build and install the APK** (use `--no-streaming` on Windows ADB):
    ```bash
-   ./gradlew :app:assembleDebug
+   ./gradlew :app:assembleDebug -PsilicaWithGgml=true
    adb -s <serial> install -r --no-streaming app/build/outputs/apk/debug/app-debug.apk
    ```
 3. **Pair over USB-C ADB Tunnel (lowest latency — Priority Tier 1)**:

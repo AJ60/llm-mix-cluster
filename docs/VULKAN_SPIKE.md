@@ -26,19 +26,19 @@ ls -l app/build/outputs/apk/debug/app-debug.apk
 Record the APK size (bytes) — compare against the non-Vulkan build to quantify
 the Vulkan payload cost.
 
-## 2. Install on the reference phone (SM-G990E first)
+## 2. Install on a Reference Phone
 
 ```bash
-adb -s RZCT810AMVV install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s RZCT810AMVV reverse tcp:3000 tcp:3000
-adb -s RZCT810AMVV shell am start -n com.aistudio.clusterlab.kxmpzq/com.example.service.RpcControlActivity
+adb -s <ANDROID_SERIAL> install -r --no-streaming app/build/outputs/apk/debug/app-debug.apk
+adb -s <ANDROID_SERIAL> reverse tcp:3000 tcp:3000
+adb -s <ANDROID_SERIAL> shell am start -n com.aistudio.clusterlab.kxmpzq/com.example.service.RpcControlActivity
 ```
 
 Confirm which device actually served (must read `GPU` for a win to be possible):
 
 ```bash
-adb -s RZCT810AMVV logcat -s SilicaRpcService:D SilicaRpcNative:D | grep -m1 "ggml_rpc_device_type="
-adb -s RZCT810AMVV logcat -s SilicaRpcService:D | grep -m1 "Vulkan probe:"
+adb -s <ANDROID_SERIAL> logcat -s SilicaRpcService:D SilicaRpcNative:D | grep -m1 "ggml_rpc_device_type="
+adb -s <ANDROID_SERIAL> logcat -s SilicaRpcService:D | grep -m1 "Vulkan probe:"
 ```
 
 If the native line reports `CPU`, the spike is over for this phone — capture
@@ -61,7 +61,7 @@ Compare against `reports/neon-baseline.json`.
 
 ## 4. Decision criteria
 
-- **Win:** Vulkan tok/s >= 1.10x NEON tok/s on SM-G990E (Mali-G78) **and** no
+- **Win:** Vulkan tok/s >= 1.10x NEON tok/s on a Vulkan 1.2+ capable device **and** no
   thermal/crash regression, and APK size increase acceptable.
   -> Proceed to flip `SILICA_VULKAN_RPC` default and add a measurement gate.
 - **No win / regression:** keep `SILICA_VULKAN_RPC=false`. Document the result

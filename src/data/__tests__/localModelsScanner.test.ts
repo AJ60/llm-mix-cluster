@@ -39,7 +39,7 @@ describe('localModelsScanner', () => {
 
   it('parses full local GGUF preset from file path and size', () => {
     const preset = parseLocalGgufModel(
-      'C:\\Users\\alojy\\Downloads\\Underdog-Saluki-27B-1.0-IQ2-mix.gguf',
+      'C:\\Models\\Underdog-Saluki-27B-1.0-IQ2-mix.gguf',
       8472494080 // ~7.89 GB
     );
 

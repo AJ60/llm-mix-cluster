@@ -279,9 +279,20 @@ def wait_health(base_url, proc, timeout=60.0):
     raise RuntimeError(f"{base_url}/health did not become ready")
 
 
+def find_free_loopback_port():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def start_clusterd(port, secret):
     exe_name = "clusterd.exe" if sys.platform.startswith("win") else "clusterd"
-    binary = ROOT / "silica-core" / "target" / "debug" / exe_name
+    candidates = [
+        ROOT / "silica-core" / "target" / "debug" / exe_name,
+        ROOT / "silica-core" / "target" / "release" / exe_name,
+    ]
+    binary = next((cand for cand in candidates if cand.exists()), candidates[0])
     if not binary.exists():
         raise RuntimeError(f"missing {binary}; build it with cargo build first")
     return subprocess.Popen(
@@ -420,8 +431,8 @@ def collect(port, secret, worker_port, variants, reply_reads):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=3213, help="clusterd port for the guard")
-    parser.add_argument("--worker-port", type=int, default=51055)
+    parser.add_argument("--port", type=int, default=0, help="clusterd port for the guard (0 = ephemeral)")
+    parser.add_argument("--worker-port", type=int, default=0, help="RPC worker port (0 = ephemeral)")
     parser.add_argument(
         "--payload", type=Path, default=PAYLOAD_PATH,
         help=f"JVM-written payload artifact (CI: the '{PAYLOAD_ARTIFACT}' artifact)",
@@ -432,7 +443,9 @@ def main():
     try:
         variants, reply_reads = load_contract(args.payload)
         secret = os.environ.get("CLUSTER_SECRET", "clusterd-default-hmac-key")
-        findings = collect(args.port, secret, args.worker_port, variants, reply_reads)
+        port = args.port if args.port > 0 else find_free_loopback_port()
+        worker_port = args.worker_port if args.worker_port > 0 else find_free_loopback_port()
+        findings = collect(port, secret, worker_port, variants, reply_reads)
     except RuntimeError as err:
         print(f"android register parity: {err}", file=sys.stderr)
         return 1

@@ -335,6 +335,7 @@ async fn main() {
         .route("/api/backends/script", get(backends_script_handler))
         .route("/v1/models", get(v1_models_handler))
         .route("/api/cluster/beacon", get(beacon_handler))
+        .route("/api/cluster/calibrate", post(cluster_calibrate_handler))
         .route("/api/cluster/hardware", get(hardware_handler))
         .route("/api/cluster/connect", post(cluster_connect_handler))
         .route("/api/cluster/nodes/register", post(register_worker_handler))
@@ -941,5 +942,131 @@ mod tests {
         for entry in snap {
             assert_eq!(entry["activeTurns"], 0);
         }
+    }
+
+    #[tokio::test]
+    async fn calibrate_endpoint_probes_master_and_updates_verified_worker_link() {
+        use crate::discovery::WorkerRegisterRequest;
+        use crate::protocol::{decode_v11_request, encode_v11_reply, WorkerHandshakeStatus};
+        use http_body_util::BodyExt;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let secret = "calibrate-test-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server_secret = secret.to_string();
+        let server = std::thread::spawn(move || {
+            for _ in 0..24 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 32];
+                if stream.read_exact(&mut buf).is_err() {
+                    continue;
+                }
+                if let Some(req) = decode_v11_request(&server_secret, &buf) {
+                    let reply = encode_v11_reply(
+                        &server_secret,
+                        &req.nonce,
+                        2048,
+                        4,
+                        0,
+                        WorkerHandshakeStatus::Ready,
+                    );
+                    if stream.write_all(&reply).is_err() || stream.flush().is_err() {
+                        continue;
+                    }
+                    let mut magic = [0u8; 4];
+                    if stream.read_exact(&mut magic).is_ok() && &magic == b"BWPR" {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).is_ok() {
+                            let len = u32::from_le_bytes(len_buf) as usize;
+                            let mut payload = vec![0u8; len];
+                            if stream.read_exact(&mut payload).is_ok() {
+                                let _ = stream.write_all(b"BWOK");
+                                let _ = stream.write_all(&len_buf);
+                                let _ = stream.write_all(&payload);
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let state = AppState {
+            registry: WorkerRegistry::new(secret.to_string()),
+            engine: Arc::new(EngineSupervisor::new()),
+            upstream_pool: UpstreamPool::default(),
+            registered_replicas: Arc::new(RwLock::new(Vec::new())),
+            history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
+            last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
+            chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
+            active_card: Arc::new(RwLock::new(None)),
+            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
+            http_client: reqwest::Client::new(),
+            stream_http_client: reqwest::Client::new(),
+            api_token: None,
+            benchmarks: Arc::new(RwLock::new(Vec::new())),
+            failover_url: Arc::new(RwLock::new(None)),
+            hw_cache: Arc::new(RwLock::new(None)),
+            adb_cache: Arc::new(RwLock::new(None)),
+            snapshot_cache: Arc::new(RwLock::new(None)),
+            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            reload_active_job: Arc::new(RwLock::new(None)),
+            reload_job_seq: Arc::new(AtomicU64::new(1)),
+            reload_event_seq: Arc::new(AtomicU64::new(1)),
+            assignment_epoch: Arc::new(AtomicU64::new(1)),
+            reload_in_progress: Arc::new(AtomicBool::new(false)),
+            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
+            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+            pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            cluster_secret: secret.to_string(),
+            boot_id: generate_boot_id(),
+            bind_host: "127.0.0.1".to_string(),
+            port: 3000,
+        };
+
+        let req = WorkerRegisterRequest {
+            id: "mac-studio-worker".to_string(),
+            label: "Workstation (macOS)".to_string(),
+            os_type: "macos".to_string(),
+            ip: "127.0.0.1".to_string(),
+            rpc_port: Some(port),
+            link_type: "Ethernet 1G Switch".to_string(),
+            total_ram_mb: 32768.0,
+            available_ram_mb: 24576.0,
+            big_cores: Some(8),
+            compute_tflops: Some(6.4),
+            mem_bw_gbps: Some(200.0),
+            native_rpc_ready: Some(true),
+            ggml_rpc_opcode_ready: Some(true),
+            ..Default::default()
+        };
+        let registered = state
+            .registry
+            .register_and_verify(req)
+            .await
+            .expect("register");
+        assert_eq!(registered.os, NodeOs::Linux);
+
+        let resp = cluster_calibrate_handler(State(state))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["ok"], true);
+        assert!(body["master"]["memBwGbps"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(body["master"]["cpuComputeTflops"].as_f64().unwrap_or(0.0) > 0.0);
+        let cal = &body["calibratedWorkers"][0];
+        assert_eq!(cal["nodeId"], "mac-studio-worker");
+        assert_eq!(cal["ok"], true);
+        assert!(cal["rttP95Ms"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(cal["bandwidthMbps"].as_f64().unwrap_or(0.0) > 0.0);
+        drop(server);
     }
 }

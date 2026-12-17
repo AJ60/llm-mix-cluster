@@ -47,7 +47,7 @@ Commands:
 
 Examples:
   silica serve
-  silica run --master 192.168.1.11:3000 --name "MacBook-Worker"
+  silica run --master <MASTER_IP>:3000 --name "Workstation-Worker"
   silica status
   silica cache stats
 ========================================================================
@@ -160,12 +160,25 @@ async function handleRun(args: string[]) {
     console.log(`[!] Native ggml-rpc-server not found on PATH — running in standby registration mode.`);
   }
 
+  const platformLabel =
+    process.platform === 'win32'
+      ? 'Windows'
+      : process.platform === 'darwin'
+        ? 'macOS'
+        : 'Linux';
+  const osType =
+    process.platform === 'win32'
+      ? 'windows'
+      : process.platform === 'darwin'
+        ? 'macos'
+        : 'linux';
+
   // Register with Master
   const registerPayload = {
     id: `worker-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
     label: name,
-    platform: process.platform === 'win32' ? 'Windows' : 'Linux',
-    osType: process.platform,
+    platform: platformLabel,
+    osType,
     ip: '127.0.0.1',
     rpcPort: port,
     linkType: 'Local',

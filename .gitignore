@@ -51,8 +51,12 @@ cluster_history.json
 chat_sessions.json
 chat_sessions.tmp
 cluster_state.json
-
-
+clusterd-*.log
+*.log
+.aistudio/
+.freebuff/
+.tmp-diag/
+settings.json
 
 app/.cxx/
 reports/

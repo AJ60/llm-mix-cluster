@@ -1,16 +1,15 @@
-# ClusterLab — Multi-Platform Node Setup Guide
-**Author:** AJ60  
-**Supported Platforms:** Windows 10/11, Linux (x86_64 / aarch64), Android (ARM64)
+# ClusterLab / Silica Cluster — Multi-Platform Node Setup Guide
+**Supported Platforms:** Windows 10/11, Linux / Unix (`x86_64` / `aarch64`), macOS (`arm64` Metal / Intel), Android (`arm64-v8a`)
 
-This guide documents the setup, tuning, and network pairing procedures for **Windows**, **Linux**, and **Android** nodes in a 1-Hop Star GGUF Cluster.
+This guide documents setup, tuning, calibration, and network pairing procedures across **Windows**, **Linux/Unix**, **macOS**, and **Android** nodes in Silica Cluster. See [SETUP_GUIDE.md](SETUP_GUIDE.md) for the complete installation walkthrough.
 
 ---
 
 ## 1. Architecture Overview
 
 In ClusterLab, the cluster operates as a **1-Hop Star Topology**:
-- **Master Node (Coordinator)**: Runs the ClusterLab web application, exposes the OpenAI API (`:3000` / `:8080`), manages the global KV cache, and schedules layers across all active workers. Typically hosted on your primary Windows or Linux machine.
-- **Worker Nodes**: Execute designated model tensor layers (`L0..L23`, `L24..L47`) via `rpc-server` listening on TCP port `50052`. Can be another Windows PC, a Linux server/Raspberry Pi, or an Android phone.
+- **Master Node (Coordinator)**: Runs `clusterd master` (`:3000`) embedding the React UI + OpenAI API (`/v1/chat/completions`), probes local GPU/iGPU/CPU hardware, discovers LAN & USB-C workers, calibrates links via `POST /api/cluster/calibrate`, and schedules layers with Strata VRAM pinning & NVMe Lazy Engram streaming.
+- **Worker Nodes**: Execute designated model tensor layers (`L0..L23`, `L24..L47`) via `rpc-server` (`librpc_server_exec.so` + `+2000` control API on Android, or `clusterd worker` / `--auto` on Windows, Linux, macOS, and ARM64 SBCs).
 
 ```
                            +---------------------------+

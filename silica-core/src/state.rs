@@ -375,18 +375,7 @@ pub fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> M
 }
 
 pub fn measured_mem_bw_gbps() -> f64 {
-    static CACHE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
-        const SIZE: usize = 64 * 1024 * 1024;
-        let source = vec![7u8; SIZE];
-        let mut destination = vec![0u8; SIZE];
-        let started = std::time::Instant::now();
-        for _ in 0..4 {
-            destination.copy_from_slice(&source);
-        }
-        let seconds = started.elapsed().as_secs_f64().max(1e-6);
-        (SIZE as f64 * 2.0 * 4.0 / 1_000_000_000.0) / seconds
-    })
+    hardware::measure_host_mem_bw_gbps()
 }
 
 pub async fn inspect_context(state: &AppState) -> (u32, String) {
@@ -542,7 +531,19 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         gpu_usage_pct: hw.gpu_usage_pct,
         storage_total_mb: hw.storage_total_mb,
         storage_free_mb: hw.storage_free_mb,
-        compute_tflops: if hw.vram_total_mb > 0.0 { 24.0 } else { 7.8 },
+        compute_tflops: {
+            let (cpu_tflops, _) = hardware::cached_cpu_compute_tflops(hw.big_cores);
+            if hw.vram_total_mb > 0.0 {
+                let has_discrete = hw.local_gpus.iter().any(|g| g.is_discrete);
+                if has_discrete {
+                    (cpu_tflops * 4.0).clamp(12.0, 64.0)
+                } else {
+                    (cpu_tflops * 2.0).clamp(6.0, 32.0)
+                }
+            } else {
+                cpu_tflops
+            }
+        },
         handshake_verified: true,
         native_rpc_ready: true,
         ggml_rpc_port: None,

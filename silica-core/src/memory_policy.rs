@@ -91,7 +91,8 @@ pub fn node_os_from_host(os_name: &str, arch: &str) -> NodeOs {
         "windows" => NodeOs::Windows,
         "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
         "webgpu" => NodeOs::WebGPU,
-        // The Linux probe reports `os_name = "linux"` on Android too; trust the target.
+        "macos" | "darwin" => NodeOs::Linux,
+        // Android NDK builds report os_name="linux"; ARM Linux SBCs map to EdgeArm.
         _ if cfg!(target_os = "android") => NodeOs::Android,
         _ if arch == "aarch64" || arch == "arm" => NodeOs::EdgeArm,
         _ => NodeOs::Linux,
@@ -222,5 +223,13 @@ mod tests {
             effective_available_ram_mb(true, 16384.0, 6000.0, Some(&ready)),
             6000.0
         );
+    }
+
+    #[test]
+    fn macos_apple_silicon_maps_to_desktop_policy_never_edge_arm() {
+        assert_eq!(node_os_from_host("macos", "aarch64"), NodeOs::Linux);
+        assert_eq!(node_os_from_host("darwin", "x86_64"), NodeOs::Linux);
+        assert_eq!(node_os_from_host("linux", "aarch64"), NodeOs::EdgeArm);
+        assert_eq!(node_os_from_host("android", "aarch64"), NodeOs::Android);
     }
 }

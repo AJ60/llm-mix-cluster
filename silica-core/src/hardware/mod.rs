@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(all(unix, not(target_os = "linux")))]
+pub mod unix;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -165,9 +167,13 @@ fn wait_with_timeout(
     }
 }
 
-/// Resolves the preferred `llama-server` executable path.
-/// Honors explicit caller path and `SILICA_LLAMA_SERVER_BINARY` first (preserving test
-/// harnesses), then auto-discovers a native CUDA build on Windows when appropriate.
+/// Resolves the preferred `llama-server` executable path across Windows, macOS,
+/// Linux, and Termux:
+/// 1. Explicit caller path
+/// 2. `SILICA_LLAMA_SERVER_BINARY`
+/// 3. Binary sibling next to `clusterd` (portable release bundle) or `./bin/`
+/// 4. OS accelerator / package manager standard install paths
+/// 5. Fallback `"llama-server"` on `PATH`.
 pub fn resolve_llama_server_binary(
     explicit: Option<&str>,
     accelerator_hint: Option<&str>,
@@ -181,6 +187,19 @@ pub fn resolve_llama_server_binary(
             return trimmed.to_string();
         }
     }
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         let prefer_cuda = accelerator_hint
@@ -192,8 +211,37 @@ pub fn resolve_llama_server_binary(
             }
         }
     }
+    #[cfg(unix)]
+    {
+        let mut unix_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                unix_candidates.push(
+                    std::path::PathBuf::from(&home)
+                        .join(".clusterlab")
+                        .join("bin")
+                        .join(exe_name),
+                );
+            }
+        }
+        if let Ok(prefix) = std::env::var("PREFIX") {
+            if !prefix.trim().is_empty() {
+                unix_candidates.push(std::path::PathBuf::from(prefix).join("bin").join(exe_name));
+            }
+        }
+        unix_candidates.extend([
+            std::path::PathBuf::from("/opt/homebrew/bin").join(exe_name),
+            std::path::PathBuf::from("/usr/local/bin").join(exe_name),
+            std::path::PathBuf::from("/usr/bin").join(exe_name),
+        ]);
+        for candidate in unix_candidates {
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
     let _ = accelerator_hint;
-    "llama-server".to_string()
+    exe_name.to_string()
 }
 
 #[cfg(target_os = "windows")]
@@ -271,6 +319,90 @@ pub fn probe_llama_local_devices(
     parsed
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn parse_df_kp_output(output: &str) -> (f64, f64) {
+    let Some(fields) = output.lines().nth(1) else {
+        return (0.0, 0.0);
+    };
+    let parts: Vec<&str> = fields.split_whitespace().collect();
+    if parts.len() < 4 {
+        return (0.0, 0.0);
+    }
+    let total_kb = parts[1].parse::<f64>().unwrap_or(0.0);
+    let free_kb = parts[3].parse::<f64>().unwrap_or(0.0);
+    (total_kb / 1024.0, free_kb / 1024.0)
+}
+
+#[cfg(unix)]
+pub fn query_unix_storage_mb() -> (f64, f64) {
+    let Ok(out) = Command::new("df").args(["-kP", "."]).output() else {
+        return (0.0, 0.0);
+    };
+    if !out.status.success() {
+        return (0.0, 0.0);
+    }
+    parse_df_kp_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Measures sustained host memory-copy bandwidth in GB/s once per process.
+pub fn measure_host_mem_bw_gbps() -> f64 {
+    static CACHE: OnceLock<f64> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let source = vec![7u8; SIZE];
+        let mut destination = vec![0u8; SIZE];
+        let started = Instant::now();
+        for _ in 0..4 {
+            destination.copy_from_slice(&source);
+        }
+        std::hint::black_box(&destination);
+        let seconds = started.elapsed().as_secs_f64().max(1e-6);
+        (SIZE as f64 * 2.0 * 4.0 / 1_000_000_000.0) / seconds
+    })
+}
+
+/// Runs a deterministic FP32 multiply-add kernel scaled across active performance cores
+/// to calibrate sustained host CPU compute throughput (TFLOPS + 1..100 score).
+pub fn calibrate_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
+    const ELEMENTS: usize = 16_384;
+    const ITERS: usize = 256;
+    let a: Vec<f32> = (0..ELEMENTS)
+        .map(|i| ((i % 97) as f32) * 0.01 + 0.5)
+        .collect();
+    let b: Vec<f32> = (0..ELEMENTS)
+        .map(|i| ((i % 89) as f32) * 0.01 + 0.25)
+        .collect();
+
+    let started = Instant::now();
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    for _ in 0..ITERS {
+        let mut i = 0usize;
+        while i + 3 < ELEMENTS {
+            acc0 = a[i].mul_add(b[i], acc0);
+            acc1 = a[i + 1].mul_add(b[i + 1], acc1);
+            acc2 = a[i + 2].mul_add(b[i + 2], acc2);
+            acc3 = a[i + 3].mul_add(b[i + 3], acc3);
+            i += 4;
+        }
+    }
+    std::hint::black_box(acc0 + acc1 + acc2 + acc3);
+    let elapsed_s = started.elapsed().as_secs_f64().max(1e-6);
+    let single_core_gflops = (ELEMENTS as f64 * ITERS as f64 * 2.0) / elapsed_s / 1e9;
+    let effective_cores = (big_cores.max(1) as f64).min(32.0) * 0.85;
+    let total_tflops = ((single_core_gflops * effective_cores) / 1000.0).clamp(0.05, 128.0);
+    let rounded_tflops = (total_tflops * 100.0).round() / 100.0;
+    let score = ((rounded_tflops / 10.0) * 100.0).clamp(1.0, 100.0).round() as u32;
+    (rounded_tflops, score)
+}
+
+pub fn cached_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
+    static CACHE: OnceLock<(f64, u32)> = OnceLock::new();
+    *CACHE.get_or_init(|| calibrate_cpu_compute_tflops(big_cores))
+}
+
 pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
     #[cfg(target_os = "windows")]
     {
@@ -280,7 +412,11 @@ pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
     {
         linux::probe_linux_hardware()
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unix::probe_unix_hardware()
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
     {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
@@ -289,16 +425,18 @@ pub fn probe_real_host_hardware() -> HostHardwareSnapshot {
             os_name: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "silica-host".to_string()),
-            total_ram_mb: 8192.0,
-            available_ram_mb: 4096.0,
+            total_ram_mb: 0.0,
+            available_ram_mb: 0.0,
             vram_total_mb: 0.0,
             vram_free_mb: 0.0,
             gpu_name: None,
             local_gpus: Vec::new(),
-            hardware_warnings: Vec::new(),
+            hardware_warnings: vec![
+                "Unsupported OS hardware probe; reporting zero resources".to_string()
+            ],
             cpu_cores: cores,
-            big_cores: (cores / 2).max(2),
-            cpu_temp_c: 45.0,
+            big_cores: (cores / 2).max(1),
+            cpu_temp_c: 0.0,
             gpu_temp_c: 0.0,
             cpu_usage_pct: 0.0,
             gpu_usage_pct: 0.0,
@@ -384,5 +522,24 @@ mod tests {
         let resolved =
             resolve_llama_server_binary(Some("C:\\custom\\llama-server.exe"), Some("CUDA 12.6"));
         assert_eq!(resolved, "C:\\custom\\llama-server.exe");
+    }
+
+    #[test]
+    fn df_kp_parser_extracts_mb_accurately() {
+        let sample = "Filesystem   1024-blocks      Used Available Capacity Mounted on\n\
+                      /dev/disk3s1   976773168 419430400 557342768    43%    /\n";
+        let (tot, free) = parse_df_kp_output(sample);
+        assert!((tot - 953_880.046875).abs() < 1e-2);
+        assert!((free - 544_280.046875).abs() < 1e-2);
+    }
+
+    #[test]
+    fn real_host_probe_and_cpu_calibration_return_positive_physical_metrics() {
+        let snap = probe_real_host_hardware();
+        assert!(snap.total_ram_mb > 0.0);
+        assert!(snap.cpu_cores >= 1);
+        let (tflops, score) = calibrate_cpu_compute_tflops(snap.big_cores);
+        assert!(tflops >= 0.05);
+        assert!((1..=100).contains(&score));
     }
 }

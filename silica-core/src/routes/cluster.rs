@@ -1,4 +1,4 @@
-use crate::discovery::{ensure_adb_connect, WorkerRegisterRequest};
+use crate::discovery::{ensure_adb_connect_on_port, WorkerRegisterRequest};
 use crate::dto::*;
 use crate::memory_policy;
 use crate::planner::{self, LiveNodeInput, NodeOs};
@@ -48,7 +48,9 @@ pub async fn beacon_handler(State(state): State<AppState>) -> impl IntoResponse 
 }
 
 pub async fn cluster_connect_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let tunnels = match tokio::task::spawn_blocking(ensure_adb_connect).await {
+    let port = state.port;
+    let tunnels = match tokio::task::spawn_blocking(move || ensure_adb_connect_on_port(port)).await
+    {
         Ok(tunnels) => tunnels,
         Err(error) => {
             return (
@@ -69,6 +71,34 @@ pub async fn cluster_connect_handler(State(state): State<AppState>) -> impl Into
         "tunnels": tunnels,
     }))
     .into_response()
+}
+
+pub async fn cluster_calibrate_handler(State(state): State<AppState>) -> impl IntoResponse {
+    *state.hw_cache.write().await = None;
+    let hw = cached_hardware(&state).await;
+    let mem_bw_gbps = crate::hardware::measure_host_mem_bw_gbps();
+    let (cpu_tflops, cpu_score) = crate::hardware::cached_cpu_compute_tflops(hw.big_cores);
+    let calibrated_workers = state.registry.calibrate_workers().await;
+    invalidate_snapshot_cache(&state).await;
+    let snapshot = build_snapshot(&state).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "master": {
+            "os": hw.os_name,
+            "arch": hw.arch,
+            "hostname": hw.hostname,
+            "memBwGbps": (mem_bw_gbps * 100.0).round() / 100.0,
+            "cpuComputeTflops": cpu_tflops,
+            "cpuCalibrationScore": cpu_score,
+            "vramTotalMb": hw.vram_total_mb,
+            "vramFreeMb": hw.vram_free_mb,
+            "gpuName": hw.gpu_name,
+            "localGpus": hw.local_gpus,
+        },
+        "calibratedWorkers": calibrated_workers,
+        "plan": snapshot.get("plan").cloned().unwrap_or(serde_json::Value::Null),
+        "snapshot": snapshot,
+    }))
 }
 
 pub async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {

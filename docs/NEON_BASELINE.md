@@ -5,10 +5,10 @@ path delivers on each reference phone, measured with `gpuOffloadLayers=0`.
 
 ## Reference phones
 
-| Serial | Device | SoC / GPU | Vulkan |
+| Reference Class | Device Profile | SoC / GPU | Vulkan |
 | --- | --- | --- | --- |
-| `RZCT810AMVV` | Samsung SM-G990E | Mali-G78 (no i8mm) | 1.1 |
-| `ab52c291` | Redmi Note 7 Pro | Adreno 612 | 1.1 |
+| `<ANDROID_SERIAL_1>` | Reference Android 16 Octa-Core (Flagship Class) | Mali-G78 (ARMv8.2+dotp+fp16, no i8mm) | 1.1 |
+| `<ANDROID_SERIAL_2>` | Reference Android 10/11 Mid-Range Class | Adreno 612 (ARMv8.2+dotp) | 1.1 |
 
 Both register over `adb reverse`/`adb forward` and fall back to ARM NEON
 (Vulkan 1.2 gate rejects their 1.1 drivers).
@@ -21,7 +21,7 @@ model available, master not already running.
 ```bash
 python3 scripts/capture_neon_baseline.py \
     --model-dir /path/to/models \
-    --serial RZCT810AMVV --serial ab52c291
+    --serial <ANDROID_SERIAL_1> --serial <ANDROID_SERIAL_2>
 ```
 
 The wrapper runs `scripts/benchmark_local_models.py` with the `cpu-q8-4k`
@@ -35,7 +35,7 @@ config (NEON, `gpuOffloadLayers=0`) and writes `reports/neon-baseline.json`:
   "workers": [
     { "label": "...", "tok_per_s": 0.0, "estimated_tok_per_s": 0.0, "allocated_layers": 0, "model": "..." }
   ],
-  "reference_serials": ["RZCT810AMVV", "ab52c291"]
+  "reference_serials": ["<ANDROID_SERIAL_1>", "<ANDROID_SERIAL_2>"]
 }
 ```
 
@@ -44,7 +44,5 @@ prompt to justify flipping `SILICA_VULKAN_RPC`.
 
 ## Status
 
-Not yet captured: requires the physical reference phones, which are not
-available in this environment. Run the command above on a machine with both
-phones attached to populate `reports/neon-baseline.json`.
+Requires at least one physical Android handset attached (`adb devices`). Run the command above on a machine with phones attached to populate `reports/neon-baseline.json`, and see `docs/BENCHMARKS_AND_TESTS.md` for sanitized baseline methodology.
 ```

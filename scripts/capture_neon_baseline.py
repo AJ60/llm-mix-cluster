@@ -5,10 +5,10 @@ Wraps scripts/benchmark_local_models.py, keeps only the NEON config
 (`cpu-q8-4k`, gpuOffloadLayers=0), and writes a compact per-phone baseline to
 reports/neon-baseline.json so the later Vulkan spike has a number to beat.
 
-Usage (on a machine with the two phones attached via adb):
-    python3 scripts/capture_neon_baseline.py \\
-        --model-dir /path/to/models \\
-        --serial RZCT810AMVV --serial ab52c291
+Usage (on a machine with Android phones attached via adb):
+    python3 scripts/capture_neon_baseline.py \
+        --model-dir /path/to/models \
+        --serial <ANDROID_SERIAL_1> --serial <ANDROID_SERIAL_2>
 
 The phones must already be paired (see docs/NODE_SETUP_GUIDE.md). Run with
 --dry-run to print the resolved command without executing it.
@@ -24,7 +24,6 @@ from datetime import datetime
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCHMARK = ROOT / "scripts" / "benchmark_local_models.py"
 REPORTS = ROOT / "reports"
-REFERENCE_SERIALS = ("RZCT810AMVV", "ab52c291")
 NEON_CONFIG = "cpu-q8-4k"
 
 
@@ -51,7 +50,7 @@ def main():
     out_dir = pathlib.Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    serials = args.serial or list(REFERENCE_SERIALS)
+    serials = args.serial or []
     if not args.dry_run and not shutil.which("adb"):
         print("adb not found on PATH; install Android platform tools first.", file=sys.stderr)
         return 2

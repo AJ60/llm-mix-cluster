@@ -85,20 +85,23 @@ if [[ ! -x "${LLAMA_DIR}/build/bin/rpc-server" ]]; then
   fi
   cmake -S "${LLAMA_DIR}" -B "${LLAMA_DIR}/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="${CPU_MARCH} -O3" \
-    -DCMAKE_CXX_FLAGS="${CPU_MARCH} -O3" \
+    -DBUILD_SHARED_LIBS=ON \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
     -DGGML_RPC=ON \
-    -DGGML_CPU_ALL_VARIANTS=ON
+    -DGGML_BACKEND_DL=ON \
+    -DGGML_CPU_ALL_VARIANTS=ON \
+    -DLLAMA_BUILD_UI=OFF
   cmake --build "${LLAMA_DIR}/build" --target rpc-server -j"${BIG_CORES}"
 fi
 
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
 echo "=================================================================="
-echo " Android RPC Worker listening on 0.0.0.0:${RPC_PORT}"
-echo " Connect from PC via USB ADB (scripts/setup_android.ps1) or Wi-Fi"
+echo " Android RPC Worker listening on ${BIND_HOST}:${RPC_PORT}"
+echo " Connect from PC via USB ADB (scripts/setup_android.ps1) or set BIND_HOST=0.0.0.0 for LAN"
 echo "=================================================================="
 exec "${LLAMA_DIR}/build/bin/rpc-server" \
-  -H 0.0.0.0 \
+  -H "${BIND_HOST}" \
   -p "${RPC_PORT}" \
   -t "${BIG_CORES}" \
   -m "${SAFE_CAP_MB}" \

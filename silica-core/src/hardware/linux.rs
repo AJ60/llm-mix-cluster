@@ -164,25 +164,73 @@ fn query_linux_cpu_usage_pct() -> f64 {
     ((1.0 - idle as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
 }
 
+fn read_hwmon_temp_in_dir(dir: &std::path::Path) -> f64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0.0;
+    };
+    let mut best = 0.0f64;
+    for entry in entries.flatten() {
+        let path = entry.path().join("hwmon");
+        let Ok(hwmons) = fs::read_dir(path) else {
+            continue;
+        };
+        for hw in hwmons.flatten() {
+            for idx in 1..=3 {
+                let tfile = hw.path().join(format!("temp{}_input", idx));
+                if let Ok(raw) = fs::read_to_string(tfile) {
+                    if let Ok(milli) = raw.trim().parse::<f64>() {
+                        let c = if milli > 200.0 { milli / 1000.0 } else { milli };
+                        if c > 10.0 && c < 125.0 && c > best {
+                            best = c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn probe_amd_drm_gpu(fallback_name: Option<&str>) -> Option<(String, f64, f64, f64, f64)> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let Ok(tot_raw) = fs::read_to_string(dev_dir.join("mem_info_vram_total")) else {
+            continue;
+        };
+        let Ok(total_bytes) = tot_raw.trim().parse::<u64>() else {
+            continue;
+        };
+        if total_bytes == 0 {
+            continue;
+        }
+        let used_bytes = fs::read_to_string(dev_dir.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let busy_pct = fs::read_to_string(dev_dir.join("gpu_busy_percent"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let temp_c = read_hwmon_temp_in_dir(&dev_dir);
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let free_mb = total_bytes.saturating_sub(used_bytes) as f64 / (1024.0 * 1024.0);
+        let gpu_label = fallback_name
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "AMD Radeon / ROCm GPU".to_string());
+        return Some((gpu_label, total_mb, free_mb, temp_c, busy_pct));
+    }
+    None
+}
+
 fn query_linux_storage_mb() -> (f64, f64) {
-    let out = Command::new("df").args(["-kP", "."]).output();
-    let Ok(out) = out else {
-        return (0.0, 0.0);
-    };
-    if !out.status.success() {
-        return (0.0, 0.0);
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let Some(fields) = line.lines().nth(1) else {
-        return (0.0, 0.0);
-    };
-    let parts: Vec<&str> = fields.split_whitespace().collect();
-    if parts.len() < 4 {
-        return (0.0, 0.0);
-    }
-    let total_kb = parts[1].parse::<f64>().unwrap_or(0.0);
-    let free_kb = parts[3].parse::<f64>().unwrap_or(0.0);
-    (total_kb / 1024.0, free_kb / 1024.0)
+    super::query_unix_storage_mb()
 }
 
 pub fn probe_linux_hardware() -> HostHardwareSnapshot {
@@ -201,12 +249,16 @@ pub fn probe_linux_hardware() -> HostHardwareSnapshot {
         .to_string();
 
     let local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
+    let first_dev_name = local_gpus.first().map(|d| d.name.as_str());
     let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) =
         match probe_nvidia_gpu() {
             Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
-            None => match local_gpus.first() {
-                Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
-                None => (None, 0.0, 0.0, 0.0, 0.0),
+            None => match probe_amd_drm_gpu(first_dev_name) {
+                Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
+                None => match local_gpus.first() {
+                    Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
+                    None => (None, 0.0, 0.0, 0.0, 0.0),
+                },
             },
         };
     // UMA/APU devices (e.g. AMD Radeon 780M) share system memory and often report 0 dedicated

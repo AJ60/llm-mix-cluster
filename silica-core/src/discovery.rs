@@ -330,8 +330,8 @@ impl WorkerRegistry {
         };
 
         let os = match req.os_type.to_ascii_lowercase().as_str() {
-            "windows" => NodeOs::Windows,
-            "linux" => NodeOs::Linux,
+            "windows" | "win32" => NodeOs::Windows,
+            "linux" | "macos" | "darwin" | "freebsd" | "openbsd" | "netbsd" => NodeOs::Linux,
             "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
             "webgpu" => NodeOs::WebGPU,
             _ => NodeOs::Android,
@@ -577,6 +577,100 @@ impl WorkerRegistry {
             })
             .collect()
     }
+
+    /// Re-runs active link-quality & 256 KB BWPR throughput calibration across all
+    /// verified TCP workers and updates `WorkerRegistry` in place.
+    pub async fn calibrate_workers(&self) -> Vec<serde_json::Value> {
+        let now = Instant::now();
+        let targets: Vec<(String, SocketAddr, String, f64, f64, f64, bool)> = {
+            let mut map = self.inner.write().await;
+            map.retain(|_, rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS);
+            map.values()
+                .filter_map(|rec| {
+                    let ip: IpAddr = rec.node.ip.parse().ok()?;
+                    let addr = SocketAddr::new(ip, rec.node.rpc_port);
+                    Some((
+                        rec.node.node_id.clone(),
+                        addr,
+                        self.cluster_secret.clone(),
+                        rec.node.compute_tflops,
+                        rec.node.mem_bw_gbps,
+                        rec.node.rtt_p95_ms,
+                        rec.node.os == NodeOs::WebGPU,
+                    ))
+                })
+                .collect()
+        };
+
+        let mut results = Vec::with_capacity(targets.len());
+        for (node_id, addr, secret, compute_tflops, mem_bw_gbps, prev_rtt, is_browser) in targets {
+            if is_browser {
+                results.push(serde_json::json!({
+                    "nodeId": node_id,
+                    "ok": true,
+                    "transport": "webgpu",
+                    "rttP95Ms": prev_rtt,
+                    "computeTflops": compute_tflops,
+                    "memBwGbps": mem_bw_gbps,
+                }));
+                continue;
+            }
+            let timeout = if addr.ip().is_loopback() {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_millis(2000)
+            };
+            let probe = tokio::task::spawn_blocking(move || {
+                probe_worker_link_quality(addr, &secret, timeout)
+            })
+            .await;
+            match probe {
+                Ok(Ok((frame, link))) => {
+                    let mut map = self.inner.write().await;
+                    if let Some(rec) = map.get_mut(&node_id) {
+                        if link.rtt_p95_ms.is_finite() && link.rtt_p95_ms > 0.0 {
+                            rec.node.rtt_p95_ms = link.rtt_p95_ms;
+                        }
+                        if link.bandwidth_mbps.is_finite() && link.bandwidth_mbps > 0.0 {
+                            rec.node.bandwidth_mbps = link.bandwidth_mbps;
+                            rec.node.bandwidth_measured = true;
+                            rec.last_bw_probe = Instant::now();
+                        }
+                        rec.node.pkt_loss_pct = link.pkt_loss_pct;
+                        rec.node.big_cores = rec.node.big_cores.max(frame.big_cores);
+                    }
+                    results.push(serde_json::json!({
+                        "nodeId": node_id,
+                        "ok": true,
+                        "protocol": frame.version_tag,
+                        "rttP95Ms": link.rtt_p95_ms,
+                        "bandwidthMbps": link.bandwidth_mbps,
+                        "pktLossPct": link.pkt_loss_pct,
+                        "computeTflops": compute_tflops,
+                        "memBwGbps": mem_bw_gbps,
+                    }));
+                }
+                Ok(Err(err)) => {
+                    results.push(serde_json::json!({
+                        "nodeId": node_id,
+                        "ok": false,
+                        "error": err,
+                        "rttP95Ms": prev_rtt,
+                        "computeTflops": compute_tflops,
+                        "memBwGbps": mem_bw_gbps,
+                    }));
+                }
+                Err(err) => {
+                    results.push(serde_json::json!({
+                        "nodeId": node_id,
+                        "ok": false,
+                        "error": format!("Calibration task panicked: {}", err),
+                    }));
+                }
+            }
+        }
+        results
+    }
 }
 
 /// Spawns the non-blocking UDP `:50050` Master discovery beacon listener.
@@ -657,7 +751,7 @@ fn adb_base_port() -> u16 {
         .unwrap_or(DEFAULT_ADB_RPC_BASE_PORT)
 }
 
-/// Deduplicates ADB transport IDs (e.g., `ab52c291` USB vs `192.168.1.20:5555` Wi-Fi)
+/// Deduplicates ADB transport IDs (e.g., `DEV_SERIAL_1` USB vs `192.0.2.20:5555` Wi-Fi)
 /// using a hardware serial resolver, always preferring wired USB over `<ip>:<port>`.
 fn deduplicate_adb_targets<F>(raw_targets: Vec<String>, mut resolve_hw_serial: F) -> Vec<String>
 where
@@ -1024,15 +1118,19 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
     let _ = Command::new("adb").args(&start_args).output();
 }
 
-/// One-shot, idempotent ADB bring-up: for every attached device, ensure the
-/// `adb reverse` to the master, assign a unique host port pair, and (re)launch
-/// the worker activity with that port so each phone binds a distinct N.
-pub fn ensure_adb_connect() -> Vec<AdbTunnelMapping> {
-    let mappings = ensure_adb_tunnels_only(3000);
+pub fn ensure_adb_connect_on_port(master_port: u16) -> Vec<AdbTunnelMapping> {
+    let mappings = ensure_adb_tunnels_only(master_port);
     for mapping in &mappings {
         launch_adb_worker(&mapping.serial, mapping.control_port);
     }
     mappings
+}
+
+/// One-shot, idempotent ADB bring-up: for every attached device, ensure the
+/// `adb reverse` to the master, assign a unique host port pair, and (re)launch
+/// the worker activity with that port so each phone binds a distinct N.
+pub fn ensure_adb_connect() -> Vec<AdbTunnelMapping> {
+    ensure_adb_connect_on_port(3000)
 }
 
 pub fn parse_link_transport_label(link_type: &str) -> LinkTransport {
@@ -1202,17 +1300,17 @@ mod tests {
     #[test]
     fn deduplicate_adb_targets_prefers_usb_over_wireless_same_device() {
         let raw = vec![
-            "192.168.1.20:5555".to_string(),
-            "RZCT810AMVV".to_string(),
-            "ab52c291".to_string(),
-            "192.168.1.22:5556".to_string(),
+            "192.0.2.20:5555".to_string(),
+            "DEV_SERIAL_A".to_string(),
+            "DEV_SERIAL_B".to_string(),
+            "192.0.2.22:5556".to_string(),
         ];
         let dedup = deduplicate_adb_targets(raw, |t| match t {
-            "192.168.1.20:5555" | "ab52c291" => Some("ab52c291".to_string()),
-            "192.168.1.22:5556" | "RZCT810AMVV" => Some("RZCT810AMVV".to_string()),
+            "192.0.2.20:5555" | "DEV_SERIAL_B" => Some("DEV_SERIAL_B".to_string()),
+            "192.0.2.22:5556" | "DEV_SERIAL_A" => Some("DEV_SERIAL_A".to_string()),
             _ => None,
         });
-        assert_eq!(dedup, vec!["ab52c291", "RZCT810AMVV"]);
+        assert_eq!(dedup, vec!["DEV_SERIAL_B", "DEV_SERIAL_A"]);
     }
 
     #[tokio::test]

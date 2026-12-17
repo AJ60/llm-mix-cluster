@@ -85,7 +85,7 @@ jobs:
         run: cargo fmt --manifest-path silica-core/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path silica-core/Cargo.toml --all-targets
+        run: cargo clippy --manifest-path silica-core/Cargo.toml --all-targets -- -D warnings
 
       - name: Verify v10 protocol vectors and loopback proxy bypass (Python)
         run: python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass -v
@@ -93,6 +93,44 @@ jobs:
       - name: Build release clusterd binary & run Rust tests
         working-directory: silica-core
         run: cargo build --release && cargo test
+
+  cross-os-verify:
+    name: Cross-Platform Build & Tests (${{ matrix.os }})
+    needs: [frontend-verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+
+      - name: Install frontend dependencies & build dist
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            npm install
+          else
+            npm ci
+          fi
+          npm run lint
+          npm run build:client
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy & Rust unit tests
+        run: |
+          cargo clippy --manifest-path silica-core/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path silica-core/Cargo.toml
 
   android-verify:
     name: Android Companion (Kotlin Compile Gate)
@@ -114,39 +152,6 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "ndk;27.3.13750724" "cmake;3.22.1"
 
-      - name: Resolve latest LunarG Vulkan SDK version
-        id: vulkan_ver
-        run: |
-          VER=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt | tr -d '[:space:]')
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache LunarG Vulkan glslc and headers
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/silica-vulkan-sdk
-          key: lunarg-vulkan-linux-${{ steps.vulkan_ver.outputs.version }}
-
-      - name: Setup LunarG Vulkan glslc and headers
-        run: |
-          SDK_DIR="${{ runner.temp }}/silica-vulkan-sdk"
-          if [ ! -x "$SDK_DIR/bin/glslc" ] || [ ! -f "$SDK_DIR/include/vulkan/vulkan.hpp" ]; then
-            VER="${{ steps.vulkan_ver.outputs.version }}"
-            mkdir -p "$SDK_DIR" "${{ runner.temp }}/vk-extract"
-            curl -fsSL "https://sdk.lunarg.com/sdk/download/${VER}/linux/vulkansdk-linux-x86_64-${VER}.tar.xz" \
-              -o "${{ runner.temp }}/vulkansdk.tar.xz"
-            tar -xJf "${{ runner.temp }}/vulkansdk.tar.xz" \
-              -C "${{ runner.temp }}/vk-extract" \
-              --wildcards \
-              '*/x86_64/bin/glslc' \
-              '*/x86_64/include'
-            cp -r "${{ runner.temp }}"/vk-extract/*/x86_64/* "$SDK_DIR/"
-            rm -rf "${{ runner.temp }}/vulkansdk.tar.xz" "${{ runner.temp }}/vk-extract"
-          fi
-          echo "SILICA_VULKAN_SDK=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
-          "$SDK_DIR/bin/glslc" --version
-          test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
-
       # Robolectric downloads its android-all runtime into ~/.m2 on first use;
       # Maven Central fetches from runners are occasionally throttled, so warm it
       # from the cache instead of relying on every run's download.
@@ -155,6 +160,20 @@ jobs:
         with:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-android-all-14-robolectric-10818077-i7
+
+      - name: Ensure Android debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Compile Android Debug Kotlin sources
         run: chmod +x ./gradlew && ./gradlew :app:compileDebugKotlin
@@ -167,12 +186,9 @@ jobs:
             "$READELF" -l "$so" | grep -q '0x4000' || { echo "Missing 16KB LOAD alignment in $so"; exit 1; }
           done
 
-      - name: Run native Vulkan probe unit tests
+      - name: Run native Vulkan probe/C++ tests on host
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror \
-            -I"${{ runner.temp }}/silica-vulkan-sdk/include" \
-            app/src/main/cpp/rpc_server_test.cpp \
-            -ldl -pthread -o /tmp/rpc_server_test
+          g++ -std=c++17 -Wall -Wextra -Werror app/src/main/cpp/rpc_server_test.cpp -ldl -pthread -o /tmp/rpc_server_test
           /tmp/rpc_server_test
 
       # Surface failing test names as check annotations: job logs need repo-admin
@@ -212,11 +228,6 @@ jobs:
           name: android-register-payload
           path: app/build/parity/android-register-payload.json
           if-no-files-found: error
-
-      - name: Run native Vulkan probe/C++ tests on host
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror app/src/main/cpp/rpc_server_test.cpp -ldl -pthread -o /tmp/rpc_server_test
-          /tmp/rpc_server_test
 
   python-e2e:
     name: Python & Android-C++ E2E (Live Server)
@@ -384,7 +395,7 @@ jobs:
 
   release:
     name: Release Artifacts (tag v*)
-    needs: [frontend-verify, rust-verify, android-verify, python-e2e]
+    needs: [frontend-verify, rust-verify, cross-os-verify, android-verify, python-e2e]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -423,39 +434,6 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "ndk;27.3.13750724" "cmake;3.22.1"
-
-      - name: Resolve latest LunarG Vulkan SDK version
-        id: release_vulkan_ver
-        run: |
-          VER=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt | tr -d '[:space:]')
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache LunarG Vulkan glslc and headers
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/silica-vulkan-sdk
-          key: lunarg-vulkan-linux-${{ steps.release_vulkan_ver.outputs.version }}
-
-      - name: Setup LunarG Vulkan glslc and headers
-        run: |
-          SDK_DIR="${{ runner.temp }}/silica-vulkan-sdk"
-          if [ ! -x "$SDK_DIR/bin/glslc" ] || [ ! -f "$SDK_DIR/include/vulkan/vulkan.hpp" ]; then
-            VER="${{ steps.release_vulkan_ver.outputs.version }}"
-            mkdir -p "$SDK_DIR" "${{ runner.temp }}/vk-extract"
-            curl -fsSL "https://sdk.lunarg.com/sdk/download/${VER}/linux/vulkansdk-linux-x86_64-${VER}.tar.xz" \
-              -o "${{ runner.temp }}/vulkansdk.tar.xz"
-            tar -xJf "${{ runner.temp }}/vulkansdk.tar.xz" \
-              -C "${{ runner.temp }}/vk-extract" \
-              --wildcards \
-              '*/x86_64/bin/glslc' \
-              '*/x86_64/include'
-            cp -r "${{ runner.temp }}"/vk-extract/*/x86_64/* "$SDK_DIR/"
-            rm -rf "${{ runner.temp }}/vulkansdk.tar.xz" "${{ runner.temp }}/vk-extract"
-          fi
-          echo "SILICA_VULKAN_SDK=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
-          "$SDK_DIR/bin/glslc" --version
-          test -f "$SDK_DIR/include/vulkan/vulkan.hpp"
 
       - name: Ensure Android debug keystore
         run: |
