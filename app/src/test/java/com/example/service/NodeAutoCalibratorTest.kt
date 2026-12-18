@@ -2,6 +2,7 @@ package com.example.service
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,5 +30,19 @@ class NodeAutoCalibratorTest {
             profile.recommendedSafeRamMb <= ceilingMb
         )
         assertTrue(profile.recommendedSafeRamMb >= 256L)
+    }
+
+    @Test
+    fun `storage read estimate is bounded and removes its temporary probe`() {
+        val dir = java.nio.file.Files.createTempDirectory("storage-probe-test").toFile()
+        val estimate = HardwareProbe.measureStorageReadEstimate(dir)
+
+        assertNotNull(estimate)
+        assertTrue(estimate!!.sequentialMbps > 0.0)
+        assertTrue(estimate.randomMbps > 0.0)
+        assertTrue(
+            dir.listFiles().orEmpty().none { it.name.startsWith(".silica-storage-read-") }
+        )
+        dir.deleteRecursively()
     }
 }

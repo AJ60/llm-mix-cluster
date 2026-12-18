@@ -89,6 +89,8 @@ internal data class AndroidRegisterPayloadInputs(
     val calibrationScore: Int,
     val storageTotalMb: Long,
     val storageFreeMb: Long,
+    val diskReadSeqMbps: Double? = null,
+    val diskReadRndMbps: Double? = null,
     val cpuUsagePct: Double,
     val gpuUsagePct: Double,
     val backendType: String,
@@ -160,6 +162,8 @@ internal data class AndroidRegisterPayloadInputs(
         put("calibrationScore", calibrationScore)
         put("storageTotalMb", storageTotalMb)
         put("storageFreeMb", storageFreeMb)
+        diskReadSeqMbps?.let { put("diskReadSeqMbps", it) }
+        diskReadRndMbps?.let { put("diskReadRndMbps", it) }
         put("cpuUsagePct", cpuUsagePct)
         put("gpuUsagePct", gpuUsagePct)
         put("backendType", backendType)

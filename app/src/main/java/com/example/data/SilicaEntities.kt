@@ -58,6 +58,9 @@ interface SilicaChatDao {
     @Query("SELECT * FROM silica_chat_sessions ORDER BY updatedAtMs DESC")
     fun observeSessions(): Flow<List<ChatSessionEntity>>
 
+    @Query("SELECT * FROM silica_chat_sessions ORDER BY updatedAtMs DESC")
+    suspend fun getSessionsOnce(): List<ChatSessionEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSession(session: ChatSessionEntity): Long
 

@@ -106,7 +106,17 @@ class ExampleRobolectricTest {
     fun `verify auto-calibration, 6-check diagnostics, and TensorCacheManager persistence`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
 
-        val profile = RpcService.runAutoCalibration(context)
+        RpcService.clearLmkBackoff(context)
+        RpcService.recordLmkBackoff(context, "unit_test_calibration_guard")
+        val backoffPct = RpcService.telemetry.value.safeRamPercentOverride
+        val profile = try {
+            RpcService.runAutoCalibration(context).also {
+                assertTrue(RpcService.telemetry.value.recentLmkKill)
+                assertEquals(backoffPct, RpcService.telemetry.value.safeRamPercentOverride)
+            }
+        } finally {
+            RpcService.clearLmkBackoff(context)
+        }
         assertTrue(profile.isCalibrated)
         assertTrue(profile.performanceScore in 15..100)
         assertTrue(profile.recommendedThreads >= 1)

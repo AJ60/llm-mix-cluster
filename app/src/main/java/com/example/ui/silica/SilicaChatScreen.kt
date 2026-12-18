@@ -101,6 +101,7 @@ fun SilicaChatScreen(
     var attachedImageDataUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var attachedImageName by rememberSaveable { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+    val displayMessages = uiState.displayMessages
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -114,9 +115,14 @@ fun SilicaChatScreen(
         }
     }
 
-    LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.content?.length) {
-        if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.messages.lastIndex)
+    LaunchedEffect(displayMessages.size, displayMessages.lastOrNull()?.content?.length) {
+        if (displayMessages.isNotEmpty()) {
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val lastVisibleIndex = visibleItems.lastOrNull()?.index ?: 0
+            val isNearBottom = visibleItems.isEmpty() || lastVisibleIndex >= displayMessages.lastIndex - 2
+            if (isNearBottom) {
+                listState.scrollToItem(displayMessages.lastIndex)
+            }
         }
     }
 
@@ -320,7 +326,7 @@ fun SilicaChatScreen(
         }
 
         // 3. Messages Stream or Starter Empty State
-        if (uiState.messages.isEmpty()) {
+        if (displayMessages.isEmpty()) {
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -384,17 +390,17 @@ fun SilicaChatScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(uiState.messages, key = { it.id }) { msg ->
+                items(displayMessages, key = { it.id }) { msg ->
                     ChatMessageBubble(
                         message = msg,
-                        isStreamingTail = uiState.isStreamingChat && msg.id == uiState.messages.lastOrNull()?.id && msg.role == "assistant",
+                        isStreamingTail = uiState.isStreamingChat && msg.id == uiState.streamingMessageId && msg.role == "assistant",
                         onCopy = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("Silica Message", msg.content))
                         },
                         onRetry = if (msg.isError) {
                             {
-                                val lastUser = uiState.messages.lastOrNull { it.role == "user" }?.content
+                                val lastUser = displayMessages.lastOrNull { it.role == "user" }?.content
                                 if (!lastUser.isNullOrBlank()) onSendPrompt(lastUser, null)
                             }
                         } else null

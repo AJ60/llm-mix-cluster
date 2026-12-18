@@ -27,9 +27,16 @@ import com.example.service.RpcService
 import com.example.service.TensorCacheManager
 import com.example.service.VulkanDriverStabilityStore
 import com.example.service.WorkerRunState
+import com.example.service.connect.AndroidMasterDiscovery
+import com.example.service.connect.MasterConnectionCoordinator
+import com.example.service.connect.MasterConnectionState
+import com.example.service.connect.MasterLinkKind
+import com.example.service.connect.MasterSession
+import com.example.service.connect.MasterSessionStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +69,8 @@ class SilicaViewModel(
     private val activeSessionId = MutableStateFlow(-1L)
     private val isStreamingChat = MutableStateFlow(false)
     private val liveStreamingTokPerSec = MutableStateFlow(0f)
+    private val streamingMessageId = MutableStateFlow(-1L)
+    private val streamingText = MutableStateFlow<String?>(null)
     private val cacheRefreshNonce = MutableStateFlow(0)
     private val tensorCacheStats = MutableStateFlow(TensorCacheStats())
     private val isVerifyingCache = MutableStateFlow(false)
@@ -76,11 +85,25 @@ class SilicaViewModel(
     private val showSessionsDialog = MutableStateFlow(false)
 
     private var activeStreamJob: Job? = null
+    private var streamGeneration: Long = 0L
+    private var chatSessionInitJob: Job? = null
+    private var masterSyncJob: Job? = null
+    private var pendingMasterSyncUrl: String? = null
+    private var masterPollingJob: Job? = null
+    private var uiVisible: Boolean = false
     private var lastSyncedPairedAddr: String = ""
 
     init {
         SilicaMasterApiClient.initialize(app)
     }
+
+    /**
+     * Read-only view of the shared connectivity coordinator. Legacy screens
+     * keep using [uiState]/telemetry; the new UI shell (later phase) observes
+     * this state instead of inferring connection status from worker telemetry.
+     */
+    val connectionState: StateFlow<MasterConnectionState> =
+        MasterConnectionCoordinator.get(app).state
 
     private val activeMessagesFlow = activeSessionId.flatMapLatest { id ->
         if (id > 0L) repository.observeMessages(id) else flowOf(emptyList())
@@ -94,12 +117,18 @@ class SilicaViewModel(
         val clusterSnapshot: MasterClusterSnapshot?
     )
 
+    private data class StreamingBundle(
+        val isStreaming: Boolean,
+        val liveTps: Float,
+        val messageId: Long,
+        val text: String?
+    )
+
     private data class ChatBundle(
         val sessions: List<com.example.data.ChatSessionEntity>,
         val sessionId: Long,
         val messages: List<ChatMessageEntity>,
-        val isStreaming: Boolean,
-        val liveTps: Float
+        val streaming: StreamingBundle
     )
 
     private data class ModalBundle(
@@ -121,14 +150,22 @@ class SilicaViewModel(
         CoreBundle(telemetry, config, savedPeers, health, snapshot)
     }
 
+    private val streamingBundleFlow = combine(
+        isStreamingChat,
+        liveStreamingTokPerSec,
+        streamingMessageId,
+        streamingText
+    ) { streaming, liveTps, messageId, text ->
+        StreamingBundle(streaming, liveTps, messageId, text)
+    }
+
     private val chatBundleFlow = combine(
         repository.sessions,
         activeSessionId,
         activeMessagesFlow,
-        isStreamingChat,
-        liveStreamingTokPerSec
-    ) { sessions, sessionId, messages, streaming, liveTps ->
-        ChatBundle(sessions, sessionId, messages, streaming, liveTps)
+        streamingBundleFlow
+    ) { sessions, sessionId, messages, streaming ->
+        ChatBundle(sessions, sessionId, messages, streaming)
     }
 
     private val modalBundleFlow = combine(
@@ -187,8 +224,10 @@ class SilicaViewModel(
             sessions = chat.sessions,
             activeSessionId = chat.sessionId,
             messages = chat.messages,
-            isStreamingChat = chat.isStreaming,
-            liveStreamingTokPerSec = chat.liveTps,
+            isStreamingChat = chat.streaming.isStreaming,
+            liveStreamingTokPerSec = chat.streaming.liveTps,
+            streamingMessageId = chat.streaming.messageId,
+            streamingText = chat.streaming.text,
             logFilter = misc.filter,
             showQrDialog = modals.showQr,
             qrInitialTab = modals.qrTab,
@@ -313,51 +352,11 @@ class SilicaViewModel(
                 }
         }
 
-        // Periodic background LRU cache policy enforcement (every 30s)
-        viewModelScope.launch(Dispatchers.IO) {
-            while (true) {
-                delay(30_000L)
-                val cfg = uiState.value.config
-                if (cfg.tensorCacheEnabled && cfg.tensorCacheAutoEvictEnabled) {
-                    val result = TensorCacheManager.enforceEvictionPolicy(
-                        context = app,
-                        trigger = EvictionTrigger.PERIODIC_CHECK,
-                        config = buildPolicyConfig(cfg)
-                    )
-                    if (result.evictedShardCount > 0) {
-                        result.event?.summary?.let { RpcService.logEngineEvent("[CACHE-LRU] $it") }
-                        cacheRefreshNonce.update { it + 1 }
-                    }
-                }
-            }
-        }
-
-        // Initial non-root hardware snapshot + auto-calibration on IO
+        // A lightweight hardware snapshot is enough for a chat-only client. The
+        // worker pipeline performs calibration when sharing actually starts.
         viewModelScope.launch(Dispatchers.IO) {
             RpcService.refreshStaticHardwareSnapshot(app)
-            if (!RpcService.telemetry.value.calibration.isCalibrated) {
-                RpcService.runAutoCalibration(app)
-            }
             cacheRefreshNonce.update { it + 1 }
-        }
-
-        // Ensure at least one active chat session exists
-        viewModelScope.launch {
-            repository.sessions.collect { list ->
-                if (activeSessionId.value <= 0L) {
-                    if (list.isNotEmpty()) {
-                        activeSessionId.value = list.first().id
-                    } else {
-                        val id = repository.createSession(
-                            title = "Cluster Chat",
-                            modelId = uiState.value.config.selectedModelId
-                        )
-                        activeSessionId.value = id
-                    }
-                } else if (list.none { it.id == activeSessionId.value }) {
-                    activeSessionId.value = list.firstOrNull()?.id ?: -1L
-                }
-            }
         }
 
         // React when UDP Auto-Detect or QR Pairing discovers a real LAN Master address
@@ -378,18 +377,23 @@ class SilicaViewModel(
             }
         }
 
-        // Initial Master probe + periodic 6s live shard/RAM residency sync
+        // The coordinator is the source of truth for connection state. When it resolves a
+        // master, persist the endpoint so the config-driven flows (sync, chat) follow it.
+        // The cluster secret is left untouched here — DataStore stays the single source.
         viewModelScope.launch {
-            delay(450L)
-            while (true) {
-                val cfg = uiState.value.config
-                val tel = RpcService.telemetry.value
-                val workerActive = tel.workerState == WorkerRunState.RUNNING_USB ||
-                    tel.workerState == WorkerRunState.RUNNING_WIFI
-                if (workerActive || masterHealth.value.reachable || clusterSnapshot.value == null) {
-                    syncWithMaster(cfg.masterBaseUrl)
+            MasterConnectionCoordinator.get(app).state.collect { state ->
+                if (state is MasterConnectionState.Connected) {
+                    val session = state.session
+                    val url = SilicaMasterApiClient.normalizeBaseUrl("http://${session.masterHostPort}")
+                    val isUsb = session.linkKind == MasterLinkKind.USB_LOOPBACK
+                    val cfg = uiState.value.config
+                    if (cfg.masterBaseUrl != url || cfg.usbBridgeOnly != isUsb) {
+                        repository.updateEngineConfig {
+                            it.copy(masterBaseUrl = url, usbBridgeOnly = isUsb)
+                        }
+                    }
+                    syncWithMaster(url)
                 }
-                delay(6000L)
             }
         }
 
@@ -405,8 +409,46 @@ class SilicaViewModel(
         }
     }
 
+    fun onUiVisible() {
+        if (uiVisible) return
+        uiVisible = true
+        masterPollingJob?.cancel()
+        masterPollingJob = viewModelScope.launch {
+            delay(450L)
+            while (uiVisible) {
+                val cfg = uiState.value.config
+                val tel = RpcService.telemetry.value
+                val workerActive = tel.workerState == WorkerRunState.RUNNING_USB ||
+                    tel.workerState == WorkerRunState.RUNNING_WIFI
+                if (workerActive || masterHealth.value.reachable || clusterSnapshot.value == null) {
+                    syncWithMaster(cfg.masterBaseUrl)
+                }
+                delay(6000L)
+            }
+        }
+    }
+
+    fun onUiHidden() {
+        uiVisible = false
+        masterPollingJob?.cancel()
+        masterPollingJob = null
+    }
+
     fun selectTab(tab: SilicaTab) {
         activeTab.value = tab
+        if (tab == SilicaTab.CHAT) ensureActiveChatSession()
+    }
+
+    private fun ensureActiveChatSession() {
+        if (activeSessionId.value > 0L || chatSessionInitJob?.isActive == true) return
+        chatSessionInitJob = viewModelScope.launch {
+            val existing = repository.getSessionsOnce().firstOrNull()
+            if (activeSessionId.value > 0L) return@launch
+            activeSessionId.value = existing?.id ?: repository.createSession(
+                title = "Cluster Chat",
+                modelId = uiState.value.config.selectedModelId
+            )
+        }
     }
 
     fun setLogFilter(filter: TerminalLogFilter) {
@@ -465,6 +507,7 @@ class SilicaViewModel(
     }
 
     fun openSessionsDialog() {
+        ensureActiveChatSession()
         showSessionsDialog.value = true
     }
 
@@ -474,13 +517,15 @@ class SilicaViewModel(
 
     fun toggleNodeEngine(turnOn: Boolean) {
         val cfg = uiState.value.config
+        // Share intent now flows through the coordinator so the secure-secret guard,
+        // share preference, and worker lifecycle stay coherent. The legacy
+        // ACTION_START_WORKER / ACTION_STOP_FREE_RAM paths remain for headless callers.
+        val intent = Intent(app, RpcService::class.java).apply {
+            action = RpcService.ACTION_SET_SHARE_PHONE
+            putExtra(RpcService.EXTRA_SHARE_PHONE, turnOn)
+        }
         if (turnOn) {
             RpcService.applyEngineOverrides(cfg.threadCountOverride, cfg.safeRamPercent)
-            val intent = Intent(app, RpcService::class.java).apply {
-                action = RpcService.ACTION_START_WORKER
-                putExtra(RpcService.EXTRA_USB_ONLY, cfg.usbBridgeOnly)
-                putExtra(RpcService.EXTRA_CLUSTER_SECRET, cfg.clusterSecret)
-            }
             ContextCompat.startForegroundService(app, intent)
             if (cfg.tensorCacheEnabled) {
                 viewModelScope.launch(Dispatchers.IO) {
@@ -496,10 +541,7 @@ class SilicaViewModel(
                 }
             }
         } else {
-            val intent = Intent(app, RpcService::class.java).apply {
-                action = RpcService.ACTION_STOP_FREE_RAM
-            }
-            app.startService(intent)
+            ContextCompat.startForegroundService(app, intent)
         }
     }
 
@@ -630,6 +672,18 @@ class SilicaViewModel(
         apiToken: String = ""
     ) {
         val normalized = SilicaMasterApiClient.normalizeBaseUrl(baseUrl)
+        val hostPort = AndroidMasterDiscovery.normalizeHostPort(
+            normalized
+                .removePrefix("http://")
+                .removePrefix("https://")
+                .substringBefore("/")
+        )
+        val token = apiToken.trim()
+        val previous = uiState.value.config
+        val storedSession = MasterSessionStore(app).loadSession()
+        val urlChanged = previous.masterBaseUrl != normalized
+        val tokenChanged = token.isNotEmpty() &&
+            token != storedSession?.takeIf { it.masterHostPort == hostPort }?.apiToken
         viewModelScope.launch {
             repository.updateEngineConfig {
                 it.copy(
@@ -639,10 +693,28 @@ class SilicaViewModel(
                     systemPrompt = systemPrompt.trim()
                 )
             }
-            if (apiToken.isNotBlank()) {
-                RpcService.savePairedApiToken(app, apiToken)
+            if (token.isNotEmpty()) {
+                // Bind the token to this exact host so the coordinator's token-isolation
+                // rule can never send it to a different master.
+                MasterSessionStore(app).saveSession(
+                    MasterSession(
+                        masterHostPort = hostPort,
+                        linkKind = MasterSessionStore.inferLegacyLinkKind(hostPort),
+                        apiToken = token,
+                    )
+                )
+                RpcService.savePairedApiToken(app, token)
             }
             RpcService.logEngineEvent("Master endpoint configured -> $normalized")
+            // Re-probe only when the endpoint or token actually changed, so editing the
+            // temperature/system prompt does not churn the connection.
+            if (urlChanged || tokenChanged) {
+                val connectIntent = Intent(app, RpcService::class.java).apply {
+                    action = RpcService.ACTION_CONNECT
+                    putExtra(RpcService.EXTRA_CONNECT_TARGET, hostPort)
+                }
+                ContextCompat.startForegroundService(app, connectIntent)
+            }
             syncWithMaster(normalized)
         }
     }
@@ -659,57 +731,25 @@ class SilicaViewModel(
     }
 
     fun autoDetectCluster() {
+        // Discovery now runs through the coordinator (chat-only by default; the share
+        // preference decides whether a worker starts). The service drives
+        // isScanningMaster and the connectionState collector applies the result.
         val intent = Intent(app, RpcService::class.java).apply {
-            action = RpcService.ACTION_AUTO_DETECT_MASTER
+            action = RpcService.ACTION_CONNECT
+            putExtra(RpcService.EXTRA_USER_INITIATED, true)
         }
         ContextCompat.startForegroundService(app, intent)
-        viewModelScope.launch {
-            var waited = 0L
-            while (waited < 3500L && RpcService.telemetry.value.isScanningMaster) {
-                delay(250L)
-                waited += 250L
-            }
-            val tel = RpcService.telemetry.value
-            val rawMaster = tel.pairedMasterAddress.substringBefore(" ").trim()
-            val resolvedUrl = if (rawMaster.contains(":") && !rawMaster.startsWith("USB", ignoreCase = true) && !rawMaster.startsWith("Not", ignoreCase = true)) {
-                SilicaMasterApiClient.normalizeBaseUrl("http://$rawMaster")
-            } else {
-                uiState.value.config.masterBaseUrl
-            }
-            repository.updateEngineConfig {
-                it.copy(
-                    masterBaseUrl = resolvedUrl,
-                    usbBridgeOnly = tel.usbLoopbackOnly,
-                    clusterSecret = tel.clusterSecret.ifBlank { it.clusterSecret }
-                )
-            }
-            syncWithMaster(resolvedUrl)
-        }
     }
 
     fun pairWithQrPayload(rawQr: String) {
-        val parsed = RpcService.parseQrPairingPayload(rawQr)
+        if (rawQr.isBlank()) return
+        // The coordinator claims single-use codes, verifies the endpoint, persists the
+        // returned secret/token, and only then starts a worker when sharing is allowed.
         val intent = Intent(app, RpcService::class.java).apply {
-            action = RpcService.ACTION_PAIR_QR_URI
+            action = RpcService.ACTION_PAIR_QR
             putExtra(RpcService.EXTRA_QR_URI, rawQr)
         }
         ContextCompat.startForegroundService(app, intent)
-        if (parsed != null) {
-            val (masterAddr, parsedSecret, isUsb) = parsed
-            val secret = parsedSecret.ifBlank { uiState.value.config.clusterSecret }
-            val url = SilicaMasterApiClient.normalizeBaseUrl("http://$masterAddr")
-            viewModelScope.launch {
-                repository.updateEngineConfig {
-                    it.copy(
-                        masterBaseUrl = url,
-                        clusterSecret = secret,
-                        usbBridgeOnly = isUsb
-                    )
-                }
-                delay(400L)
-                syncWithMaster(url)
-            }
-        }
         showQrDialog.value = false
     }
 
@@ -723,8 +763,26 @@ class SilicaViewModel(
     fun syncWithMaster(
         baseUrl: String = uiState.value.config.masterBaseUrl
     ) {
-        viewModelScope.launch {
-            isProbingMaster.value = true
+        // Coalesce periodic, pairing, and manual refreshes. If a refresh arrives while
+        // one is running, only the newest requested endpoint is visited afterwards.
+        pendingMasterSyncUrl = baseUrl
+        if (masterSyncJob?.isActive == true) return
+        masterSyncJob = viewModelScope.launch {
+            try {
+                while (pendingMasterSyncUrl != null) {
+                    val nextUrl = pendingMasterSyncUrl ?: break
+                    pendingMasterSyncUrl = null
+                    syncWithMasterOnce(nextUrl)
+                }
+            } finally {
+                masterSyncJob = null
+            }
+        }
+    }
+
+    private suspend fun syncWithMasterOnce(baseUrl: String) {
+        isProbingMaster.value = true
+        try {
             val wasReachable = masterHealth.value.reachable
             val normalized = SilicaMasterApiClient.normalizeBaseUrl(baseUrl)
             val health = SilicaMasterApiClient.probeHealth(normalized)
@@ -772,6 +830,7 @@ class SilicaViewModel(
                 val ping = SilicaMasterApiClient.probePeerTcp(peer.address)
                 repository.updatePeerLatency(peer.address, ping ?: -1L)
             }
+        } finally {
             isProbingMaster.value = false
         }
     }
@@ -1251,6 +1310,7 @@ class SilicaViewModel(
 
     fun createNewChatSession() {
         stopChatStream()
+        chatSessionInitJob?.cancel()
         viewModelScope.launch {
             val id = repository.createSession(
                 title = "Cluster Chat",
@@ -1263,13 +1323,27 @@ class SilicaViewModel(
 
     fun selectChatSession(sessionId: Long) {
         stopChatStream()
+        chatSessionInitJob?.cancel()
         activeSessionId.value = sessionId
         showSessionsDialog.value = false
     }
 
     fun deleteChatSession(sessionId: Long) {
+        chatSessionInitJob?.cancel()
+        val deletingActive = activeSessionId.value == sessionId
+        if (deletingActive) {
+            stopChatStream()
+            activeSessionId.value = -1L
+        }
         viewModelScope.launch {
             repository.deleteSession(sessionId)
+            if (deletingActive && activeTab.value == SilicaTab.CHAT) {
+                val next = repository.getSessionsOnce().firstOrNull()
+                activeSessionId.value = next?.id ?: repository.createSession(
+                    title = "Cluster Chat",
+                    modelId = uiState.value.config.selectedModelId
+                )
+            }
         }
     }
 
@@ -1291,7 +1365,9 @@ class SilicaViewModel(
             ?: masterHealth.value.activeModelId?.trim()?.ifBlank { null }
             ?: cfg.selectedModelId
 
+        val generation = ++streamGeneration
         activeStreamJob = viewModelScope.launch {
+            chatSessionInitJob?.join()
             var sessionId = activeSessionId.value
             if (sessionId <= 0L) {
                 sessionId = repository.createSession(
@@ -1343,84 +1419,141 @@ class SilicaViewModel(
                     imageDataUrl = imageDataUrl
                 )
 
-            isStreamingChat.value = true
-            liveStreamingTokPerSec.value = 0f
+            if (streamGeneration == generation) {
+                isStreamingChat.value = true
+                liveStreamingTokPerSec.value = 0f
+                streamingMessageId.value = assistantMsgId
+                streamingText.value = ""
+            }
 
             val phoneLayers = clusterSnapshot.value?.nodes?.firstOrNull { !it.isMaster }?.allocatedLayers ?: 3
             RpcService.logEngineEvent("[FORWARD] Step started: model=$modelId (${if (imageDataUrl != null) "vision" else "text"})")
             RpcService.logEngineEvent("[COMPUTE] Offloading $phoneLayers layer(s) to local ARM NEON pipeline")
 
             var lastLoggedTokenCount = 0
-            val result = SilicaMasterApiClient.streamChatCompletion(
-                baseUrl = cfg.masterBaseUrl,
-                modelId = modelId,
-                messages = historyPayload,
-                temperature = cfg.temperature,
-                systemPrompt = cfg.systemPrompt,
-                webToolsEnabled = cfg.webToolsEnabled,
-                onDelta = { text, count, tps ->
-                    liveStreamingTokPerSec.value = tps
-                    if (count - lastLoggedTokenCount >= 30) {
-                        lastLoggedTokenCount = count
-                        RpcService.logEngineEvent("[COMPUTE] Live step: ${"%.1f".format(tps)} tok/s ($count tokens)")
+            var latestText = ""
+            var latestTps = 0f
+            var latestLatencyMs = 0L
+            var latestIsError = false
+            var finalized = false
+            val coalescer = ChatStreamCoalescer(startMs = System.currentTimeMillis())
+            try {
+                val result = SilicaMasterApiClient.streamChatCompletion(
+                    baseUrl = cfg.masterBaseUrl,
+                    modelId = modelId,
+                    messages = historyPayload,
+                    temperature = cfg.temperature,
+                    systemPrompt = cfg.systemPrompt,
+                    webToolsEnabled = cfg.webToolsEnabled,
+                    onDelta = { text, count, tps ->
+                        latestText = text
+                        latestTps = tps
+                        val nowMs = System.currentTimeMillis()
+                        if (coalescer.shouldPublish(nowMs) && streamGeneration == generation) {
+                            streamingText.value = text
+                            liveStreamingTokPerSec.value = tps
+                        }
+                        if (count - lastLoggedTokenCount >= 30) {
+                            lastLoggedTokenCount = count
+                            RpcService.logEngineEvent("[COMPUTE] Live step: ${"%.1f".format(tps)} tok/s ($count tokens)")
+                        }
+                        if (coalescer.shouldCheckpoint(nowMs)) {
+                            repository.updateMessage(
+                                messageId = assistantMsgId,
+                                content = text,
+                                tokPerSec = tps,
+                                latencyMs = 0L,
+                                activeNodes = uiState.value.activeNodeCount.coerceAtLeast(1),
+                                isError = false
+                            )
+                        }
                     }
+                )
+
+                result.onSuccess { (finalText, finalTps, latencyMs) ->
+                    val text = finalText.ifBlank { "(Empty completion returned by Master)" }
+                    latestText = text
+                    latestTps = finalTps
+                    latestLatencyMs = latencyMs
+                    if (streamGeneration == generation) {
+                        streamingText.value = text
+                    }
+                    RpcService.logEngineEvent("[FORWARD] Done: ${"%.1f".format(finalTps)} tok/s (${latencyMs}ms) · all layers synchronized")
                     repository.updateMessage(
                         messageId = assistantMsgId,
                         content = text,
-                        tokPerSec = tps,
-                        latencyMs = 0L,
+                        tokPerSec = finalTps,
+                        latencyMs = latencyMs,
                         activeNodes = uiState.value.activeNodeCount.coerceAtLeast(1),
                         isError = false
                     )
+                    finalized = true
+                    if (streamGeneration == generation) {
+                        masterHealth.value = MasterHealthResult(
+                            reachable = true,
+                            latencyMs = latencyMs,
+                            activeModel = clusterSnapshot.value?.activeModelName ?: modelId,
+                            activeModelId = modelId,
+                            engineRunning = true,
+                            activeNodes = uiState.value.activeNodeCount.coerceAtLeast(1),
+                            detail = "Engine Online"
+                        )
+                    }
+                }.onFailure { err ->
+                    val msg = err.message ?: "Connection error"
+                    RpcService.logEngineEvent("[ERROR] Forward pass failed: $msg")
+                    val isEngineOffline = msg.contains("ENGINE_OFFLINE", ignoreCase = true) || msg.contains("503")
+                    val cleanError = if (isEngineOffline) {
+                        "Engine Offline (HTTP 503)\n\nNo live LLM engine is loaded on your Master yet. Open Silica Cluster on Desktop to load a .gguf model or connect llama-server / Ollama."
+                    } else {
+                        "Could not reach Master OpenAI endpoint (${cfg.masterBaseUrl}/v1/chat/completions).\n\n$msg"
+                    }
+                    latestText = cleanError
+                    latestTps = 0f
+                    latestIsError = true
+                    if (streamGeneration == generation) {
+                        streamingText.value = cleanError
+                    }
+                    repository.updateMessage(
+                        messageId = assistantMsgId,
+                        content = cleanError,
+                        tokPerSec = 0f,
+                        latencyMs = 0L,
+                        activeNodes = 0,
+                        isError = true
+                    )
+                    finalized = true
+                    if (streamGeneration == generation) {
+                        masterHealth.value = masterHealth.value.copy(
+                            reachable = isEngineOffline,
+                            engineRunning = false,
+                            detail = if (isEngineOffline) "Engine Offline (HTTP 503)" else msg
+                        )
+                    }
                 }
-            )
-
-            result.onSuccess { (finalText, finalTps, latencyMs) ->
-                val text = finalText.ifBlank { "(Empty completion returned by Master)" }
-                RpcService.logEngineEvent("[FORWARD] Done: ${"%.1f".format(finalTps)} tok/s (${latencyMs}ms) · all layers synchronized")
-                repository.updateMessage(
-                    messageId = assistantMsgId,
-                    content = text,
-                    tokPerSec = finalTps,
-                    latencyMs = latencyMs,
-                    activeNodes = uiState.value.activeNodeCount.coerceAtLeast(1),
-                    isError = false
-                )
-                masterHealth.value = MasterHealthResult(
-                    reachable = true,
-                    latencyMs = latencyMs,
-                    activeModel = clusterSnapshot.value?.activeModelName ?: modelId,
-                    activeModelId = modelId,
-                    engineRunning = true,
-                    activeNodes = uiState.value.activeNodeCount.coerceAtLeast(1),
-                    detail = "Engine Online"
-                )
-            }.onFailure { err ->
-                val msg = err.message ?: "Connection error"
-                RpcService.logEngineEvent("[ERROR] Forward pass failed: $msg")
-                val isEngineOffline = msg.contains("ENGINE_OFFLINE", ignoreCase = true) || msg.contains("503")
-                val cleanError = if (isEngineOffline) {
-                    "Engine Offline (HTTP 503)\n\nNo live LLM engine is loaded on your Master yet. Open Silica Cluster on Desktop to load a .gguf model or connect llama-server / Ollama."
-                } else {
-                    "Could not reach Master OpenAI endpoint (${cfg.masterBaseUrl}/v1/chat/completions).\n\n$msg"
+            } finally {
+                if (!finalized) {
+                    // Stop/cancellation persists the latest partial response exactly once.
+                    latestText = latestText.ifBlank { "(Stopped)" }
+                    if (streamGeneration == generation) {
+                        streamingText.value = latestText
+                    }
+                    withContext(NonCancellable) {
+                        repository.updateMessage(
+                            messageId = assistantMsgId,
+                            content = latestText,
+                            tokPerSec = latestTps,
+                            latencyMs = latestLatencyMs,
+                            activeNodes = if (latestIsError) 0 else uiState.value.activeNodeCount.coerceAtLeast(1),
+                            isError = latestIsError
+                        )
+                    }
                 }
-                repository.updateMessage(
-                    messageId = assistantMsgId,
-                    content = cleanError,
-                    tokPerSec = 0f,
-                    latencyMs = 0L,
-                    activeNodes = 0,
-                    isError = true
-                )
-                masterHealth.value = masterHealth.value.copy(
-                    reachable = isEngineOffline,
-                    engineRunning = false,
-                    detail = if (isEngineOffline) "Engine Offline (HTTP 503)" else msg
-                )
+                if (streamGeneration == generation) {
+                    isStreamingChat.value = false
+                    liveStreamingTokPerSec.value = 0f
+                }
             }
-
-            isStreamingChat.value = false
-            liveStreamingTokPerSec.value = 0f
         }
     }
 

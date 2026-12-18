@@ -136,6 +136,25 @@ class RpcServiceWorkerTest {
     }
 
     @Test
+    fun `engine overrides preserve and never widen LMK safe RAM backoff`() {
+        RpcService.clearLmkBackoff(null)
+        RpcService.recordLmkBackoff(null, "unit_test_override_guard")
+        val backoffPct = RpcService.telemetry.value.safeRamPercentOverride
+
+        RpcService.applyEngineOverrides(
+            threads = 0,
+            safeRamPercent = DynamicLoadBalancer.SAFE_RAM_PERCENT_MAX,
+            restartWorkerIfRunning = false
+        )
+
+        val state = RpcService.telemetry.value
+        assertTrue(state.recentLmkKill)
+        assertTrue(state.lmkBackoffStepCount > 0)
+        assertEquals(backoffPct, state.safeRamPercentOverride)
+        RpcService.clearLmkBackoff(null)
+    }
+
+    @Test
     fun `readFully assembles fragmented bandwidth probe frames`() {
         val data = byteArrayOf(0x42, 0x57, 0x50, 0x52, 0x00, 0x04, 0x00, 0x00)
         val target = ByteArray(8)

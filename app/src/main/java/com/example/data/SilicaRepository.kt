@@ -14,6 +14,8 @@ class SilicaRepository(
     fun observeMessages(sessionId: Long): Flow<List<ChatMessageEntity>> =
         chatDao.observeMessages(sessionId)
 
+    suspend fun getSessionsOnce(): List<ChatSessionEntity> = chatDao.getSessionsOnce()
+
     suspend fun getMessagesOnce(sessionId: Long): List<ChatMessageEntity> =
         chatDao.getMessagesOnce(sessionId)
 

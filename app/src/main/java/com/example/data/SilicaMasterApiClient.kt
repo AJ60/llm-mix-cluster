@@ -2,7 +2,13 @@ package com.example.data
 
 import android.content.Context
 import com.example.service.RpcService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -36,7 +42,29 @@ data class RemoteClusterNodeInfo(
     val allocatedLayers: Int,
     val allocatedMb: Long,
     val estimatedTokPerSec: Float,
-    val isMaster: Boolean
+    val isMaster: Boolean,
+    val linkType: String = "",
+    val rttMs: Double = 0.0,
+    val pktLossPct: Double = 0.0,
+    val bandwidthMbps: Double = 0.0,
+    val bandwidthMeasured: Boolean = false,
+    val connectionStatus: String? = null,
+    val nativeRpcReady: Boolean? = null,
+    val heartbeatAgeS: Long = 0L
+)
+
+data class RemoteWorkerLinkInfo(
+    val id: String,
+    val label: String,
+    val linkType: String,
+    val connectionStatus: String,
+    val rttMs: Double,
+    val pktLossPct: Double,
+    val bandwidthMbps: Double,
+    val bandwidthMeasured: Boolean,
+    val nativeRpcReady: Boolean,
+    val heartbeatAgeS: Long,
+    val backendType: String?
 )
 
 data class MasterClusterSnapshot(
@@ -48,7 +76,8 @@ data class MasterClusterSnapshot(
     val neededMb: Long,
     val fitVerdict: String,
     val estimatedClusterTokPerSec: Float,
-    val nodes: List<RemoteClusterNodeInfo>
+    val nodes: List<RemoteClusterNodeInfo>,
+    val workers: Map<String, RemoteWorkerLinkInfo> = emptyMap()
 )
 
 data class ChatCompletionMessage(
@@ -99,64 +128,79 @@ object SilicaMasterApiClient {
                 normalized.contains(":3000") -> normalized.replace(":3000", ":8080")
                 else -> "$normalized:3000"
             }
-            // Auto-probe port 3000 (ClusterLab Master) and port 8080 (llama-server)
             val candidates = listOf(
                 "$normalized/health",
                 "$altPortUrl/health",
                 "$normalized/v1/models",
                 "$altPortUrl/v1/models"
-            )
-            for (endpoint in candidates) {
-                val res = runCatching {
-                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 2000
-                        readTimeout = 2500
-                        setRequestProperty("Accept", "application/json")
-                        pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
-                            setRequestProperty("Authorization", "Bearer $tok")
-                        }
-                    }
-                    try {
-                        val code = conn.responseCode
-                        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                            ?.bufferedReader(StandardCharsets.UTF_8)
-                            ?.use { it.readText() }
-                            .orEmpty()
-                        code to body
-                    } finally {
-                        conn.disconnect()
-                    }
-                }.getOrNull() ?: continue
+            ).distinct()
 
-                val (code, body) = res
-                if (code in 200..299) {
-                    val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                    val json = runCatching { JSONObject(body) }.getOrNull()
-                    val activeModel = json?.optString("activeModel").orEmpty().ifBlank {
-                        json?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
-                    }
-                    val activeModelId = json?.optString("activeModelId").orEmpty().ifBlank {
-                        json?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
-                    }
-                    val engineRunning = json?.optBoolean("engineRunning", true) ?: true
-                    val activeNodes = json?.optInt("activeNodes", 0) ?: 0
-                    return@withContext MasterHealthResult(
-                        reachable = true,
-                        latencyMs = latency,
-                        activeModel = activeModel,
-                        activeModelId = activeModelId,
-                        engineRunning = engineRunning,
-                        activeNodes = activeNodes,
-                        detail = if (engineRunning) "Engine Online ($latency ms)" else "Coordinator Ready · Engine Offline ($latency ms)"
-                    )
-                }
+            // Probe the compatibility endpoints concurrently while preserving result
+            // order. This replaces a ~18s serial worst case with one bounded round.
+            val results = coroutineScope {
+                candidates.map { endpoint ->
+                    async { probeHealthEndpoint(endpoint, start) }
+                }.awaitAll()
             }
-            MasterHealthResult(
+            results.firstOrNull { it.reachable } ?: MasterHealthResult(
                 reachable = false,
                 detail = "Unreachable at $normalized"
             )
         }
+
+    private suspend fun probeHealthEndpoint(endpoint: String, startMs: Long): MasterHealthResult {
+        val res = runCatching {
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1000
+                readTimeout = 1500
+                setRequestProperty("Accept", "application/json")
+                pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
+                    setRequestProperty("Authorization", "Bearer $tok")
+                }
+            }
+            try {
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader(StandardCharsets.UTF_8)
+                    ?.use { it.readText() }
+                    .orEmpty()
+                code to body
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull() ?: return MasterHealthResult(
+            reachable = false,
+            detail = "Unreachable at $endpoint"
+        )
+
+        val (code, body) = res
+        if (code !in 200..299) {
+            return MasterHealthResult(
+                reachable = false,
+                detail = "Unreachable at $endpoint"
+            )
+        }
+        val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        val activeModel = json?.optString("activeModel").orEmpty().ifBlank {
+            json?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
+        }
+        val activeModelId = json?.optString("activeModelId").orEmpty().ifBlank {
+            json?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
+        }
+        val engineRunning = json?.optBoolean("engineRunning", true) ?: true
+        val activeNodes = json?.optInt("activeNodes", 0) ?: 0
+        return MasterHealthResult(
+            reachable = true,
+            latencyMs = latency,
+            activeModel = activeModel,
+            activeModelId = activeModelId,
+            engineRunning = engineRunning,
+            activeNodes = activeNodes,
+            detail = if (engineRunning) "Engine Online ($latency ms)" else "Coordinator Ready · Engine Offline ($latency ms)"
+        )
+    }
 
     suspend fun fetchModels(baseUrl: String): List<String> =
         withContext(Dispatchers.IO) {
@@ -221,50 +265,7 @@ object SilicaMasterApiClient {
                     try {
                         if (conn.responseCode !in 200..299) return@runCatching null
                         val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                        val root = JSONObject(text)
-                        val activeModelObj = root.optJSONObject("activeModel")
-                        val modelId = activeModelObj?.optString("id").orEmpty()
-                        val modelName = activeModelObj?.optString("name").orEmpty()
-                            .ifBlank { modelId }
-                        val engineStatusObj = root.optJSONObject("engineStatus")
-                        val hasMmproj = engineStatusObj?.optBoolean("hasMmproj", false) == true ||
-                            !activeModelObj?.optString("mmprojPath").isNullOrBlank()
-                        val engineRunning = engineStatusObj?.optBoolean("running", false) == true
-                        val plan = root.optJSONObject("plan") ?: return@runCatching null
-                        val nodesArr = plan.optJSONArray("nodes") ?: JSONArray()
-                        val parsedNodes = buildList {
-                            for (i in 0 until nodesArr.length()) {
-                                val n = nodesArr.optJSONObject(i) ?: continue
-                                val role = n.optString("role")
-                                val isMasterNode = n.optBoolean("isMaster", role.equals("Master", ignoreCase = true) || i == 0)
-                                val nodeId = n.optString("nodeId").ifBlank { n.optString("id", "node_$i") }
-                                add(
-                                    RemoteClusterNodeInfo(
-                                        id = nodeId,
-                                        label = n.optString("label", "Cluster Node ${i + 1}"),
-                                        osType = n.optString("osType", "LAN"),
-                                        backendDriver = n.optString("backendDriver", "CPU/RPC"),
-                                        layerStart = n.optInt("layerStart", 0),
-                                        layerEnd = n.optInt("layerEnd", 0),
-                                        allocatedLayers = n.optInt("allocatedLayers", 0),
-                                        allocatedMb = n.optLong("allocatedMb", 0L),
-                                        estimatedTokPerSec = n.optDouble("estimatedTokPerSec", 0.0).toFloat(),
-                                        isMaster = isMasterNode
-                                    )
-                                )
-                            }
-                        }
-                        MasterClusterSnapshot(
-                            activeModelId = modelId.ifBlank { modelName },
-                            activeModelName = modelName,
-                            hasMmproj = hasMmproj,
-                            engineRunning = engineRunning,
-                            totalSafePoolMb = plan.optLong("totalSafePoolMb", 0L),
-                            neededMb = plan.optLong("neededMb", 0L),
-                            fitVerdict = plan.optString("fitVerdict", "READY"),
-                            estimatedClusterTokPerSec = plan.optDouble("estimatedClusterTokPerSec", 0.0).toFloat(),
-                            nodes = parsedNodes
-                        )
+                        parseClusterSnapshot(JSONObject(text))
                     } finally {
                         conn.disconnect()
                     }
@@ -274,6 +275,87 @@ object SilicaMasterApiClient {
             }
             null
         }
+
+    internal fun parseClusterSnapshot(root: JSONObject): MasterClusterSnapshot? {
+        val activeModelObj = root.optJSONObject("activeModel")
+        val modelId = activeModelObj?.optString("id").orEmpty()
+        val modelName = activeModelObj?.optString("name").orEmpty()
+            .ifBlank { modelId }
+        val engineStatusObj = root.optJSONObject("engineStatus")
+        val hasMmproj = engineStatusObj?.optBoolean("hasMmproj", false) == true ||
+            !activeModelObj?.optString("mmprojPath").isNullOrBlank()
+        val engineRunning = engineStatusObj?.optBoolean("running", false) == true
+        val plan = root.optJSONObject("plan") ?: return null
+
+        val workerLinks = buildMap {
+            val workersArr = root.optJSONArray("connectedWorkers") ?: JSONArray()
+            for (i in 0 until workersArr.length()) {
+                val w = workersArr.optJSONObject(i) ?: continue
+                val id = w.optString("nodeId").ifBlank { w.optString("id", "worker_$i") }
+                put(
+                    id,
+                    RemoteWorkerLinkInfo(
+                        id = id,
+                        label = w.optString("label", "Cluster Node ${i + 1}"),
+                        linkType = w.optString("linkType", ""),
+                        connectionStatus = w.optString("connectionStatus", "unknown"),
+                        rttMs = w.optDouble("rttMs", 0.0),
+                        pktLossPct = w.optDouble("pktLossPct", 0.0),
+                        bandwidthMbps = w.optDouble("bandwidthMbps", 0.0),
+                        bandwidthMeasured = w.optBoolean("bandwidthMeasured", false),
+                        nativeRpcReady = w.optBoolean("nativeRpcReady", false),
+                        heartbeatAgeS = w.optLong("heartbeatAgeS", 0L),
+                        backendType = w.optString("backendType").takeIf { it.isNotBlank() }
+                    )
+                )
+            }
+        }
+
+        val nodesArr = plan.optJSONArray("nodes") ?: JSONArray()
+        val parsedNodes = buildList {
+            for (i in 0 until nodesArr.length()) {
+                val n = nodesArr.optJSONObject(i) ?: continue
+                val role = n.optString("role")
+                val isMasterNode = n.optBoolean("isMaster", role.equals("Master", ignoreCase = true) || i == 0)
+                val nodeId = n.optString("nodeId").ifBlank { n.optString("id", "node_$i") }
+                val link = workerLinks[nodeId]
+                add(
+                    RemoteClusterNodeInfo(
+                        id = nodeId,
+                        label = n.optString("label", "Cluster Node ${i + 1}"),
+                        osType = n.optString("osType", "LAN"),
+                        backendDriver = n.optString("backendDriver", "CPU/RPC"),
+                        layerStart = n.optInt("layerStart", 0),
+                        layerEnd = n.optInt("layerEnd", 0),
+                        allocatedLayers = n.optInt("allocatedLayers", 0),
+                        allocatedMb = n.optLong("allocatedMb", 0L),
+                        estimatedTokPerSec = n.optDouble("estimatedTokPerSec", 0.0).toFloat(),
+                        isMaster = isMasterNode,
+                        linkType = n.optString("linkType").ifBlank { link?.linkType.orEmpty() },
+                        rttMs = link?.rttMs ?: n.optDouble("rttMs", 0.0),
+                        pktLossPct = link?.pktLossPct ?: n.optDouble("pktLossPct", 0.0),
+                        bandwidthMbps = link?.bandwidthMbps ?: n.optDouble("bandwidthMbps", 0.0),
+                        bandwidthMeasured = link?.bandwidthMeasured ?: false,
+                        connectionStatus = link?.connectionStatus,
+                        nativeRpcReady = link?.nativeRpcReady ?: n.optBoolean("rpcNativeReady").takeIf { n.has("rpcNativeReady") },
+                        heartbeatAgeS = link?.heartbeatAgeS ?: n.optLong("heartbeatAgeS", 0L)
+                    )
+                )
+            }
+        }
+        return MasterClusterSnapshot(
+            activeModelId = modelId.ifBlank { modelName },
+            activeModelName = modelName,
+            hasMmproj = hasMmproj,
+            engineRunning = engineRunning,
+            totalSafePoolMb = plan.optLong("totalSafePoolMb", 0L),
+            neededMb = plan.optLong("neededMb", 0L),
+            fitVerdict = plan.optString("fitVerdict", "READY"),
+            estimatedClusterTokPerSec = plan.optDouble("estimatedClusterTokPerSec", 0.0).toFloat(),
+            nodes = parsedNodes,
+            workers = workerLinks
+        )
+    }
 
     suspend fun activateModelOnMaster(baseUrl: String, modelId: String): Boolean =
         withContext(Dispatchers.IO) {
@@ -357,6 +439,7 @@ object SilicaMasterApiClient {
         for (candidateBase in candidates) {
             val startMs = System.currentTimeMillis()
             var conn: HttpURLConnection? = null
+            var cancellationHandle: DisposableHandle? = null
 
             try {
                 val url = URL("$candidateBase/v1/chat/completions")
@@ -373,6 +456,11 @@ object SilicaMasterApiClient {
                     pairedApiToken()
                         ?.takeIf { it.isNotBlank() }
                         ?.let { setRequestProperty("Authorization", "Bearer $it") }
+                }
+                cancellationHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                    // HttpURLConnection blocking reads are not coroutine-cancellable by
+                    // themselves; disconnecting wakes readLine() when Stop is pressed.
+                    runCatching { conn.disconnect() }
                 }
 
                 val msgArray = JSONArray()
@@ -511,9 +599,12 @@ object SilicaMasterApiClient {
                 val finalTokens = (combinedFinal.length / 4).coerceAtLeast(chunkCount.coerceAtLeast(1))
                 val finalTps = finalTokens / (totalMs / 1000f)
                 return@withContext Result.success(Triple(combinedFinal, finalTps, totalMs))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastError = e
             } finally {
+                cancellationHandle?.dispose()
                 conn?.disconnect()
             }
         }

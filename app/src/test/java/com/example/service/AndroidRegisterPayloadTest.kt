@@ -47,6 +47,8 @@ class AndroidRegisterPayloadTest {
         calibrationScore = 78,
         storageTotalMb = 128000,
         storageFreeMb = 64000,
+        diskReadSeqMbps = 420.0,
+        diskReadRndMbps = 180.0,
         cpuUsagePct = 14.0,
         gpuUsagePct = 0.0,
         backendType = "ARMv8.2-A NEON + ASIMDDP (CPU Fallback)",
@@ -188,6 +190,8 @@ class AndroidRegisterPayloadTest {
         assertEquals(51081, map["secondaryCpuRpcPort"])
         assertEquals(2048.0, map["secondaryCpuSafeCapMb"])
         assertEquals(51000, map["controlPort"])
+        assertEquals(420.0, map["diskReadSeqMbps"])
+        assertEquals(180.0, map["diskReadRndMbps"])
         assertEquals(16, map["cachedLayerStart"])
         assertEquals(27, map["cachedLayerEnd"])
         assertEquals(true, map["cachedLayersAllPresent"])
@@ -206,6 +210,8 @@ class AndroidRegisterPayloadTest {
         assertFalse(map.containsKey("secondaryCpuRpcPort"))
         assertFalse(map.containsKey("secondaryCpuSafeCapMb"))
         assertFalse(map.containsKey("controlPort"))
+        assertFalse(map.containsKey("diskReadSeqMbps"))
+        assertFalse(map.containsKey("diskReadRndMbps"))
         assertFalse(map.containsKey("cachedLayerStart"))
         assertFalse(map.containsKey("cachedLayerEnd"))
         assertFalse(map.containsKey("cachedLayersAllPresent"))

@@ -114,6 +114,8 @@ data class SilicaUiState(
     val messages: List<ChatMessageEntity> = emptyList(),
     val isStreamingChat: Boolean = false,
     val liveStreamingTokPerSec: Float = 0f,
+    val streamingMessageId: Long = -1L,
+    val streamingText: String? = null,
     val logFilter: TerminalLogFilter = TerminalLogFilter.ALL,
     val showQrDialog: Boolean = false,
     val qrInitialTab: Int = 0,
@@ -123,6 +125,16 @@ data class SilicaUiState(
     val showSessionsDialog: Boolean = false,
     val statusBannerMessage: String? = null
 ) {
+    val displayMessages: List<ChatMessageEntity>
+        get() {
+            val tailId = streamingMessageId
+            val tailText = streamingText
+            if (tailId <= 0L || tailText == null) return messages
+            return messages.map { message ->
+                if (message.id == tailId) message.copy(content = tailText) else message
+            }
+        }
+
     val activeModelDisplayName: String
         get() {
             val masterModel = clusterSnapshot?.activeModelName?.trim()
