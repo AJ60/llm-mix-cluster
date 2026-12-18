@@ -58,9 +58,16 @@ sealed interface MasterConnectionState {
             get() = api != null
     }
 
-    /** Reserved for the transactional reconnect supervisor (Phase 3). */
+    /**
+     * The chat connection is intact but the shared worker runtime died unexpectedly
+     * (crash, LMK kill, service death). Carries the [Connected] payload so a
+     * successful watchdog restart can restore it verbatim via
+     * [MasterConnectionCoordinator.markWorkerRestored].
+     */
     data class Degraded(
         val session: MasterSession,
+        val api: MasterApiSession?,
+        val candidate: MasterCandidate?,
         val reason: String,
     ) : MasterConnectionState
 

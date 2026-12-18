@@ -2,6 +2,9 @@ package com.example.data
 
 import android.content.Context
 import com.example.service.RpcService
+import com.example.service.connect.HttpUrlConnectionRawGet
+import com.example.service.connect.RawHttpGet
+import com.example.service.connect.RawHttpResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
@@ -29,8 +32,17 @@ data class MasterHealthResult(
     val activeModelId: String? = null,
     val engineRunning: Boolean = false,
     val activeNodes: Int = 0,
-    val detail: String = ""
+    val detail: String = "",
+    /** True when a protected route answered 401/403 — the master needs re-pairing, not just a retry. */
+    val authRejected: Boolean = false,
 )
+
+/**
+ * Thrown (as a [Result.failure]) when a data-plane call gets a 401/403, so the UI can
+ * surface [com.example.service.connect.PairingRequirement.TOKEN_REQUIRED] instead of a
+ * vague "unreachable". Distinct from [IllegalStateException] by type, not message sniffing.
+ */
+class MasterAuthRejectedError(val httpStatus: Int, message: String) : Exception(message)
 
 data class RemoteClusterNodeInfo(
     val id: String,
@@ -120,69 +132,50 @@ object SilicaMasterApiClient {
     }
 
     suspend fun probeHealth(baseUrl: String): MasterHealthResult =
+        probeHealthWith(baseUrl, HttpUrlConnectionRawGet)
+
+    /**
+     * Single-host health probe with auth classification. `/health` is the public
+     * reachability signal; `/v1/models` classifies a 401/403 as
+     * [MasterHealthResult.authRejected] (re-pair, not retry). The resolver owns port
+     * discovery at connect time, so a poll only fans out to the alternate port when the
+     * primary host does not answer (cold-start discovery before a connect round).
+     * [get] is injectable so the classification is testable without a socket.
+     */
+    internal suspend fun probeHealthWith(baseUrl: String, get: RawHttpGet): MasterHealthResult =
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val start = System.currentTimeMillis()
-            val altPortUrl = when {
-                normalized.contains(":8080") -> normalized.replace(":8080", ":3000")
-                normalized.contains(":3000") -> normalized.replace(":3000", ":8080")
-                else -> "$normalized:3000"
-            }
-            val candidates = listOf(
-                "$normalized/health",
-                "$altPortUrl/health",
-                "$normalized/v1/models",
-                "$altPortUrl/v1/models"
-            ).distinct()
-
-            // Probe the compatibility endpoints concurrently while preserving result
-            // order. This replaces a ~18s serial worst case with one bounded round.
-            val results = coroutineScope {
-                candidates.map { endpoint ->
-                    async { probeHealthEndpoint(endpoint, start) }
-                }.awaitAll()
-            }
-            results.firstOrNull { it.reachable } ?: MasterHealthResult(
-                reachable = false,
-                detail = "Unreachable at $normalized"
-            )
+            val token = pairedApiToken()?.takeIf { it.isNotBlank() }
+            probeHostHealth(normalized, get, token, start)
+                ?: probeHostHealth(alternatePortUrl(normalized), get, token, start)
+                ?: MasterHealthResult(reachable = false, detail = "Unreachable at $normalized")
         }
 
-    private suspend fun probeHealthEndpoint(endpoint: String, startMs: Long): MasterHealthResult {
-        val res = runCatching {
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 1000
-                readTimeout = 1500
-                setRequestProperty("Accept", "application/json")
-                pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
-                    setRequestProperty("Authorization", "Bearer $tok")
-                }
-            }
-            try {
-                val code = conn.responseCode
-                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                    ?.bufferedReader(StandardCharsets.UTF_8)
-                    ?.use { it.readText() }
-                    .orEmpty()
-                code to body
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrNull() ?: return MasterHealthResult(
-            reachable = false,
-            detail = "Unreachable at $endpoint"
-        )
-
-        val (code, body) = res
-        if (code !in 200..299) {
+    /** Probes one host's `/health` + `/v1/models` concurrently; null when neither answers. */
+    private suspend fun probeHostHealth(
+        base: String,
+        get: RawHttpGet,
+        token: String?,
+        startMs: Long,
+    ): MasterHealthResult? {
+        val results = coroutineScope {
+            listOf(
+                async { get.get("$base/health", null, 1000, 1500) },
+                async { get.get("$base/v1/models", token, 1000, 1500) },
+            ).awaitAll()
+        }
+        // A protected route rejecting the token means re-pairing, not a retry.
+        if (results.any { it?.status == 401 || it?.status == 403 }) {
             return MasterHealthResult(
                 reachable = false,
-                detail = "Unreachable at $endpoint"
+                authRejected = true,
+                detail = "Token required at $base"
             )
         }
+        val ok = results.firstOrNull { it != null && it.status in 200..299 } ?: return null
         val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-        val json = runCatching { JSONObject(body) }.getOrNull()
+        val json = runCatching { JSONObject(ok.body) }.getOrNull()
         val activeModel = json?.optString("activeModel").orEmpty().ifBlank {
             json?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
         }
@@ -200,6 +193,12 @@ object SilicaMasterApiClient {
             activeNodes = activeNodes,
             detail = if (engineRunning) "Engine Online ($latency ms)" else "Coordinator Ready · Engine Offline ($latency ms)"
         )
+    }
+
+    private fun alternatePortUrl(normalized: String): String = when {
+        normalized.contains(":8080") -> normalized.replace(":8080", ":3000")
+        normalized.contains(":3000") -> normalized.replace(":3000", ":8080")
+        else -> "$normalized:3000"
     }
 
     suspend fun fetchModels(baseUrl: String): List<String> =
@@ -523,6 +522,13 @@ object SilicaMasterApiClient {
                 }
 
                 val code = conn.responseCode
+                if (code == 401 || code == 403) {
+                    // The master rejects the bearer token; trying the other port will not
+                    // help (same master), so surface an auth rejection for re-pairing.
+                    return@withContext Result.failure(
+                        MasterAuthRejectedError(code, "Master HTTP $code at $candidateBase: token required")
+                    )
+                }
                 if (code == 503) {
                     val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
                     val msg = runCatching {

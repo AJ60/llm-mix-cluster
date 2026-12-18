@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.ChatCompletionMessage
 import com.example.data.ChatMessageEntity
+import com.example.data.MasterAuthRejectedError
 import com.example.data.MasterClusterSnapshot
 import com.example.data.MasterHealthResult
 import com.example.data.RemoteClusterNodeInfo
@@ -384,7 +385,12 @@ class SilicaViewModel(
             MasterConnectionCoordinator.get(app).state.collect { state ->
                 if (state is MasterConnectionState.Connected) {
                     val session = state.session
-                    val url = SilicaMasterApiClient.normalizeBaseUrl("http://${session.masterHostPort}")
+                    // Prefer the resolver-verified baseUrl (which may be the alternate
+                    // port) over the candidate host:port so the persisted config matches
+                    // what data calls actually target.
+                    val url = SilicaMasterApiClient.normalizeBaseUrl(
+                        state.api?.baseUrl ?: "http://${session.masterHostPort}"
+                    )
                     val isUsb = session.linkKind == MasterLinkKind.USB_LOOPBACK
                     val cfg = uiState.value.config
                     if (cfg.masterBaseUrl != url || cfg.usbBridgeOnly != isUsb) {
@@ -572,7 +578,7 @@ class SilicaViewModel(
             // Proactively notify Master and resync cluster state
             withContext(Dispatchers.IO) {
                 SilicaMasterApiClient.activateModelOnMaster(
-                    baseUrl = uiState.value.config.masterBaseUrl,
+                    baseUrl = resolvedMasterUrl(uiState.value.config.masterBaseUrl),
                     modelId = modelId
                 )
             }
@@ -780,14 +786,30 @@ class SilicaViewModel(
         }
     }
 
+    /**
+     * Data-plane endpoint: prefer the resolver-verified `baseUrl` (the port actually
+     * confirmed healthy, which may differ from the candidate `:3000`) and fall back to
+     * the configured/normalized URL during cold start before any connect round. Keeps
+     * sync/chat from re-probing `:3000`/`:8080` on every poll.
+     */
+    private fun resolvedMasterUrl(preferred: String): String =
+        MasterConnectionCoordinator.get(app).cachedMasterSession()?.baseUrl
+            ?: SilicaMasterApiClient.normalizeBaseUrl(preferred)
+
     private suspend fun syncWithMasterOnce(baseUrl: String) {
         isProbingMaster.value = true
         try {
             val wasReachable = masterHealth.value.reachable
-            val normalized = SilicaMasterApiClient.normalizeBaseUrl(baseUrl)
+            val normalized = resolvedMasterUrl(baseUrl)
             val health = SilicaMasterApiClient.probeHealth(normalized)
             masterHealth.value = health
-            if (health.reachable) {
+            if (health.authRejected) {
+                // The master demands a valid token — not a network blip. Invalidate the
+                // cached endpoint and surface TOKEN_REQUIRED instead of polling a 401.
+                clusterSnapshot.value = null
+                MasterConnectionCoordinator.get(app).noteAuthRejected()
+                RpcService.logEngineEvent("Master requires a valid API token: $normalized")
+            } else if (health.reachable) {
                 val models = SilicaMasterApiClient.fetchModels(normalized)
                 if (models.isNotEmpty()) {
                     liveModels.value = models
@@ -1439,7 +1461,7 @@ class SilicaViewModel(
             val coalescer = ChatStreamCoalescer(startMs = System.currentTimeMillis())
             try {
                 val result = SilicaMasterApiClient.streamChatCompletion(
-                    baseUrl = cfg.masterBaseUrl,
+                    baseUrl = resolvedMasterUrl(cfg.masterBaseUrl),
                     modelId = modelId,
                     messages = historyPayload,
                     temperature = cfg.temperature,
@@ -1500,11 +1522,20 @@ class SilicaViewModel(
                         )
                     }
                 }.onFailure { err ->
+                    val authError = err as? MasterAuthRejectedError
+                    if (authError != null) {
+                        MasterConnectionCoordinator.get(app).noteAuthRejected()
+                        RpcService.logEngineEvent(
+                            "[ERROR] Master rejected the API token (HTTP ${authError.httpStatus}) — re-pairing required"
+                        )
+                    }
                     val msg = err.message ?: "Connection error"
                     RpcService.logEngineEvent("[ERROR] Forward pass failed: $msg")
                     val isEngineOffline = msg.contains("ENGINE_OFFLINE", ignoreCase = true) || msg.contains("503")
                     val cleanError = if (isEngineOffline) {
                         "Engine Offline (HTTP 503)\n\nNo live LLM engine is loaded on your Master yet. Open Silica Cluster on Desktop to load a .gguf model or connect llama-server / Ollama."
+                    } else if (authError != null) {
+                        "Master requires a valid API token (HTTP ${authError.httpStatus}). Re-pair via QR or update the token in Master Endpoint settings."
                     } else {
                         "Could not reach Master OpenAI endpoint (${cfg.masterBaseUrl}/v1/chat/completions).\n\n$msg"
                     }

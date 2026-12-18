@@ -1041,6 +1041,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
         const val DEFAULT_RPC_PORT = 50055
         const val CHANNEL_ID = "clusterd_worker_channel"
         const val NOTIFICATION_ID = 50055
+
+        /** Watchdog restart budget before a crashed shared worker parks in Degraded. */
+        const val MAX_WORKER_RECONNECT_ATTEMPTS = 5
         const val ACTION_START_WORKER = "com.example.service.action.START_WORKER"
         const val ACTION_CONNECT = "com.example.service.action.CONNECT"
         const val ACTION_FORGET_MASTER = "com.example.service.action.FORGET_MASTER"
@@ -3161,6 +3164,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                                         appendLog("[rpc] $line")
                                         applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
                                         if (line.contains("Starting RPC server")) {
+                                            // Phase 3: the worker is serving again (fresh launch or a
+                                            // successful watchdog restart). Restore the connection
+                                            // state if a crash had degraded it. Self-guarding: a no-op
+                                            // unless the coordinator is currently Degraded.
+                                            masterCoordinator.markWorkerRestored()
                                             lastPairedMasterHostPort?.let { master ->
                                                 notifyMasterViaUdpOrHttp(master, usbOnly)
                                             }
@@ -3182,6 +3190,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                                         appendLog("[rpc] $line")
                                         applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
                                         if (line.contains("Starting RPC server")) {
+                                            // Phase 3: the worker is serving again (fresh launch or a
+                                            // successful watchdog restart). Restore the connection
+                                            // state if a crash had degraded it. Self-guarding: a no-op
+                                            // unless the coordinator is currently Degraded.
+                                            masterCoordinator.markWorkerRestored()
                                             lastPairedMasterHostPort?.let { master ->
                                                 notifyMasterViaUdpOrHttp(master, usbOnly)
                                             }
@@ -3276,6 +3289,24 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                             continue
                         }
                         restartAttempt += 1
+                        // Phase 3: honest Degraded state + bounded restarts. markWorkerDegraded
+                        // is self-guarding (only acts on a Connected+sharing session), so a
+                        // crash while chat-only, unshared, or on the legacy path is a no-op and
+                        // the existing watchdog restart behaviour is preserved.
+                        masterCoordinator.markWorkerDegraded("worker process crashed (attempt $restartAttempt)")
+                        if (restartAttempt >= MAX_WORKER_RECONNECT_ATTEMPTS) {
+                            appendLog(
+                                "[watchdog] Restart budget exhausted ($restartAttempt attempts) — " +
+                                    "staying Degraded; a manual reconnect is required"
+                            )
+                            // Release battery locks and stop re-registering a dead worker so the
+                            // Master marks this node disconnected after its TTL instead of keeping
+                            // a stale "connected" view. requestManualReconnect() restarts both.
+                            releaseWorkerLocks()
+                            heartbeatJob?.cancel()
+                            heartbeatJob = null
+                            break
+                        }
                         val backoffMs = min(8000L, 1200L * restartAttempt)
                         if (RpcService.isOomKillLatched()) {
                             appendLog("[watchdog] Respawn blocked by exit-137 OOM latch — waiting out cooldown")
@@ -4383,6 +4414,23 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
         withContext(Dispatchers.Main.immediate) {
             stopWorkerAndFreeRam(reason)
         }
+    }
+
+    /**
+     * Phase 5 "Reconnect" CTA: restart the worker runtime after the watchdog's
+     * restart budget is exhausted (its loop has broken out and the coordinator is
+     * [MasterConnectionState.Degraded]). The fresh loop starts with a zeroed restart
+     * budget; the coordinator is restored to Connected+sharing when the restarted
+     * process reports ready ("Starting RPC server").
+     */
+    fun requestManualReconnect() {
+        val tel = _telemetry.value
+        appendLog("Manual worker reconnect requested — restarting RPC runtime")
+        startWorkerPipeline(usbOnly = tel.usbLoopbackOnly, clusterSecret = tel.clusterSecret)
+        // The exhaustion path cancels the heartbeat; restart it so the recovered
+        // worker keeps registering under the Master's TTL. The coordinator is
+        // restored to Connected+sharing when the process logs "Starting RPC server".
+        lastPairedMasterHostPort?.let { startMasterHeartbeatLoop(it, tel.usbLoopbackOnly) }
     }
 
     fun stopWorkerAndFreeRam(reason: String = "Manual Stop") {

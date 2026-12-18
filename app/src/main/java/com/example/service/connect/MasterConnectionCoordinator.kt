@@ -81,6 +81,82 @@ class MasterConnectionCoordinator(
         activeWorkerSession = null
     }
 
+    /**
+     * Called when the shared worker runtime dies unexpectedly while the connection
+     * still believes it is sharing. The chat endpoint may be fine; only the worker
+     * runtime is degraded, so park in [MasterConnectionState.Degraded] carrying the
+     * [MasterConnectionState.Connected] payload instead of showing a stale
+     * "connected + sharing" badge. No-op unless currently sharing.
+     */
+    fun markWorkerDegraded(reason: String) {
+        val current = _state.value
+        if (current is MasterConnectionState.Connected && current.sharing) {
+            _state.value = MasterConnectionState.Degraded(
+                session = current.session,
+                api = current.api,
+                candidate = current.candidate,
+                reason = reason,
+            )
+        }
+    }
+
+    /**
+     * Called when a previously-degraded worker runtime is back up (the watchdog
+     * loop's restart logs "Starting RPC server"). Restores the carried
+     * [MasterConnectionState.Connected] with sharing re-enabled and re-arms
+     * [activeWorkerSession] so a later stop/share-toggle still tracks the runtime
+     * that restarted outside [startWorkerFor]. No-op unless currently
+     * [MasterConnectionState.Degraded].
+     */
+    fun markWorkerRestored() {
+        val current = _state.value
+        if (current is MasterConnectionState.Degraded) {
+            activeWorkerSession = current.session
+            _state.value = MasterConnectionState.Connected(
+                session = current.session,
+                api = current.api,
+                candidate = current.candidate,
+                sharing = true,
+            )
+        }
+    }
+
+    /**
+     * The last resolver-verified healthy endpoint (`baseUrl` + bearer token) for this
+     * master, or null when none has been resolved yet. Data-plane calls (health,
+     * models, cluster state, chat) should target this instead of re-probing :3000/:8080
+     * every poll — the resolver already picked the live port and classified auth at
+     * connect time. Returns null after [noteAuthRejected] invalidates the cache.
+     */
+    fun cachedMasterSession(): MasterApiSession? = resolver.cachedSession
+
+    /**
+     * Called when a data-plane call gets a 401/403 — the master now rejects the stored
+     * bearer token. Invalidate the cached endpoint (so the next connect re-probes fresh)
+     * and surface [PairingRequirement.TOKEN_REQUIRED] instead of a vague "unreachable".
+     * No-op unless currently Connected or Degraded.
+     */
+    fun noteAuthRejected() {
+        resolver.invalidate()
+        val current = _state.value
+        val session: MasterSession? = when (current) {
+            is MasterConnectionState.Connected -> current.session
+            is MasterConnectionState.Degraded -> current.session
+            else -> null
+        }
+        val candidate: MasterCandidate? = when (current) {
+            is MasterConnectionState.Connected -> current.candidate
+            is MasterConnectionState.Degraded -> current.candidate
+            else -> null
+        }
+        if (session != null) {
+            _state.value = MasterConnectionState.PairingRequired(
+                candidate = candidate ?: explicitCandidate(session.masterHostPort),
+                requirement = PairingRequirement.TOKEN_REQUIRED,
+            )
+        }
+    }
+
     suspend fun connect(request: ConnectRequest = ConnectRequest()): MasterConnectionState {
         val ticket = generation.incrementAndGet()
         return mutex.withLock {

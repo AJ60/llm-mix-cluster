@@ -1,5 +1,7 @@
 package com.example.data
 
+import com.example.service.connect.RawHttpGet
+import com.example.service.connect.RawHttpResponse
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -9,6 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Collections
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -96,5 +99,92 @@ class SilicaMasterApiClientTest {
 
         assertFalse(health.reachable)
         assertTrue("probe took ${elapsed}ms", elapsed < 4_000L)
+    }
+
+    @Test
+    fun `probeHealth classifies a 401 on the protected route as authRejected without port fan-out`() = runBlocking {
+        val get = FakeGet { url, _ ->
+            when {
+                url.endsWith("/health") -> RawHttpResponse(200, """{"activeModel":"qwen","engineRunning":true}""")
+                url.endsWith("/v1/models") -> RawHttpResponse(401, """{"error":"token required"}""")
+                else -> null
+            }
+        }
+
+        val health = SilicaMasterApiClient.probeHealthWith("http://192.168.1.7:3000", get)
+
+        assertTrue(health.authRejected)
+        assertFalse(health.reachable)
+        assertTrue(health.detail.contains("Token required"))
+        // Single host only: no :8080 fallback once the primary answered.
+        assertEquals(2, get.calls.size)
+        assertTrue(get.calls.all { it.first.startsWith("http://192.168.1.7:3000") })
+    }
+
+    @Test
+    fun `probeHealth single healthy host costs two requests and parses the active model`() = runBlocking {
+        val get = FakeGet { url, _ ->
+            when {
+                url.endsWith("/health") ->
+                    RawHttpResponse(200, """{"activeModel":"qwen","activeModelId":"qwen-id","engineRunning":true,"activeNodes":2}""")
+                url.endsWith("/v1/models") -> RawHttpResponse(200, """{"data":[{"id":"qwen"}]}""")
+                else -> null
+            }
+        }
+
+        val health = SilicaMasterApiClient.probeHealthWith("http://192.168.1.7:3000", get)
+
+        assertTrue(health.reachable)
+        assertFalse(health.authRejected)
+        assertEquals("qwen", health.activeModel)
+        assertEquals("qwen-id", health.activeModelId)
+        assertEquals(2, health.activeNodes)
+        // The old 4-way :3000/:8080 fan-out is gone for a healthy primary.
+        assertEquals(2, get.calls.size)
+    }
+
+    @Test
+    fun `probeHealth falls back to the alternate port only when the primary is dead`() = runBlocking {
+        val get = FakeGet { url, _ ->
+            if (url == "http://192.168.1.7:8080/health") {
+                RawHttpResponse(200, """{"activeModel":"alt","engineRunning":true}""")
+            } else {
+                null
+            }
+        }
+
+        val health = SilicaMasterApiClient.probeHealthWith("http://192.168.1.7:3000", get)
+
+        assertTrue(health.reachable)
+        assertEquals("alt", health.activeModel)
+        assertTrue(get.calls.any { it.first == "http://192.168.1.7:8080/health" })
+    }
+
+    @Test
+    fun `probeHealth returns unreachable when no port answers`() = runBlocking {
+        val get = FakeGet { _, _ -> null }
+
+        val health = SilicaMasterApiClient.probeHealthWith("http://192.168.1.7:3000", get)
+
+        assertFalse(health.reachable)
+        assertFalse(health.authRejected)
+        assertTrue(health.detail.contains("Unreachable"))
+        // primary (/health + /v1/models) then alternate (/health + /v1/models), all dead.
+        assertEquals(4, get.calls.size)
+    }
+
+    private class FakeGet(private val responder: (String, String?) -> RawHttpResponse?) : RawHttpGet {
+        // probeHostHealth fires /health + /v1/models concurrently on Dispatchers.IO, so the
+        // call log must be thread-safe (production uses a stateless HttpURLConnection fetcher).
+        val calls = Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
+        override suspend fun get(
+            url: String,
+            bearerToken: String?,
+            connectTimeoutMs: Int,
+            readTimeoutMs: Int,
+        ): RawHttpResponse? {
+            calls.add(url to bearerToken)
+            return responder(url, bearerToken)
+        }
     }
 }

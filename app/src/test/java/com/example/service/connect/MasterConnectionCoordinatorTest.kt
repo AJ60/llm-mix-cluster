@@ -693,6 +693,106 @@ class MasterConnectionCoordinatorTest {
     }
 
     @Test
+    fun `markWorkerDegraded parks a sharing connection and markWorkerRestored restores it`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        val sharing = coordinator.connect(ConnectRequest(sharePhone = true)) as MasterConnectionState.Connected
+        assertTrue(sharing.sharing)
+
+        coordinator.markWorkerDegraded("worker crashed")
+
+        val degraded = coordinator.state.value as MasterConnectionState.Degraded
+        assertEquals("worker crashed", degraded.reason)
+        assertEquals("192.168.1.7:3000", degraded.session.masterHostPort)
+        assertEquals(sharing.api, degraded.api)
+        assertEquals(sharing.candidate, degraded.candidate)
+
+        coordinator.markWorkerRestored()
+
+        val restored = coordinator.state.value as MasterConnectionState.Connected
+        assertTrue(restored.sharing)
+        assertEquals("192.168.1.7:3000", restored.session.masterHostPort)
+        assertEquals(sharing.api, restored.api)
+    }
+
+    @Test
+    fun `markWorkerDegraded is a no-op for a chat-only connection`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect() as MasterConnectionState.Connected // chat-only
+
+        coordinator.markWorkerDegraded("worker crashed")
+
+        val still = coordinator.state.value as MasterConnectionState.Connected
+        assertFalse(still.sharing)
+    }
+
+    @Test
+    fun `markWorkerRestored is a no-op unless degraded`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect(ConnectRequest(sharePhone = true)) as MasterConnectionState.Connected
+
+        coordinator.markWorkerRestored() // not degraded -> no-op
+
+        assertTrue((coordinator.state.value as MasterConnectionState.Connected).sharing)
+    }
+
+    @Test
+    fun `cachedMasterSession exposes the resolved endpoint and noteAuthRejected clears it`() = runBlocking {
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect() as MasterConnectionState.Connected
+
+        val session = coordinator.cachedMasterSession()
+        assertNotNull(session)
+        assertEquals("http://192.168.1.7:3000", session!!.baseUrl)
+
+        coordinator.noteAuthRejected()
+
+        assertNull(coordinator.cachedMasterSession())
+    }
+
+    @Test
+    fun `noteAuthRejected surfaces TOKEN_REQUIRED from a connected session`() = runBlocking {
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect() as MasterConnectionState.Connected
+
+        coordinator.noteAuthRejected()
+
+        val pairing = coordinator.state.value as MasterConnectionState.PairingRequired
+        assertEquals(PairingRequirement.TOKEN_REQUIRED, pairing.requirement)
+        assertEquals("192.168.1.7:3000", pairing.candidate.hostPort)
+    }
+
+    @Test
+    fun `noteAuthRejected surfaces TOKEN_REQUIRED from a degraded session`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect(ConnectRequest(sharePhone = true)) as MasterConnectionState.Connected
+        coordinator.markWorkerDegraded("worker crashed")
+
+        coordinator.noteAuthRejected()
+
+        val pairing = coordinator.state.value as MasterConnectionState.PairingRequired
+        assertEquals(PairingRequirement.TOKEN_REQUIRED, pairing.requirement)
+        assertEquals("192.168.1.7:3000", pairing.candidate.hostPort)
+    }
+
+    @Test
+    fun `noteAuthRejected is a no-op when idle`() = runBlocking {
+        coordinator.noteAuthRejected()
+
+        assertEquals(MasterConnectionState.Idle, coordinator.state.value)
+        assertNull(coordinator.cachedMasterSession())
+    }
+
+    @Test
     fun `sharePhone false override keeps chat only even when sharing pref is enabled`() = runBlocking {
         secret = "real-secret"
         store.setSharePhoneEnabled(true)
