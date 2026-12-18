@@ -944,7 +944,9 @@ impl EngineSupervisor {
                 drop(guard);
 
                 let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                if !cli_args.iter().any(|a| a == "--no-mmap") {
+                if !nvme_mmap_prefetch_disabled(&cli_args)
+                    && std::env::var("SILICA_NVME_PREFETCH").as_deref() != Ok("0")
+                {
                     spawn_nvme_mmap_prefetch(&cli_args, Arc::clone(&self.generation), generation);
                 }
                 let mut st = self.status.lock().await;
@@ -1220,6 +1222,32 @@ pub fn nvme_prefetch_budget_bytes(available_ram_mb: f64) -> u64 {
     (cap_mb as u64) * 1024 * 1024
 }
 
+fn nvme_mmap_prefetch_disabled(cli_args: &[String]) -> bool {
+    cli_args.iter().any(|arg| arg == "--no-mmap")
+        || cli_args
+            .windows(2)
+            .any(|args| args[0] == "-lm" && args[1] == "none")
+}
+
+fn nvme_prefetch_files(model_path: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = crate::gguf::collect_split_gguf_paths(model_path);
+    if let Some((engram_path, _)) = crate::gguf::find_companion_engram(model_path) {
+        if !files.contains(&engram_path) {
+            files.push(engram_path);
+        }
+    }
+    files
+}
+
+fn nvme_prefetch_target_len(file_len: u64, file_index: usize, remaining: u64) -> u64 {
+    if file_index == 0 {
+        (file_len / 4).max(64 * 1024 * 1024).min(file_len)
+    } else {
+        file_len
+    }
+    .min(remaining)
+}
+
 fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_gen: u64) {
     let Some(m_idx) = cli_args.iter().position(|a| a == "-m" || a == "--model") else {
         return;
@@ -1234,18 +1262,10 @@ fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_
         if budget < 64 * 1024 * 1024 {
             return;
         }
-        let mut files_to_warm: Vec<PathBuf> = vec![PathBuf::from(&model_path_str)];
-        if let Some(parent) = PathBuf::from(&model_path_str).parent() {
-            let engram_dir = parent.join("engram");
-            if let Ok(entries) = std::fs::read_dir(&engram_dir) {
-                for entry in entries.flatten().take(32) {
-                    let p = entry.path();
-                    if p.is_file() {
-                        files_to_warm.push(p);
-                    }
-                }
-            }
-        }
+        let files_to_warm = nvme_prefetch_files(std::path::Path::new(&model_path_str));
+        let file_count = files_to_warm.len();
+        let started = std::time::Instant::now();
+        let mut bytes_warmed = 0u64;
         let mut remaining = budget;
         let mut chunk_buf = vec![0u8; 1024 * 1024];
         for (idx, path) in files_to_warm.into_iter().enumerate() {
@@ -1256,12 +1276,7 @@ fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_
                 continue;
             };
             let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let target_len = if idx == 0 {
-                (file_len / 4).max(64 * 1024 * 1024).min(file_len)
-            } else {
-                file_len
-            }
-            .min(remaining);
+            let target_len = nvme_prefetch_target_len(file_len, idx, remaining);
             let mut read_total = 0u64;
             let mut iter = 0u64;
             while read_total < target_len && generation.load(Ordering::Acquire) == my_gen {
@@ -1270,6 +1285,7 @@ fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         read_total += n as u64;
+                        bytes_warmed += n as u64;
                         remaining = remaining.saturating_sub(n as u64);
                     }
                 }
@@ -1279,6 +1295,13 @@ fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_
                 }
             }
         }
+        tracing::debug!(
+            file_count,
+            budget_bytes = budget,
+            bytes_warmed,
+            elapsed_ms = started.elapsed().as_millis(),
+            "NVMe mmap prefetch finished"
+        );
     });
 }
 
@@ -1450,6 +1473,31 @@ mod tests {
     }
 
     #[test]
+    fn safe_retry_preserves_lora_adapters_while_stripping_speculation() {
+        let args = owned(&[
+            "--lora",
+            r"C:\models\adapter.gguf",
+            "--lora-scaled",
+            "models/scaled.gguf:0.5",
+            "--spec-type",
+            "draft-dflash,ngram-mod",
+            "--model-draft",
+            "dflash.gguf",
+        ]);
+        let out = EngineSupervisor::safe_retry_args(&args).expect("should strip speculative flags");
+        assert!(out
+            .windows(2)
+            .any(|w| w[0] == "--lora" && w[1] == r"C:\models\adapter.gguf"));
+        assert!(out
+            .windows(2)
+            .any(|w| w[0] == "--lora-scaled" && w[1] == "models/scaled.gguf:0.5"));
+        assert!(!out
+            .iter()
+            .any(|a| a == "--spec-type" || a == "--model-draft"));
+        assert!(validate_stock_llama_cpp_flags(&out).is_ok());
+    }
+
+    #[test]
     fn master_only_args_strips_rpc_and_tensor_split() {
         let args = owned(&[
             "-m",
@@ -1560,6 +1608,47 @@ mod tests {
             nvme_prefetch_budget_bytes(100_000.0),
             12 * 1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn nvme_prefetch_respects_no_mmap_and_shares_budget_across_files() {
+        assert!(nvme_mmap_prefetch_disabled(&owned(&["-lm", "none"])));
+        assert!(nvme_mmap_prefetch_disabled(&owned(&["--no-mmap"])));
+        assert!(!nvme_mmap_prefetch_disabled(&owned(&["-lm", "mmap"])));
+
+        let mib = 1024 * 1024;
+        let budget = 1_000 * mib;
+        let first = nvme_prefetch_target_len(400 * mib, 0, budget);
+        let second = nvme_prefetch_target_len(400 * mib, 1, budget - first);
+        let engram = nvme_prefetch_target_len(200 * mib, 2, budget - first - second);
+        assert_eq!((first, second, engram), (100 * mib, 400 * mib, 200 * mib));
+        assert!(first + second + engram <= budget);
+        assert_eq!(nvme_prefetch_target_len(400 * mib, 1, 0), 0);
+    }
+
+    #[test]
+    fn nvme_prefetch_files_include_all_shards_and_only_the_companion_engram() {
+        let base = std::env::temp_dir().join(format!(
+            "silica-prefetch-files-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engram_dir = base.join("engram");
+        std::fs::create_dir_all(&engram_dir).unwrap();
+        let shard1 = base.join("Model-00001-of-00002.gguf");
+        let shard2 = base.join("Model-00002-of-00002.gguf");
+        let engram = engram_dir.join("model-engram.gguf");
+        let unrelated = engram_dir.join("unrelated.gguf");
+        for file in [&shard1, &shard2, &engram, &unrelated] {
+            std::fs::write(file, b"test").unwrap();
+        }
+
+        let files = nvme_prefetch_files(&shard1);
+        assert_eq!(files, vec![shard1, shard2, engram]);
+        assert!(!files.contains(&unrelated));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

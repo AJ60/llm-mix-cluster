@@ -99,6 +99,10 @@ pub struct WorkerRegisterRequest {
     pub storage_total_mb: Option<f64>,
     #[serde(alias = "storageFreeMb", default)]
     pub storage_free_mb: Option<f64>,
+    #[serde(alias = "diskReadSeqMbps", default)]
+    pub disk_read_seq_mbps: Option<f64>,
+    #[serde(alias = "diskReadRndMbps", default)]
+    pub disk_read_rnd_mbps: Option<f64>,
     #[serde(alias = "linkBandwidthMbps", default)]
     pub link_bandwidth_mbps: Option<f64>,
     #[serde(alias = "pktLossPct", default)]
@@ -438,6 +442,12 @@ impl WorkerRegistry {
             gpu_usage_pct: req.gpu_usage_pct.unwrap_or(0.0),
             storage_total_mb: req.storage_total_mb.unwrap_or(0.0),
             storage_free_mb: req.storage_free_mb.unwrap_or(0.0),
+            disk_read_seq_mbps: req
+                .disk_read_seq_mbps
+                .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1_000_000.0),
+            disk_read_rnd_mbps: req
+                .disk_read_rnd_mbps
+                .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1_000_000.0),
             compute_tflops: req.compute_tflops.unwrap_or_else(|| {
                 let calibration = req.calibration_score.unwrap_or(50) as f64 / 100.0;
                 (calibration * 6.0).round() / 10.0

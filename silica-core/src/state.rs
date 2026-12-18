@@ -505,6 +505,8 @@ pub fn canonical_load_config_key(key: &str) -> &str {
         "gpu_assist" => "gpuAssist",
         "speculative_mode" => "speculativeMode",
         "draft_model_path" => "draftModelPath",
+        "draft_spec_type" => "draftSpecType",
+        "spec_ngram_mod_n_match" => "specNgramModNMatch",
         "draft_max_tokens" => "draftMaxTokens",
         "cont_batching" => "contBatching",
         "reasoning_mode" => "reasoningMode",
@@ -525,6 +527,7 @@ pub fn canonical_load_config_key(key: &str) -> &str {
         "threads_batch" => "threadsBatch",
         "spec_stack_ngram_mod" => "specStackNgramMod",
         "spec_draft_p_min" => "specDraftPMin",
+        "lora_adapters" => "loraAdapters",
         "kv_cache_quant_v" => "kvCacheQuantV",
         "mmproj_path" => "mmprojPath",
         "binary_path" => "binaryPath",
@@ -698,6 +701,14 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         "windows" => NodeOs::Windows,
         _ => NodeOs::Linux,
     };
+    let disk_read_estimate = state
+        .active_card
+        .read()
+        .await
+        .as_ref()
+        .and_then(|card| PathBuf::from(&card.path).parent().map(|p| p.to_path_buf()))
+        .map(|directory| hardware::cached_disk_read_estimate(&directory))
+        .unwrap_or_default();
     let mut nodes = vec![LiveNodeInput {
         node_id: "master-host".to_string(),
         label: format!("{} (Master)", hw.hostname),
@@ -721,6 +732,8 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         gpu_usage_pct: hw.gpu_usage_pct,
         storage_total_mb: hw.storage_total_mb,
         storage_free_mb: hw.storage_free_mb,
+        disk_read_seq_mbps: disk_read_estimate.sequential_mbps,
+        disk_read_rnd_mbps: disk_read_estimate.random_mbps,
         compute_tflops: {
             let (cpu_tflops, _) = hardware::cached_cpu_compute_tflops(hw.big_cores);
             if hw.vram_total_mb > 0.0 {

@@ -818,11 +818,19 @@ mod tests {
             "flashAttn": false,
             "reasoningMode": "auto",
             "manualTensorSplit": [70, 10, 10, 10],
+            "draftSpecType": "draft-dflash",
+            "spec_ngram_mod_n_match": 12,
+            "lora_adapters": [{ "path": "adapter.gguf" }],
         });
         let merged = merge_load_config(&base, &patch);
         assert_eq!(merged.context_length, 8192);
         assert!(!merged.flash_attn);
         assert_eq!(merged.reasoning_mode.as_deref(), Some("auto"));
+        assert_eq!(merged.draft_spec_type.as_deref(), Some("draft-dflash"));
+        assert_eq!(merged.spec_ngram_mod_n_match, Some(12));
+        assert_eq!(merged.lora_adapters.len(), 1);
+        assert_eq!(merged.lora_adapters[0].path, "adapter.gguf");
+        assert_eq!(merged.lora_adapters[0].scale, 1.0);
         assert_eq!(
             merged.manual_tensor_split,
             Some(vec![70.0, 10.0, 10.0, 10.0])

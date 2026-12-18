@@ -8,6 +8,13 @@ export type GgufArchitecture = 'MoE' | 'Ternary' | 'TurboQuant' | 'Looped' | 'De
 
 export type SpeculativeMode = 'off' | 'native_mtp' | 'prompt_lookup' | 'external_draft';
 
+export type DraftSpecType = 'auto' | 'draft-simple' | 'draft-dflash';
+
+export interface LoraAdapterConfig {
+  path: string;
+  scale: number;
+}
+
 export type NegotiatedProtocol = 'v11_hmac' | 'v10_legacy' | 'webgpu' | 'local_ipc';
 
 export type WorkerLoadPhase =
@@ -760,9 +767,12 @@ export interface BackendTuningConfig {
   manualTensorSplit?: string;
   speculativeMode?: SpeculativeMode;
   draftModelPath?: string;
+  draftSpecType?: DraftSpecType | null;
+  specNgramModNMatch?: number | null;
   draftMaxTokens?: number;
   specStackNgramMod?: boolean;
   specDraftPMin?: number | null;
+  loraAdapters?: LoraAdapterConfig[];
   cacheReuse?: number;
   kvUnified?: boolean;
   noKvOffload?: boolean | null; // null = auto (-nkvo on <=4GB GPUs at >=32K ctx)

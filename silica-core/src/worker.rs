@@ -1274,6 +1274,7 @@ fn spawn_rpc(opts: &WorkerCliOptions, big_cores: u32, safe_cap_mb: u64) -> Optio
 
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     let hw = probe_real_host_hardware();
+    crate::hardware::schedule_disk_read_probe(&replica_cache_dir());
     // Single NodeOs-branched RAM policy: the same one the planner and the Kotlin
     // `SILICA_SAFE_CAP_MB` spawn gate use.
     let worker_os = node_os_from_host(&hw.os_name, &hw.arch);
@@ -1575,6 +1576,10 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     compute_tflops: Some(measured_tflops),
                     storage_total_mb: Some(snap.storage_total_mb),
                     storage_free_mb: Some(snap.storage_free_mb),
+                    disk_read_seq_mbps: crate::hardware::cached_disk_read_estimate(&replica_cache_dir())
+                        .sequential_mbps,
+                    disk_read_rnd_mbps: crate::hardware::cached_disk_read_estimate(&replica_cache_dir())
+                        .random_mbps,
                     link_bandwidth_mbps: None,
                     pkt_loss_pct: None,
                     worker_kind: None,

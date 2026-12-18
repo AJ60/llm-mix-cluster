@@ -382,7 +382,7 @@ pub fn find_companion_engram(model_path: &Path) -> Option<(PathBuf, f64)> {
 
 /// Detects llama.cpp / HuggingFace split GGUF filenames like
 /// `Model-00001-of-00002.gguf` and returns all sibling shard paths in order.
-fn collect_split_gguf_paths(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_split_gguf_paths(path: &Path) -> Vec<PathBuf> {
     let fallback = vec![path.to_path_buf()];
     let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return fallback;

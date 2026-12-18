@@ -13,6 +13,7 @@ import {
   BackendTuningConfig,
   ClusterTuningAdvice,
   ContextLengthOption,
+  DraftSpecType,
   EngineRuntimeStatus,
   GgufModelPreset,
   KvCacheQuantOption,
@@ -388,8 +389,8 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
             </label>
 
             {config.speculativeMode === 'external_draft' && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <label className="sm:col-span-2 space-y-1 block">
+              <div className="space-y-3">
+                <label className="space-y-1 block">
                   <span className="text-slate-600 dark:text-slate-400">Draft GGUF Path</span>
                   <input
                     type="text"
@@ -399,19 +400,99 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
                   />
                 </label>
+                {(model.suggestedDrafts?.length ?? 0) > 0 && (
+                  <div className="flex flex-wrap gap-2" aria-label="Compatible draft suggestions">
+                    {model.suggestedDrafts!.map((draftPath) => (
+                      <button
+                        key={draftPath}
+                        type="button"
+                        onClick={() =>
+                          onUpdateConfig({
+                            speculativeMode: 'external_draft',
+                            draftModelPath: draftPath,
+                            draftSpecType: 'auto',
+                          })
+                        }
+                        className="rounded-full border border-emerald-300 dark:border-emerald-800 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                        title={draftPath}
+                      >
+                        {draftPath.split(/[\\/]/).pop()}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="space-y-1 block">
+                    <span className="text-slate-600 dark:text-slate-400">Draft Algorithm</span>
+                    <select
+                      value={config.draftSpecType ?? 'auto'}
+                      onChange={(e) => onUpdateConfig({ draftSpecType: e.target.value as DraftSpecType })}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="auto">Auto (detect DFlash)</option>
+                      <option value="draft-dflash">draft-dflash</option>
+                      <option value="draft-simple">draft-simple</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="text-slate-600 dark:text-slate-400">--spec-draft-n-max</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={32}
+                      value={config.draftMaxTokens ?? 8}
+                      onChange={(e) => onUpdateConfig({ draftMaxTokens: Number(e.target.value) })}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="text-slate-600 dark:text-slate-400">--spec-draft-p-min</span>
+                    <input
+                      type="number"
+                      min={0.05}
+                      max={0.95}
+                      step={0.05}
+                      placeholder="Server default"
+                      value={config.specDraftPMin ?? ''}
+                      onChange={(e) =>
+                        onUpdateConfig({ specDraftPMin: e.target.value === '' ? null : Number(e.target.value) })
+                      }
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+              <label className="flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.specStackNgramMod === true}
+                  onChange={(e) => onUpdateConfig({ specStackNgramMod: e.target.checked })}
+                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span className="text-slate-700 dark:text-slate-200">Stack N-gram Lookup (ngram-mod)</span>
+              </label>
+              {(config.specStackNgramMod || config.speculativeMode === 'prompt_lookup') && (
                 <label className="space-y-1 block">
-                  <span className="text-slate-600 dark:text-slate-400">--spec-draft-n-max</span>
+                  <span className="text-slate-600 dark:text-slate-400">--spec-ngram-mod-n-match</span>
                   <input
                     type="number"
                     min={1}
-                    max={32}
-                    value={config.draftMaxTokens ?? 8}
-                    onChange={(e) => onUpdateConfig({ draftMaxTokens: Number(e.target.value) })}
+                    max={1024}
+                    placeholder="Server default"
+                    value={config.specNgramModNMatch ?? ''}
+                    onChange={(e) =>
+                      onUpdateConfig({
+                        specNgramModNMatch: e.target.value === '' ? null : Number(e.target.value),
+                      })
+                    }
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
                   />
                 </label>
-              </div>
-            )}
+              )}
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1 block">
@@ -450,6 +531,74 @@ export const ModelLoadConfigDrawer: React.FC<ModelLoadConfigDrawerProps> = ({
                 />
               </label>
             </div>
+          </div>
+
+          {/* LoRA Adapters */}
+          <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <span className="font-medium text-slate-700 dark:text-slate-300 block">LoRA Adapters</span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Applied at model load. Paths cannot contain commas; scaled paths also cannot contain ':'.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateConfig({
+                    loraAdapters: [...(config.loraAdapters ?? []), { path: '', scale: 1 }],
+                  })
+                }
+                className="shrink-0 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Add adapter
+              </button>
+            </div>
+            {(config.loraAdapters ?? []).map((adapter, index) => (
+              <div key={index} className="grid grid-cols-1 sm:grid-cols-[1fr_110px_36px] gap-2 items-end">
+                <label className="space-y-1 block">
+                  <span className="text-slate-600 dark:text-slate-400">Adapter GGUF Path</span>
+                  <input
+                    type="text"
+                    placeholder="./models/adapter.gguf"
+                    value={adapter.path}
+                    onChange={(e) => {
+                      const loraAdapters = [...(config.loraAdapters ?? [])];
+                      loraAdapters[index] = { ...adapter, path: e.target.value };
+                      onUpdateConfig({ loraAdapters });
+                    }}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="space-y-1 block">
+                  <span className="text-slate-600 dark:text-slate-400">Scale</span>
+                  <input
+                    type="number"
+                    min={0.01}
+                    step={0.05}
+                    value={adapter.scale}
+                    onChange={(e) => {
+                      const loraAdapters = [...(config.loraAdapters ?? [])];
+                      loraAdapters[index] = { ...adapter, scale: Number(e.target.value) };
+                      onUpdateConfig({ loraAdapters });
+                    }}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 font-mono-num text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <button
+                  type="button"
+                  aria-label={`Remove LoRA adapter ${index + 1}`}
+                  onClick={() =>
+                    onUpdateConfig({
+                      loraAdapters: (config.loraAdapters ?? []).filter((_, i) => i !== index),
+                    })
+                  }
+                  className="h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4 mx-auto" />
+                </button>
+              </div>
+            ))}
           </div>
 
           {/* Long-Agent & Vision Paths */}

@@ -18,7 +18,7 @@ pub use crate::memory_policy::{
     android_safe_ram_cap_mb, clamp_safe_ram_percent, desktop_safe_ram_cap_mb,
     effective_available_ram_mb, SAFE_RAM_PERCENT_DEFAULT,
 };
-use crate::speculative::SpeculativeMode;
+use crate::speculative::{resolve_draft_spec_type, DraftSpecType, SpeculativeMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -120,6 +120,10 @@ pub struct LiveNodeInput {
     pub gpu_usage_pct: f64,
     pub storage_total_mb: f64,
     pub storage_free_mb: f64,
+    #[serde(default)]
+    pub disk_read_seq_mbps: Option<f64>,
+    #[serde(default)]
+    pub disk_read_rnd_mbps: Option<f64>,
     pub compute_tflops: f64,
     pub handshake_verified: bool,
     pub native_rpc_ready: bool,
@@ -221,6 +225,45 @@ pub enum ExecutionTopology {
     ReplicaPool,
 }
 
+fn default_lora_scale() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoraAdapterConfig {
+    pub path: String,
+    #[serde(default = "default_lora_scale")]
+    pub scale: f32,
+}
+
+pub fn validate_lora_adapters_for_emission(adapters: &[LoraAdapterConfig]) -> Result<(), String> {
+    for adapter in adapters {
+        let path = adapter.path.trim();
+        if path.is_empty() {
+            return Err("LoRA adapter path must not be empty".to_string());
+        }
+        if !adapter.scale.is_finite() || adapter.scale <= 0.0 {
+            return Err(format!(
+                "LoRA adapter '{}' scale must be finite and greater than zero",
+                path
+            ));
+        }
+        if path.contains(',') {
+            return Err(format!(
+                "LoRA adapter path '{}' contains a comma, which llama.cpp cannot parse",
+                path
+            ));
+        }
+        if adapter.scale != 1.0 && path.contains(':') {
+            return Err(format!(
+                "Scaled LoRA path '{}' contains ':'; use scale 1.0 or a relative path without a drive letter",
+                path
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelLoadConfig {
@@ -253,6 +296,10 @@ pub struct ModelLoadConfig {
     pub speculative_mode: SpeculativeMode,
     #[serde(alias = "draftModelPath")]
     pub draft_model_path: Option<String>,
+    #[serde(default, alias = "draftSpecType")]
+    pub draft_spec_type: Option<String>,
+    #[serde(default, alias = "specNgramModNMatch")]
+    pub spec_ngram_mod_n_match: Option<u32>,
     #[serde(alias = "draftMaxTokens")]
     pub draft_max_tokens: u32,
     #[serde(rename = "enableFlashAttn", alias = "flashAttn")]
@@ -297,6 +344,8 @@ pub struct ModelLoadConfig {
     pub spec_stack_ngram_mod: bool,
     #[serde(default, alias = "specDraftPMin")]
     pub spec_draft_p_min: Option<f32>,
+    #[serde(default, alias = "loraAdapters")]
+    pub lora_adapters: Vec<LoraAdapterConfig>,
     #[serde(default, alias = "kvCacheQuantV")]
     pub kv_cache_quant_v: Option<String>,
 }
@@ -381,6 +430,8 @@ impl Default for ModelLoadConfig {
             gpu_assist: false,
             speculative_mode: SpeculativeMode::Off,
             draft_model_path: None,
+            draft_spec_type: None,
+            spec_ngram_mod_n_match: None,
             draft_max_tokens: 8,
             flash_attn: true,
             cont_batching: true,
@@ -403,6 +454,7 @@ impl Default for ModelLoadConfig {
             threads_batch: None,
             spec_stack_ngram_mod: false,
             spec_draft_p_min: None,
+            lora_adapters: Vec::new(),
             kv_cache_quant_v: None,
         }
     }
@@ -836,6 +888,8 @@ pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
         "-devd",
         "--spec-draft-device",
         "--model-draft",
+        "--lora",
+        "--lora-scaled",
         "--lookup-cache-static",
         "-no-kvu",
         "--no-kv-unified",
@@ -946,6 +1000,44 @@ fn ordered_worker_chain(
     chain
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuantCostClass {
+    KleidiAiAccelerated,
+    GenericNeon,
+}
+
+fn quant_cost_class(quant_label: &str) -> QuantCostClass {
+    let q = quant_label.to_ascii_uppercase();
+    if q.starts_with("Q4_0")
+        || q.starts_with("Q8_0")
+        || q.starts_with("F32")
+        || q.starts_with("F16")
+    {
+        QuantCostClass::KleidiAiAccelerated
+    } else {
+        // Includes Q4_K, Q2_0, IQ*, Q3_K, and TQ* until device measurements justify
+        // finer-grained costs. Do not infer i8mm/AVX2 support that is not in the DTO.
+        QuantCostClass::GenericNeon
+    }
+}
+
+fn base_node_eta(node: &LiveNodeInput, quant_label: &str) -> f64 {
+    if node.is_master && (node.vram_total_mb > 0.0 || node.local_gpus.iter().any(|g| g.is_discrete))
+    {
+        0.65
+    } else if node.os == NodeOs::Android {
+        if node.compute_tflops >= 1.0
+            && quant_cost_class(quant_label) == QuantCostClass::KleidiAiAccelerated
+        {
+            0.30
+        } else {
+            0.12
+        }
+    } else {
+        0.35
+    }
+}
+
 /// Effective bandwidth (GB/s) and fixed remote handoff RTT/transfer latency (ms) for a node stage.
 fn node_stage_params(
     node: &LiveNodeInput,
@@ -954,25 +1046,7 @@ fn node_stage_params(
     hidden_dim: f64,
     learned: Option<&crate::history::LearnedProfile>,
 ) -> (f64, f64) {
-    let eta_base = if node.is_master
-        && (node.vram_total_mb > 0.0 || node.local_gpus.iter().any(|g| g.is_discrete))
-    {
-        0.65
-    } else if node.os == NodeOs::Android {
-        let q = quant_label.to_ascii_uppercase();
-        let kleidiai_accel = q.starts_with("Q4_0")
-            || q.starts_with("Q8_0")
-            || q.starts_with("F32")
-            || q.starts_with("F16");
-        if node.compute_tflops >= 1.0 && kleidiai_accel {
-            0.30
-        } else {
-            // Generic NEON fallback for non-KleidiAI quants (Q2_0, IQ*, Q3_K, TQ*)
-            0.12
-        }
-    } else {
-        0.35
-    };
+    let eta_base = base_node_eta(node, quant_label);
     let ema_mult = learned
         .and_then(|l| l.node_efficiency.get(&node.node_id).copied())
         .unwrap_or(1.0)
@@ -1803,6 +1877,15 @@ pub fn compute_cluster_plan(
                 / 10.0;
         }
     }
+    // Disk estimates affect only lazy-streamed bytes, and only when every evaluated node has a
+    // sample. Mixed measured/unmeasured clusters retain the previous memory-bandwidth model.
+    let disk_streaming_available = lazy_engram_streamed
+        && card.lazy_engram_mb > 0.0
+        && evaluated.iter().all(|(node, _, _, _)| {
+            node.disk_read_rnd_mbps
+                .or(node.disk_read_seq_mbps)
+                .is_some_and(|mbps| mbps.is_finite() && mbps > 0.0)
+        });
     let estimate_pipeline = |allocs: &[PlannedNodeAllocation]| -> (f64, Vec<f64>) {
         let model_gb = if card.arch_mode == ModelArchMode::MoE && card.active_params_b > 0.0 {
             (card.active_params_b * 0.55).max(0.5)
@@ -1833,7 +1916,16 @@ pub fn compute_cluster_plan(
                 learned,
             );
             let compute_ms = ((model_gb + kv_gb) * f_i / eff_bw) * 1000.0;
-            let node_ms = (compute_ms + remote_ms).max(0.5);
+            let streaming_ms = if disk_streaming_available {
+                let disk_mbps = node
+                    .disk_read_rnd_mbps
+                    .or(node.disk_read_seq_mbps)
+                    .expect("disk availability checked for every evaluated node");
+                (card.lazy_engram_mb * f_i / disk_mbps.max(0.01)) * 1000.0
+            } else {
+                0.0
+            };
+            let node_ms = (compute_ms + remote_ms + streaming_ms).max(0.5);
             total_ms += node_ms;
             stage_tps[idx] = ((1000.0 / node_ms) * 100.0).round() / 100.0;
         }
@@ -2786,12 +2878,38 @@ pub fn compute_cluster_plan(
             cli_args.push(cfg.draft_max_tokens.clamp(1, 128).to_string());
         }
         SpeculativeMode::ExternalDraft => {
-            if let Some(ref draft) = cfg.draft_model_path {
+            if let Some(ref draft) = cfg
+                .draft_model_path
+                .as_ref()
+                .filter(|path| !path.trim().is_empty())
+            {
                 cli_args.push("--model-draft".to_string());
-                cli_args.push(draft.clone());
-                if cfg.spec_stack_ngram_mod {
-                    cli_args.push("--spec-type".to_string());
-                    cli_args.push("draft-simple,ngram-mod".to_string());
+                cli_args.push(draft.to_string());
+                let draft_type = resolve_draft_spec_type(
+                    cfg.draft_spec_type.as_deref(),
+                    Some(draft.as_str()),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Invalid draftSpecType; preserving llama.cpp auto-detection");
+                    DraftSpecType::ServerAuto
+                });
+                match (draft_type, cfg.spec_stack_ngram_mod) {
+                    (DraftSpecType::ServerAuto, false) => {}
+                    (DraftSpecType::ServerAuto, true) => {
+                        cli_args.push("--spec-type".to_string());
+                        cli_args.push("draft-simple,ngram-mod".to_string());
+                    }
+                    (draft_type, stack_ngram) => {
+                        let base = draft_type
+                            .as_llama_spec_type()
+                            .expect("explicit draft type has a llama.cpp spelling");
+                        cli_args.push("--spec-type".to_string());
+                        cli_args.push(if stack_ngram {
+                            format!("{},ngram-mod", base)
+                        } else {
+                            base.to_string()
+                        });
+                    }
                 }
                 cli_args.push("--spec-draft-n-max".to_string());
                 cli_args.push(cfg.draft_max_tokens.clamp(1, 32).to_string());
@@ -2810,6 +2928,31 @@ pub fn compute_cluster_plan(
                     cli_args.push("99".to_string());
                 }
             }
+        }
+    }
+    if !cfg.lora_adapters.is_empty() {
+        if let Err(error) = validate_lora_adapters_for_emission(&cfg.lora_adapters) {
+            tracing::warn!(%error, "Invalid LoRA adapter configuration; omitting LoRA flags");
+        } else {
+            for adapter in &cfg.lora_adapters {
+                let path = adapter.path.trim();
+                if adapter.scale == 1.0 {
+                    cli_args.push("--lora".to_string());
+                    cli_args.push(path.to_string());
+                } else {
+                    cli_args.push("--lora-scaled".to_string());
+                    cli_args.push(format!("{}:{}", path, adapter.scale));
+                }
+            }
+        }
+    }
+    if let Some(n_match) = cfg.spec_ngram_mod_n_match {
+        let ngram_mod_active = cli_args.windows(2).any(|args| {
+            args[0] == "--spec-type" && args[1].split(',').any(|spec_type| spec_type == "ngram-mod")
+        });
+        if ngram_mod_active {
+            cli_args.push("--spec-ngram-mod-n-match".to_string());
+            cli_args.push(n_match.clamp(1, 1024).to_string());
         }
     }
 
@@ -4550,6 +4693,102 @@ mod tests {
     }
 
     #[test]
+    fn disk_estimates_only_affect_fully_measured_lazy_streaming_plans() {
+        let card = sample_card(24, 100.0, ModelArchMode::Dense, None);
+        let master = master_node(32768.0, 8192.0);
+        let worker = android_worker("w1", 8192.0, LinkTransport::UsbC, 2.0, 32.0);
+        let cfg = ModelLoadConfig {
+            execution_topology: ExecutionTopology::ShardedRpcLayer,
+            ..Default::default()
+        };
+        let resident_baseline =
+            compute_cluster_plan(&card, &[master.clone(), worker.clone()], &cfg, None);
+        let mut measured_master = master.clone();
+        measured_master.disk_read_seq_mbps = Some(800.0);
+        measured_master.disk_read_rnd_mbps = Some(400.0);
+        let mut measured_worker = worker.clone();
+        measured_worker.disk_read_seq_mbps = Some(300.0);
+        measured_worker.disk_read_rnd_mbps = Some(150.0);
+        let resident_measured = compute_cluster_plan(
+            &card,
+            &[measured_master.clone(), measured_worker.clone()],
+            &cfg,
+            None,
+        );
+        assert_eq!(
+            resident_baseline.estimated_cluster_tok_per_sec,
+            resident_measured.estimated_cluster_tok_per_sec
+        );
+        assert_eq!(
+            resident_baseline
+                .nodes
+                .iter()
+                .map(|node| node.layer_count)
+                .collect::<Vec<_>>(),
+            resident_measured
+                .nodes
+                .iter()
+                .map(|node| node.layer_count)
+                .collect::<Vec<_>>()
+        );
+
+        let mut lazy_card = card.clone();
+        lazy_card.file_size_mb = 4096.0;
+        lazy_card.lazy_engram_mb = 2048.0;
+        lazy_card.lazy_engram_external = true;
+        let lazy_cfg = ModelLoadConfig {
+            lazy_mode: Some("on".to_string()),
+            ..cfg
+        };
+        let lazy_unknown = compute_cluster_plan(
+            &lazy_card,
+            &[master.clone(), worker.clone()],
+            &lazy_cfg,
+            None,
+        );
+        let lazy_measured = compute_cluster_plan(
+            &lazy_card,
+            &[measured_master.clone(), measured_worker.clone()],
+            &lazy_cfg,
+            None,
+        );
+        assert!(
+            lazy_measured.estimated_cluster_tok_per_sec
+                < lazy_unknown.estimated_cluster_tok_per_sec,
+            "measured streaming I/O must add cost only to lazy-engram stages"
+        );
+
+        let lazy_mixed =
+            compute_cluster_plan(&lazy_card, &[measured_master, worker], &lazy_cfg, None);
+        assert_eq!(
+            lazy_unknown.estimated_cluster_tok_per_sec, lazy_mixed.estimated_cluster_tok_per_sec,
+            "one unknown node must preserve the fallback for the whole plan"
+        );
+    }
+
+    #[test]
+    fn quant_cost_model_preserves_measured_defaults_and_unknown_fallbacks() {
+        let mut android = android_worker("android", 8192.0, LinkTransport::UsbC, 2.0, 32.0);
+        for quant in ["Q4_0", "Q8_0", "F16", "F32"] {
+            assert_eq!(quant_cost_class(quant), QuantCostClass::KleidiAiAccelerated);
+            assert_eq!(base_node_eta(&android, quant), 0.30);
+        }
+        for quant in ["Q4_K_M", "IQ4_XS", "IQ2_XXS", "Q2_0", "TQ1_0", "UNKNOWN"] {
+            assert_eq!(quant_cost_class(quant), QuantCostClass::GenericNeon);
+            assert_eq!(base_node_eta(&android, quant), 0.12);
+        }
+        android.compute_tflops = 0.5;
+        assert_eq!(base_node_eta(&android, "Q4_0"), 0.12);
+
+        let mut linux = android.clone();
+        linux.os = NodeOs::Linux;
+        assert_eq!(base_node_eta(&linux, "IQ4_XS"), 0.35);
+
+        let master = master_node(16384.0, 8192.0);
+        assert_eq!(base_node_eta(&master, "IQ4_XS"), 0.65);
+    }
+
+    #[test]
     fn speculative_modes_emit_valid_stock_llama_cpp_flags() {
         let card = sample_card(24, 100.0, ModelArchMode::Dense, None);
         let master = master_node(16384.0, 8192.0);
@@ -4582,6 +4821,12 @@ mod tests {
                     .any(|w| w[0] == "-sm" && (w[1] == "mtp" || w[1] == "ngram")),
                 "invalid -sm speculative flag emitted"
             );
+            if mode == SpeculativeMode::ExternalDraft {
+                assert!(
+                    !plan.cli_args.iter().any(|arg| arg == "--spec-type"),
+                    "ordinary auto drafts must preserve llama.cpp metadata detection"
+                );
+            }
         }
 
         // Distributed RPC auto-enables zero-VRAM ngram-mod RTT amortization and pins external drafts locally.
@@ -4597,10 +4842,16 @@ mod tests {
             draft_model_path: Some("tiny-draft.gguf".to_string()),
             spec_stack_ngram_mod: true,
             spec_draft_p_min: Some(0.65),
+            spec_ngram_mod_n_match: Some(0),
             ..Default::default()
         };
         ext_cfg.execution_topology = ExecutionTopology::ShardedRpcLayer;
-        let rpc_ext = compute_cluster_plan(&big_card, &[master_with_gpu, worker], &ext_cfg, None);
+        let rpc_ext = compute_cluster_plan(
+            &big_card,
+            &[master_with_gpu.clone(), worker.clone()],
+            &ext_cfg,
+            None,
+        );
         assert!(validate_stock_llama_cpp_flags(&rpc_ext.cli_args).is_ok());
         assert!(rpc_ext
             .cli_args
@@ -4608,6 +4859,108 @@ mod tests {
             .any(|w| w[0] == "--spec-type" && w[1] == "draft-simple,ngram-mod"));
         assert!(rpc_ext.cli_args.iter().any(|a| a == "-devd"));
         assert!(rpc_ext.cli_args.iter().any(|a| a == "-ngld"));
+        assert!(rpc_ext
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "--spec-ngram-mod-n-match" && w[1] == "1"));
+
+        let mut dflash_cfg = ext_cfg.clone();
+        dflash_cfg.draft_model_path =
+            Some("C:/models/dflash-Qwen4-35B-A3B-Q4_K_M.gguf".to_string());
+        dflash_cfg.spec_ngram_mod_n_match = Some(1025);
+        let dflash_plan = compute_cluster_plan(
+            &big_card,
+            &[master_with_gpu.clone(), worker.clone()],
+            &dflash_cfg,
+            None,
+        );
+        assert!(dflash_plan
+            .cli_args
+            .windows(2)
+            .any(|w| { w[0] == "--spec-type" && w[1] == "draft-dflash,ngram-mod" }));
+        assert_eq!(
+            dflash_plan
+                .cli_args
+                .iter()
+                .filter(|arg| *arg == "--spec-ngram-mod-n-match")
+                .count(),
+            1
+        );
+        assert!(dflash_plan
+            .cli_args
+            .windows(2)
+            .any(|w| w[0] == "--spec-ngram-mod-n-match" && w[1] == "1024"));
+        assert!(validate_stock_llama_cpp_flags(&dflash_plan.cli_args).is_ok());
+
+        let no_ngram_cfg = ModelLoadConfig {
+            spec_ngram_mod_n_match: Some(16),
+            ..Default::default()
+        };
+        let no_ngram_plan = compute_cluster_plan(&card, &[master], &no_ngram_cfg, None);
+        assert!(!no_ngram_plan
+            .cli_args
+            .iter()
+            .any(|arg| arg == "--spec-ngram-mod-n-match"));
+    }
+
+    #[test]
+    fn lora_adapters_emit_valid_flags_and_reject_unparseable_paths() {
+        let card = sample_card(24, 100.0, ModelArchMode::Dense, None);
+        let master = master_node(16384.0, 8192.0);
+        let cfg = ModelLoadConfig {
+            lora_adapters: vec![
+                LoraAdapterConfig {
+                    path: "C:/models/first.gguf".to_string(),
+                    scale: 1.0,
+                },
+                LoraAdapterConfig {
+                    path: "models/second.gguf".to_string(),
+                    scale: 1.0,
+                },
+                LoraAdapterConfig {
+                    path: "models/scaled.gguf".to_string(),
+                    scale: 0.5,
+                },
+            ],
+            ..Default::default()
+        };
+        let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+        let lora_paths: Vec<&str> = plan
+            .cli_args
+            .windows(2)
+            .filter(|args| args[0] == "--lora")
+            .map(|args| args[1].as_str())
+            .collect();
+        assert_eq!(
+            lora_paths,
+            vec!["C:/models/first.gguf", "models/second.gguf"]
+        );
+        assert!(plan
+            .cli_args
+            .windows(2)
+            .any(|args| args[0] == "--lora-scaled" && args[1] == "models/scaled.gguf:0.5"));
+        assert!(validate_stock_llama_cpp_flags(&plan.cli_args).is_ok());
+
+        for invalid in [
+            LoraAdapterConfig {
+                path: "C:/models/scaled.gguf".to_string(),
+                scale: 0.5,
+            },
+            LoraAdapterConfig {
+                path: "models/a,b.gguf".to_string(),
+                scale: 1.0,
+            },
+            LoraAdapterConfig {
+                path: "models/zero.gguf".to_string(),
+                scale: 0.0,
+            },
+            LoraAdapterConfig {
+                path: " ".to_string(),
+                scale: 1.0,
+            },
+        ] {
+            assert!(validate_lora_adapters_for_emission(&[invalid]).is_err());
+        }
     }
 
     #[test]

@@ -2,10 +2,14 @@ use crate::dto::*;
 use crate::gguf::{inspect_gguf_file, GgufModelCard};
 use crate::history::{self};
 use crate::planner::{
-    self, compute_cluster_plan, validate_model_node_compatibility, LiveNodeInput, ModelLoadConfig,
+    self, compute_cluster_plan, validate_lora_adapters_for_emission,
+    validate_model_node_compatibility, LiveNodeInput, ModelLoadConfig,
 };
 use crate::routes::cluster::{is_worker_load_ready, query_worker_control_status};
-use crate::speculative::{validate_draft_vocab, SpeculativeMode};
+use crate::speculative::{
+    resolve_draft_spec_type, validate_draft_spec_compatibility, validate_draft_vocab,
+    SpeculativeMode,
+};
 use crate::state::*;
 use axum::{
     extract::{Path, Query, State},
@@ -387,6 +391,41 @@ pub async fn inspect_gguf_async(
         .map_err(|e| format!("GGUF inspect task failed: {}", e))?
 }
 
+async fn validate_load_config_for_card(
+    card: &GgufModelCard,
+    cfg: &ModelLoadConfig,
+) -> Result<(), String> {
+    let draft_type = resolve_draft_spec_type(
+        cfg.draft_spec_type.as_deref(),
+        cfg.draft_model_path.as_deref(),
+    )?;
+    if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
+        if let Some(draft_path) = cfg
+            .draft_model_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+        {
+            let draft_card =
+                inspect_gguf_async(PathBuf::from(draft_path), 4096, "q8_0".to_string())
+                    .await
+                    .map_err(|error| format!("Draft GGUF inspect failed: {}", error))?;
+            let check = validate_draft_vocab(card, &draft_card);
+            if !check.compatible {
+                return Err(check.reason);
+            }
+            validate_draft_spec_compatibility(draft_type, &draft_card.architecture)?;
+        }
+    }
+    validate_lora_adapters_for_emission(&cfg.lora_adapters)?;
+    for adapter in &cfg.lora_adapters {
+        let path = adapter.path.trim();
+        if !PathBuf::from(path).is_file() {
+            return Err(format!("LoRA adapter is not an existing file: {}", path));
+        }
+    }
+    Ok(())
+}
+
 pub async fn perform_reload(
     state: AppState,
     req: ReloadModelRequest,
@@ -433,30 +472,6 @@ pub async fn perform_reload(
     };
     report_reload_progress(&state, None, "inspecting", 15, "GGUF header inspected").await;
 
-    if cfg.speculative_mode == SpeculativeMode::ExternalDraft {
-        if let Some(ref draft_path) = cfg.draft_model_path {
-            match inspect_gguf_async(PathBuf::from(draft_path), 4096, "q8_0".to_string()).await {
-                Ok(draft_card) => {
-                    let check = validate_draft_vocab(&card, &draft_card);
-                    if !check.compatible {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({ "ok": false, "error": check.reason })),
-                        );
-                    }
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(
-                            serde_json::json!({ "ok": false, "error": format!("Draft GGUF inspect failed: {}", e) }),
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
     let enforce_fit = req.enforce_fit.unwrap_or(false);
     execute_transactional_reload(state, card, cfg, enforce_fit).await
 }
@@ -487,7 +502,27 @@ pub async fn execute_transactional_reload(
     cfg: ModelLoadConfig,
     enforce_fit: bool,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let nodes = collect_nodes(&state).await;
+    if let Err(error) = validate_load_config_for_card(&card, &cfg).await {
+        report_reload_progress(&state, None, "error", 100, &error).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        );
+    }
+    if let Some(directory) = PathBuf::from(&card.path).parent() {
+        crate::hardware::schedule_disk_read_probe(directory);
+    }
+    let mut nodes = collect_nodes(&state).await;
+    // collect_nodes reads the previously active card. Use the reload target's filesystem instead;
+    // a pending first probe yields None and preserves the pre-disk-cost fallback for this reload.
+    let disk_read_estimate = PathBuf::from(&card.path)
+        .parent()
+        .map(crate::hardware::cached_disk_read_estimate)
+        .unwrap_or_default();
+    if let Some(master) = nodes.iter_mut().find(|node| node.is_master) {
+        master.disk_read_seq_mbps = disk_read_estimate.sequential_mbps;
+        master.disk_read_rnd_mbps = disk_read_estimate.random_mbps;
+    }
     let learned = lookup_learned_profile(&state, &card, &nodes, &cfg).await;
 
     let mut plan = compute_cluster_plan(&card, &nodes, &cfg, learned.as_ref());
@@ -1055,6 +1090,96 @@ pub async fn models_list_handler(State(state): State<AppState>) -> impl IntoResp
     Json(serde_json::json!({ "models": models, "activeId": active_id }))
 }
 
+fn is_secondary_split_gguf_shard(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") || lower.len() < 18 {
+        return false;
+    }
+    let stem = &lower[..lower.len() - 5];
+    let Some(of_pos) = stem.rfind("-of-") else {
+        return false;
+    };
+    let total_str = &stem[of_pos + 4..];
+    if of_pos < 6 || stem.as_bytes()[of_pos - 6] != b'-' {
+        return false;
+    }
+    let idx_str = &stem[of_pos - 5..of_pos];
+    if !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(idx) = idx_str.parse::<u32>() else {
+        return false;
+    };
+    let Ok(total) = total_str.parse::<u32>() else {
+        return false;
+    };
+    total > 1 && idx > 1
+}
+
+fn collect_local_gguf_paths(
+    root: &std::path::Path,
+    max_depth: usize,
+    max_files: usize,
+) -> Vec<PathBuf> {
+    const SKIP_DIRS: &[&str] = &[
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "engram",
+        "__pycache__",
+    ];
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(512) {
+            let file = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < max_depth {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                        stack.push((file, depth + 1));
+                    }
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let is_gguf = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false);
+            if !is_gguf {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let lower = fname.to_ascii_lowercase();
+            if lower.contains("mmproj")
+                || lower.starts_with("ggml-vocab-")
+                || is_secondary_split_gguf_shard(&lower)
+            {
+                continue;
+            }
+            found.push(file);
+            if found.len() >= max_files {
+                return found;
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 pub async fn local_models_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -1076,15 +1201,9 @@ pub async fn local_models_handler(
     let scanned = tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&scan_dir);
         let mut cards = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&path) {
-            for entry in entries.flatten().take(256) {
-                let file = entry.path();
-                if file.extension().and_then(|e| e.to_str()) != Some("gguf") {
-                    continue;
-                }
-                if let Ok(card) = inspect_gguf_file(&file, ctx, &kvq) {
-                    cards.push(card);
-                }
+        for file in collect_local_gguf_paths(&path, 4, 256) {
+            if let Ok(card) = inspect_gguf_file(&file, ctx, &kvq) {
+                cards.push(card);
             }
         }
         cards
@@ -2025,5 +2144,42 @@ mod replica_blob_tests {
         assert_eq!(&body[..], &raw[5..=15]);
 
         let _ = std::fs::remove_file(&model_file);
+    }
+
+    #[test]
+    fn collect_local_gguf_paths_finds_nested_and_skips_secondary_shards() {
+        let base = std::env::temp_dir().join(format!(
+            "silica-local-scan-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = base.join("Org").join("Qwen4-GGUF");
+        let engram_dir = nested.join("engram");
+        std::fs::create_dir_all(&engram_dir).unwrap();
+        let top_model = base.join("top.gguf");
+        let nested_split_1 = nested.join("Model-00001-of-00002.gguf");
+        let nested_split_2 = nested.join("Model-00002-of-00002.gguf");
+        let mmproj = nested.join("mmproj-f16.gguf");
+        let engram_blob = engram_dir.join("engram-ple.gguf");
+        for f in [
+            &top_model,
+            &nested_split_1,
+            &nested_split_2,
+            &mmproj,
+            &engram_blob,
+        ] {
+            std::fs::write(f, b"GGUF").unwrap();
+        }
+
+        let found = collect_local_gguf_paths(&base, 4, 64);
+        assert!(found.contains(&top_model));
+        assert!(found.contains(&nested_split_1));
+        assert!(!found.contains(&nested_split_2));
+        assert!(!found.contains(&mmproj));
+        assert!(!found.contains(&engram_blob));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

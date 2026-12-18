@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -361,6 +362,140 @@ pub fn measure_host_mem_bw_gbps() -> f64 {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskReadEstimate {
+    pub sequential_mbps: Option<f64>,
+    pub random_mbps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DiskProbeState {
+    Pending,
+    Ready(DiskReadEstimate),
+}
+
+static DISK_READ_PROBES: OnceLock<Mutex<HashMap<PathBuf, DiskProbeState>>> = OnceLock::new();
+
+fn disk_read_probe_cache() -> &'static Mutex<HashMap<PathBuf, DiskProbeState>> {
+    DISK_READ_PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sanitize_disk_mbps(value: f64) -> Option<f64> {
+    if value.is_finite() && value > 0.0 && value <= 1_000_000.0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Starts a one-shot best-effort warm-cache read estimate without blocking planning.
+/// Results describe this directory's filesystem; they are not cold-storage guarantees.
+pub fn schedule_disk_read_probe(directory: &Path) {
+    let key = directory.to_path_buf();
+    {
+        let mut cache = disk_read_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.contains_key(&key) {
+            return;
+        }
+        cache.insert(key.clone(), DiskProbeState::Pending);
+    }
+    std::thread::spawn(move || {
+        let estimate = measure_disk_read_estimate(&key);
+        let mut cache = disk_read_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(key, DiskProbeState::Ready(estimate));
+    });
+}
+
+pub fn cached_disk_read_estimate(directory: &Path) -> DiskReadEstimate {
+    let cache = disk_read_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match cache.get(directory) {
+        Some(DiskProbeState::Ready(estimate)) => *estimate,
+        _ => DiskReadEstimate::default(),
+    }
+}
+
+fn measure_disk_read_estimate(directory: &Path) -> DiskReadEstimate {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    const PROBE_BYTES: usize = 16 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    const RANDOM_CHUNK_BYTES: usize = 16 * 1024;
+    const RANDOM_READS: usize = 1024;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = directory.join(format!(
+        ".silica-disk-read-{}-{}.tmp",
+        std::process::id(),
+        unique
+    ));
+    let result = (|| -> Option<DiskReadEstimate> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let chunk = vec![0x5au8; CHUNK_BYTES];
+        for _ in 0..(PROBE_BYTES / CHUNK_BYTES) {
+            file.write_all(&chunk).ok()?;
+        }
+        file.flush().ok()?;
+        file.sync_all().ok()?;
+        drop(file);
+
+        let mut sequential = std::fs::File::open(&path).ok()?;
+        let mut buffer = vec![0u8; CHUNK_BYTES];
+        let mut total = 0usize;
+        let started = Instant::now();
+        loop {
+            let count = sequential.read(&mut buffer).ok()?;
+            if count == 0 {
+                break;
+            }
+            total += count;
+            std::hint::black_box(buffer[0]);
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        if total != PROBE_BYTES || seconds <= 0.0 {
+            return None;
+        }
+        let sequential_mbps = total as f64 / (1024.0 * 1024.0) / seconds;
+
+        let mut random = std::fs::File::open(&path).ok()?;
+        let mut random_chunk = vec![0u8; RANDOM_CHUNK_BYTES];
+        let mut random_state = 0x4d595df4d0f33173u64;
+        let started = Instant::now();
+        for _ in 0..RANDOM_READS {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            let offset = random_state % (PROBE_BYTES - RANDOM_CHUNK_BYTES) as u64;
+            random.seek(SeekFrom::Start(offset)).ok()?;
+            random.read_exact(&mut random_chunk).ok()?;
+            std::hint::black_box(random_chunk[0]);
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        if seconds <= 0.0 {
+            return None;
+        }
+        let random_mbps = (RANDOM_READS * RANDOM_CHUNK_BYTES) as f64 / (1024.0 * 1024.0) / seconds;
+        Some(DiskReadEstimate {
+            sequential_mbps: sanitize_disk_mbps(sequential_mbps),
+            random_mbps: sanitize_disk_mbps(random_mbps),
+        })
+    })();
+    let _ = std::fs::remove_file(&path);
+    result.unwrap_or_default()
+}
+
 /// Runs a deterministic FP32 multiply-add kernel scaled across active performance cores
 /// to calibrate sustained host CPU compute throughput (TFLOPS + 1..100 score).
 pub fn calibrate_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
@@ -531,6 +666,29 @@ mod tests {
         let (tot, free) = parse_df_kp_output(sample);
         assert!((tot - 953_880.046875).abs() < 1e-2);
         assert!((free - 544_280.046875).abs() < 1e-2);
+    }
+
+    #[test]
+    fn disk_read_probe_returns_bounded_estimates_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "silica-disk-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let estimate = measure_disk_read_estimate(&dir);
+        assert!(estimate.sequential_mbps.is_some_and(|v| v > 0.0));
+        assert!(estimate.random_mbps.is_some_and(|v| v > 0.0));
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".silica-disk-read-")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

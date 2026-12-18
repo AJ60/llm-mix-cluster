@@ -66,6 +66,8 @@ export const ALLOWED_STOCK_LLAMA_CPP_FLAGS = new Set([
   '-devd',
   '--spec-draft-device',
   '--model-draft',
+  '--lora',
+  '--lora-scaled',
   '--lookup-cache-static',
   '-no-kvu',
   '--no-kv-unified',
@@ -258,7 +260,10 @@ export function createDefaultBackendTuningConfig(
     manualTensorSplit: '',
     speculativeMode: model.hasNativeMtp ? 'native_mtp' : 'off',
     draftModelPath: '',
+    draftSpecType: 'auto',
+    specNgramModNMatch: null,
     draftMaxTokens: model.hasNativeMtp ? 3 : 8,
+    loraAdapters: [],
     lazyMode: model.lazyEngramMb && model.lazyEngramMb > 0 ? 'on' : undefined,
     moeCacheMib: null,
     moeCacheCpuShare: null,
@@ -438,14 +443,46 @@ export function buildTunedOsBackendProfile(
     cliFlags.push('--spec-type ngram-mod');
     cliFlags.push(`--spec-ngram-mod-n-max ${config.draftMaxTokens ?? 8}`);
   } else if (config.speculativeMode === 'external_draft' && config.draftModelPath?.trim()) {
-    cliFlags.push(`--model-draft "${config.draftModelPath.trim()}"`);
-    if (config.specStackNgramMod) {
+    const draftPath = config.draftModelPath.trim();
+    cliFlags.push(`--model-draft "${draftPath}"`);
+    const draftName = draftPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+    const requestedType = config.draftSpecType ?? 'auto';
+    const resolvedType = requestedType === 'auto'
+      ? draftName.includes('dflash') ? 'draft-dflash' : null
+      : requestedType;
+    if (resolvedType) {
+      cliFlags.push(`--spec-type ${resolvedType}${config.specStackNgramMod ? ',ngram-mod' : ''}`);
+    } else if (config.specStackNgramMod) {
       cliFlags.push('--spec-type draft-simple,ngram-mod');
     }
     cliFlags.push(`--spec-draft-n-max ${config.draftMaxTokens ?? 8}`);
   } else if (workerRpcAddrs.length > 0 && config.contextLength >= 8192 && config.executionTopology !== 'replica_pool') {
     cliFlags.push('--spec-type ngram-mod');
     cliFlags.push(`--spec-ngram-mod-n-max ${Math.min(16, Math.max(4, config.draftMaxTokens ?? 8))}`);
+  }
+  const ngramModActive = cliFlags.some(
+    (flag) => flag.startsWith('--spec-type ') && flag.slice('--spec-type '.length).split(',').includes('ngram-mod')
+  );
+  if (ngramModActive && config.specNgramModNMatch != null) {
+    const nMatch = Math.min(1024, Math.max(1, Math.trunc(config.specNgramModNMatch)));
+    cliFlags.push(`--spec-ngram-mod-n-match ${nMatch}`);
+  }
+  const loraAdapters = config.loraAdapters ?? [];
+  const loraAdaptersValid = loraAdapters.every((adapter) => {
+    const path = adapter.path.trim();
+    const scale = adapter.scale ?? 1;
+    return path.length > 0
+      && !path.includes(',')
+      && Number.isFinite(scale)
+      && scale > 0
+      && (scale === 1 || !path.includes(':'));
+  });
+  if (loraAdaptersValid) {
+    for (const adapter of loraAdapters) {
+      const path = adapter.path.trim();
+      const scale = adapter.scale ?? 1;
+      cliFlags.push(scale === 1 ? `--lora "${path}"` : `--lora-scaled "${path}:${scale}"`);
+    }
   }
 
   const envVars: Array<{ key: string; value: string; reason: string }> = isWindows

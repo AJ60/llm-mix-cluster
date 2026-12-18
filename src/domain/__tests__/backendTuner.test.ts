@@ -123,4 +123,62 @@ describe('backendTuner', () => {
     assert.ok(profile.cliFlags.includes('-t 4'));
     assert.ok(profile.cliFlags.includes('--threads-batch 7'));
   });
+
+  it('preserves draft auto-detection and emits DFlash with stacked ngram controls', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const config = {
+      ...createDefaultBackendTuningConfig(denseModel),
+      speculativeMode: 'external_draft' as const,
+      draftModelPath: 'tiny-draft.gguf',
+      specNgramModNMatch: 16,
+    };
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
+    const plan = planStarCluster(nodes, denseModel, undefined, config);
+    const autoProfile = buildTunedOsBackendProfile('windows', denseModel, plan, config);
+    assert.ok(!autoProfile.cliFlags.some((flag) => flag.startsWith('--spec-type')));
+    assert.ok(!autoProfile.cliFlags.some((flag) => flag.startsWith('--spec-ngram-mod-n-match')));
+
+    const stackedConfig = {
+      ...config,
+      specStackNgramMod: true,
+      specNgramModNMatch: 0,
+    };
+    const stackedProfile = buildTunedOsBackendProfile('windows', denseModel, plan, stackedConfig);
+    assert.ok(stackedProfile.cliFlags.includes('--spec-type draft-simple,ngram-mod'));
+    assert.ok(stackedProfile.cliFlags.includes('--spec-ngram-mod-n-match 1'));
+
+    const dflashProfile = buildTunedOsBackendProfile('windows', denseModel, plan, {
+      ...stackedConfig,
+      draftModelPath: 'C:/models/dflash-Qwen4-35B-A3B-Q4_K_M.gguf',
+      specNgramModNMatch: 1025,
+    });
+    assert.ok(dflashProfile.cliFlags.includes('--spec-type draft-dflash,ngram-mod'));
+    assert.ok(dflashProfile.cliFlags.includes('--spec-ngram-mod-n-match 1024'));
+    assert.equal(validateStockLlamaFlags(dflashProfile.cliFlags).ok, true);
+  });
+
+  it('emits independent LoRA flags and omits unparseable scaled paths', async () => {
+    const telemetry = await createInitialTelemetryState(false);
+    const config = {
+      ...createDefaultBackendTuningConfig(denseModel),
+      loraAdapters: [
+        { path: 'C:/models/first.gguf', scale: 1 },
+        { path: 'models/second.gguf', scale: 1 },
+        { path: 'models/scaled.gguf', scale: 0.5 },
+      ],
+    };
+    const nodes = buildStarClusterNodes(telemetry, 'VIRTUAL_4NODE', 0, config);
+    const plan = planStarCluster(nodes, denseModel, undefined, config);
+    const profile = buildTunedOsBackendProfile('windows', denseModel, plan, config);
+    assert.ok(profile.cliFlags.includes('--lora "C:/models/first.gguf"'));
+    assert.ok(profile.cliFlags.includes('--lora "models/second.gguf"'));
+    assert.ok(profile.cliFlags.includes('--lora-scaled "models/scaled.gguf:0.5"'));
+    assert.equal(validateStockLlamaFlags(profile.cliFlags).ok, true);
+
+    const invalidProfile = buildTunedOsBackendProfile('windows', denseModel, plan, {
+      ...config,
+      loraAdapters: [{ path: 'C:/models/scaled.gguf', scale: 0.5 }],
+    });
+    assert.ok(!invalidProfile.cliFlags.some((flag) => flag.startsWith('--lora')));
+  });
 });
