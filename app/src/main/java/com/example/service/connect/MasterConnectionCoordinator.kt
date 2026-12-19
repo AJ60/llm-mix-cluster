@@ -132,11 +132,12 @@ class MasterConnectionCoordinator(
 
     /**
      * Called when a data-plane call gets a 401/403 — the master now rejects the stored
-     * bearer token. Invalidate the cached endpoint (so the next connect re-probes fresh)
-     * and surface [PairingRequirement.TOKEN_REQUIRED] instead of a vague "unreachable".
-     * No-op unless currently Connected or Degraded.
+     * bearer token. Invalidate the cached endpoint (so the next connect re-probes fresh),
+     * stop any shared worker so the phone stops advertising itself to a master it is no
+     * longer paired with, and surface [PairingRequirement.TOKEN_REQUIRED] instead of a
+     * vague "unreachable". No-op unless currently Connected or Degraded.
      */
-    fun noteAuthRejected() {
+    suspend fun noteAuthRejected() = mutex.withLock {
         resolver.invalidate()
         val current = _state.value
         val session: MasterSession? = when (current) {
@@ -150,6 +151,7 @@ class MasterConnectionCoordinator(
             else -> null
         }
         if (session != null) {
+            stopActiveWorker("master token rejected")
             _state.value = MasterConnectionState.PairingRequired(
                 candidate = candidate ?: explicitCandidate(session.masterHostPort),
                 requirement = PairingRequirement.TOKEN_REQUIRED,

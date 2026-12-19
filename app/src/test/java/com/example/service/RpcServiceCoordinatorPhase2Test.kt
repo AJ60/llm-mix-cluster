@@ -1,5 +1,8 @@
 package com.example.service
 
+import android.content.Context
+import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
 import com.example.service.connect.ConnectFailure
 import com.example.service.connect.MasterCandidate
 import com.example.service.connect.MasterCandidateSource
@@ -151,6 +154,29 @@ class RpcServiceCoordinatorPhase2Test {
             )
         )
         assertEquals(before, RpcService.telemetry.value.pairedMasterAddress)
+    }
+
+    @Test
+    fun `null sticky intent and unknown action do not start the worker pipeline`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val service = Robolectric.buildService(RpcService::class.java).create().get()
+        val stopIntent = Intent(context, RpcService::class.java).apply {
+            action = RpcService.ACTION_STOP_FREE_RAM
+        }
+        service.onStartCommand(stopIntent, 0, 1)
+        assertEquals(WorkerRunState.STOPPED, RpcService.telemetry.value.workerState)
+
+        // Sticky service restart (null intent) must not silently start sharing.
+        val nullResult = service.onStartCommand(null, 0, 2)
+        assertEquals(android.app.Service.START_NOT_STICKY, nullResult)
+        assertEquals(WorkerRunState.STOPPED, RpcService.telemetry.value.workerState)
+
+        val unknownIntent = Intent(context, RpcService::class.java).apply {
+            action = "com.example.service.action.UNRECOGNIZED"
+        }
+        val unknownResult = service.onStartCommand(unknownIntent, 0, 3)
+        assertEquals(android.app.Service.START_NOT_STICKY, unknownResult)
+        assertEquals(WorkerRunState.STOPPED, RpcService.telemetry.value.workerState)
     }
 
     @Test

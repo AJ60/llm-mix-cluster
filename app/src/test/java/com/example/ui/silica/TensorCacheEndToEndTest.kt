@@ -64,6 +64,9 @@ class TensorCacheEndToEndTest {
 
     @Before
     fun setUp() {
+        // These CUJs cover the legacy 3-tab shell (retained behind -PsilicaNewUi=false);
+        // force it via the Phase 6 test seam so the flag flip does not orphan them.
+        forceLegacyUiForTest = true
         app = ApplicationProvider.getApplicationContext()
         context = app
         TensorCacheManager.updateRuntimePolicyConfig(EvictionPolicyConfig(enabled = false))
@@ -98,6 +101,7 @@ class TensorCacheEndToEndTest {
 
     @After
     fun tearDown() {
+        forceLegacyUiForTest = false
         if (::viewModel.isInitialized) {
             viewModel.clearForTest()
         }

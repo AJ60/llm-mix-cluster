@@ -7,6 +7,10 @@ import com.example.data.MasterHealthResult
 import com.example.data.SilicaEngineConfig
 import com.example.service.DeviceTelemetryState
 import com.example.service.TensorCacheStats
+import com.example.service.connect.ConnectFailure
+import com.example.service.connect.MasterConnectionState
+import com.example.service.connect.MasterLinkKind
+import com.example.service.connect.PairingRequirement
 
 enum class SilicaTab(val route: String) {
     COMMAND("silica_command"),
@@ -14,10 +18,76 @@ enum class SilicaTab(val route: String) {
     CHAT("silica_chat")
 }
 
+/**
+ * UI-friendly projection of [MasterConnectionState] for the new connection-driven
+ * shell (Phase 5). Derived in the ViewModel so screens render intent — a master card,
+ * a pairing CTA, a degraded/reconnect prompt — instead of raw state-machine internals.
+ * Pure and unit-testable; carries no Android types.
+ */
+sealed interface ConnectionUiState {
+    /** No master resolved yet; [searching] distinguishes idle from an active scan. */
+    data class Idle(val searching: Boolean) : ConnectionUiState
+
+    /** A master is reachable and authorized for chat. */
+    data class Connected(
+        val masterHostPort: String,
+        val linkKind: MasterLinkKind,
+        val sharing: Boolean,
+        val verified: Boolean,
+    ) : ConnectionUiState
+
+    /** Master reachable but needs a bearer token or a secure secret before sharing. */
+    data class PairingRequired(
+        val masterHostPort: String,
+        val requirement: PairingRequirement,
+    ) : ConnectionUiState
+
+    /** Chat is fine but the worker runtime is down and reconnecting/exhausted (Phase 3). */
+    data class Degraded(
+        val masterHostPort: String,
+        val reason: String,
+    ) : ConnectionUiState
+
+    /** A connect attempt failed terminally. */
+    data class Failed(val message: String) : ConnectionUiState
+}
+
+/** Maps the coordinator state to its UI projection. Exhaustive over [MasterConnectionState]. */
+fun connectionUiStateFrom(state: MasterConnectionState): ConnectionUiState = when (state) {
+    MasterConnectionState.Idle -> ConnectionUiState.Idle(searching = false)
+    is MasterConnectionState.Searching -> ConnectionUiState.Idle(searching = true)
+    is MasterConnectionState.Connecting -> ConnectionUiState.Idle(searching = true)
+    is MasterConnectionState.Connected -> ConnectionUiState.Connected(
+        masterHostPort = state.session.masterHostPort,
+        linkKind = state.session.linkKind,
+        sharing = state.sharing,
+        verified = state.verified,
+    )
+    is MasterConnectionState.PairingRequired -> ConnectionUiState.PairingRequired(
+        masterHostPort = state.candidate.hostPort,
+        requirement = state.requirement,
+    )
+    is MasterConnectionState.Degraded -> ConnectionUiState.Degraded(
+        masterHostPort = state.session.masterHostPort,
+        reason = state.reason,
+    )
+    is MasterConnectionState.Failed -> ConnectionUiState.Failed(describeConnectFailure(state.failure))
+}
+
+private fun describeConnectFailure(failure: ConnectFailure): String = when (failure) {
+    ConnectFailure.NoMasterFound -> "No master found"
+    is ConnectFailure.Unreachable -> "Master unreachable at ${failure.hostPort}"
+    ConnectFailure.InvalidQr -> "Invalid QR code"
+    is ConnectFailure.PairingRejected -> "Pairing rejected (${failure.httpStatus})"
+    is ConnectFailure.WorkerVerifyFailed -> "Worker verification failed"
+    is ConnectFailure.Unexpected -> failure.message
+}
+
 enum class TerminalLogFilter(val label: String) {
     ALL("All"),
     NETWORK("Net"),
-    GUARD("Guard")
+    GUARD("Guard"),
+    RPC("RPC")
 }
 
 data class GgufModelPreset(

@@ -6,6 +6,8 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import com.example.ui.silica.forceLegacyUiForTest
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,14 +17,27 @@ import org.robolectric.annotation.Config
 /**
  * Real MainActivity launch and cross-tab navigation smoke test verifying that
  * SilicaClusterTheme, Room, DataStore, ViewModel wiring, and Cluster Tensor Cache Dashboard
- * initialize and respond end-to-end without crashes.
+ * initialize and respond end-to-end without crashes. Exercises the legacy 3-tab shell
+ * (retained behind `-PsilicaNewUi=false`), forced via the test seam.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class MainActivityEndToEndTest {
 
+    init {
+        // The compose rule creates the activity (and its ViewModel, which computes
+        // the useNewUi initial value) before @Before methods run, so force the legacy
+        // shell at instance-creation time instead.
+        forceLegacyUiForTest = true
+    }
+
     @get:Rule
     val activityRule = createAndroidComposeRule<MainActivity>()
+
+    @After
+    fun resetShellForcing() {
+        forceLegacyUiForTest = false
+    }
 
     @Test
     fun mainActivityLaunchesAndNavigatesAcrossCommandClusterAndChatTabs() {

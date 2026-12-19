@@ -23,9 +23,14 @@ android {
     val silicaWithVulkan = (project.findProperty("silicaWithVulkan") as String?)?.toBoolean() ?: false
     val silicaWithOpenCL = (project.findProperty("silicaWithOpenCL") as String?)?.toBoolean() ?: false
     val silicaWithGgml = (project.findProperty("silicaWithGgml") as String?)?.toBoolean() ?: true
+    // New connection-driven UI shell. Shipped default since Phase 6; the legacy
+    // tab UI is retained behind this flag for one rollback cycle
+    // (-PsilicaNewUi=false). Debug builds can also override at runtime.
+    val silicaNewUi = (project.findProperty("silicaNewUi") as String?)?.toBoolean() ?: true
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
     buildConfigField("boolean", "SILICA_OPENCL_RPC", silicaWithOpenCL.toString())
+    buildConfigField("boolean", "SILICA_NEW_UI", silicaNewUi.toString())
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

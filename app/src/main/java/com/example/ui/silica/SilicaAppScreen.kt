@@ -73,6 +73,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.service.WorkerRunState
 import com.example.ui.components.CameraQrScannerDialog
+import com.example.ui.silica.newui.SilicaNewUiShell
 import com.example.ui.theme.SilicaObsidianGlow
 
 @Composable
@@ -80,6 +81,7 @@ fun SilicaAppScreen(
     viewModel: SilicaViewModel
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val useNewUi by viewModel.useNewUi.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -136,6 +138,9 @@ fun SilicaAppScreen(
                 )
             }
     ) {
+        if (useNewUi) {
+            SilicaNewUiShell(viewModel = viewModel)
+        } else {
         val useRail = maxWidth >= 600.dp
 
         if (useRail) {
@@ -245,6 +250,7 @@ fun SilicaAppScreen(
                     SilicaTabBody(uiState = uiState, viewModel = viewModel)
                 }
             }
+        }
         }
     }
 
@@ -446,44 +452,62 @@ private fun SilicaTabBody(
                 onRunDiagnostics = viewModel::runDiagnostics,
                 onDismissOnboarding = viewModel::dismissOnboarding
             )
-            SilicaTab.CLUSTER -> SilicaClusterScreen(
-                uiState = uiState,
-                onAutoDetect = viewModel::autoDetectCluster,
-                onOpenQrScan = { viewModel.openQrDialog(0) },
-                onOpenQrShare = { viewModel.openQrDialog(1) },
-                onOpenAddPeer = viewModel::openAddPeerDialog,
-                onRefreshCluster = { viewModel.syncWithMaster() },
-                onRemoveManualPeer = viewModel::removeManualPeer,
-                onToggleTensorCache = viewModel::toggleTensorCache,
-                onSetTensorCacheCapMb = viewModel::setTensorCacheCapMb,
-                onToggleTensorCacheAutoEvict = viewModel::setTensorCacheAutoEvict,
-                onToggleTensorCacheLowFlashAutoEvict = viewModel::setTensorCacheLowFlashAutoEvict,
-                onSetTensorCacheLowFlashThresholdMb = viewModel::setTensorCacheLowFlashThresholdMb,
-                onToggleTensorCacheMaxAgeAutoEvict = viewModel::setTensorCacheMaxAgeAutoEvict,
-                onSetTensorCacheMaxAgeHours = viewModel::setTensorCacheMaxAgeHours,
-                onTogglePinCachedModel = viewModel::togglePinCachedModel,
-                onRunTensorCachePolicyNow = viewModel::runTensorCachePolicyNow,
-                onRefreshTensorCache = viewModel::refreshTensorCache,
-                onVerifyTensorCache = viewModel::verifyTensorCacheIntegrity,
-                onPurgeCorruptCache = viewModel::purgeCorruptCacheFiles,
-                onEvictCachedModel = viewModel::evictCachedModel,
-                onEvictCacheAgeBucket = viewModel::evictCacheAgeBucket,
-                onTrimOldestCachedModel = viewModel::trimOldestCachedModel,
-                onClearUnpinnedCache = viewModel::clearUnpinnedCachedModels,
-                onClearTensorCache = viewModel::clearTensorCache
-            )
-            SilicaTab.CHAT -> SilicaChatScreen(
-                uiState = uiState,
-                onSendPrompt = { prompt, imageDataUrl -> viewModel.sendChatMessage(prompt, imageDataUrl) },
-                onStopStreaming = viewModel::stopChatStream,
-                onToggleWebTools = viewModel::setWebToolsEnabled,
-                onOpenModelEndpointSheet = viewModel::openModelEndpointSheet,
-                onOpenSessionsDialog = viewModel::openSessionsDialog,
-                onNewSession = viewModel::createNewChatSession,
-                onAutoDetect = viewModel::autoDetectCluster
-            )
+            SilicaTab.CLUSTER -> ClusterTabContent(uiState = uiState, viewModel = viewModel)
+            SilicaTab.CHAT -> ChatTabContent(uiState = uiState, viewModel = viewModel)
         }
     }
+}
+
+/**
+ * Shared Cluster-screen wiring. Used by the legacy tab body and, temporarily, by the
+ * new shell's Nodes tab until the rebuilt Nodes screen replaces it (Phase 5b-2).
+ */
+@Composable
+internal fun ClusterTabContent(uiState: SilicaUiState, viewModel: SilicaViewModel) {
+    SilicaClusterScreen(
+        uiState = uiState,
+        onAutoDetect = viewModel::autoDetectCluster,
+        onOpenQrScan = { viewModel.openQrDialog(0) },
+        onOpenQrShare = { viewModel.openQrDialog(1) },
+        onOpenAddPeer = viewModel::openAddPeerDialog,
+        onRefreshCluster = { viewModel.syncWithMaster() },
+        onRemoveManualPeer = viewModel::removeManualPeer,
+        onToggleTensorCache = viewModel::toggleTensorCache,
+        onSetTensorCacheCapMb = viewModel::setTensorCacheCapMb,
+        onToggleTensorCacheAutoEvict = viewModel::setTensorCacheAutoEvict,
+        onToggleTensorCacheLowFlashAutoEvict = viewModel::setTensorCacheLowFlashAutoEvict,
+        onSetTensorCacheLowFlashThresholdMb = viewModel::setTensorCacheLowFlashThresholdMb,
+        onToggleTensorCacheMaxAgeAutoEvict = viewModel::setTensorCacheMaxAgeAutoEvict,
+        onSetTensorCacheMaxAgeHours = viewModel::setTensorCacheMaxAgeHours,
+        onTogglePinCachedModel = viewModel::togglePinCachedModel,
+        onRunTensorCachePolicyNow = viewModel::runTensorCachePolicyNow,
+        onRefreshTensorCache = viewModel::refreshTensorCache,
+        onVerifyTensorCache = viewModel::verifyTensorCacheIntegrity,
+        onPurgeCorruptCache = viewModel::purgeCorruptCacheFiles,
+        onEvictCachedModel = viewModel::evictCachedModel,
+        onEvictCacheAgeBucket = viewModel::evictCacheAgeBucket,
+        onTrimOldestCachedModel = viewModel::trimOldestCachedModel,
+        onClearUnpinnedCache = viewModel::clearUnpinnedCachedModels,
+        onClearTensorCache = viewModel::clearTensorCache
+    )
+}
+
+/**
+ * Shared Chat-screen wiring. Used by the legacy tab body and, temporarily, by the new
+ * shell's Chat tab until the rebuilt Chat screen replaces it (Phase 5b-3).
+ */
+@Composable
+internal fun ChatTabContent(uiState: SilicaUiState, viewModel: SilicaViewModel) {
+    SilicaChatScreen(
+        uiState = uiState,
+        onSendPrompt = { prompt, imageDataUrl -> viewModel.sendChatMessage(prompt, imageDataUrl) },
+        onStopStreaming = viewModel::stopChatStream,
+        onToggleWebTools = viewModel::setWebToolsEnabled,
+        onOpenModelEndpointSheet = viewModel::openModelEndpointSheet,
+        onOpenSessionsDialog = viewModel::openSessionsDialog,
+        onNewSession = viewModel::createNewChatSession,
+        onAutoDetect = viewModel::autoDetectCluster
+    )
 }
 
 @Composable

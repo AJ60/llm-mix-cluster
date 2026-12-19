@@ -535,7 +535,7 @@ fun SilicaChatScreen(
     }
 }
 
-private fun encodeImageUriToDataUrl(context: Context, uri: Uri): String? {
+internal fun encodeImageUriToDataUrl(context: Context, uri: Uri): String? {
     return runCatching {
         context.contentResolver.openInputStream(uri)?.use { stream ->
             val original = BitmapFactory.decodeStream(stream) ?: return null
@@ -557,7 +557,7 @@ private fun encodeImageUriToDataUrl(context: Context, uri: Uri): String? {
     }.getOrNull()
 }
 
-private fun splitThinkBlocks(raw: String): Pair<String, String> {
+internal fun splitThinkBlocks(raw: String): Pair<String, String> {
     val startIdx = raw.indexOf("<think>")
     if (startIdx < 0) return "" to raw
     val endIdx = raw.indexOf("</think>", startIdx + 7)

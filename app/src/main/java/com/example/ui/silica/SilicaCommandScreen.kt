@@ -1,12 +1,9 @@
 package com.example.ui.silica
 
-import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -99,7 +96,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.service.WorkerRunState
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -139,13 +135,6 @@ fun SilicaCommandScreen(
     val isGuarded = tel.workerState == WorkerRunState.THROTTLED_THERMAL ||
         tel.workerState == WorkerRunState.SHEDDING_MEMORY
 
-    // Runtime notification permission for Android 13+ foreground service
-    val notifLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        onToggleEngine(true)
-    }
-
     // Zero-permission SAF document picker for local .gguf files
     val ggufPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -153,21 +142,8 @@ fun SilicaCommandScreen(
         if (uri != null) onPickLocalGguf(uri)
     }
 
-    val handleEngineSwitch: (Boolean) -> Unit = { turnOn ->
-        if (turnOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                onToggleEngine(true)
-            }
-        } else {
-            onToggleEngine(turnOn)
-        }
-    }
+    // Shared notification-permission flow (request-then-proceed); identical behavior.
+    val handleEngineSwitch = rememberEngineNotificationGate(onToggleEngine)
 
     val isProbing = tel.workerState == WorkerRunState.PROBING
     val pulseAlpha = if (isProbing) {
@@ -229,6 +205,17 @@ fun SilicaCommandScreen(
                     it.contains("Calibrated", ignoreCase = true) ||
                     it.contains("Vulkan", ignoreCase = true) ||
                     it.contains("PAUSED", ignoreCase = true)
+            }
+            TerminalLogFilter.RPC -> tel.eventLogs.filter {
+                it.contains("[rpc]", ignoreCase = true) ||
+                    it.contains("[vulkan-guard]", ignoreCase = true) ||
+                    it.contains("[oom-latch]", ignoreCase = true) ||
+                    it.contains("[load-balancer]", ignoreCase = true) ||
+                    it.contains("[mem-watchdog]", ignoreCase = true) ||
+                    it.contains("ggml_", ignoreCase = true) ||
+                    it.contains("llama-server", ignoreCase = true) ||
+                    it.contains("Vulkan", ignoreCase = true) ||
+                    it.contains("NEON", ignoreCase = true)
             }
         }
     }

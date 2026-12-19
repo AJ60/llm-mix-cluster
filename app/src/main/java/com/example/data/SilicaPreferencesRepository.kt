@@ -28,15 +28,30 @@ import kotlinx.coroutines.sync.withLock
 private const val PREFS_NAME = "silica_cluster_engine_prefs"
 private val prefsDataStoreLock = Any()
 private val prefsDataStoresByPath = ConcurrentHashMap<String, DataStore<Preferences>>()
-private val prefsWriteMutex = Mutex()
 
-private fun getOrCreateSilicaPrefsDataStore(context: Context): DataStore<Preferences> {
+/**
+ * Write mutexes keyed by DataStore file path. Serialization is only needed per
+ * file (the concurrent-rename race domain); a single global mutex would couple
+ * unrelated DataStores — under Robolectric a coroutine leaked by one test (suspended
+ * inside `edit` with its resumption queued on the paused main looper) would block
+ * every later test's `updateConfig` forever.
+ */
+private val prefsWriteMutexesByPath = ConcurrentHashMap<String, Mutex>()
+
+/** Canonical path key identifying this app's engine-prefs DataStore file. */
+private fun silicaPrefsDataStoreKey(context: Context): String {
     val appCtx = context.applicationContext ?: context
     val file = appCtx.preferencesDataStoreFile(PREFS_NAME)
-    val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+    return runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+}
+
+private fun getOrCreateSilicaPrefsDataStore(context: Context): DataStore<Preferences> {
+    val key = silicaPrefsDataStoreKey(context)
     prefsDataStoresByPath[key]?.let { return it }
     return synchronized(prefsDataStoreLock) {
         prefsDataStoresByPath.getOrPut(key) {
+            val appCtx = context.applicationContext ?: context
+            val file = appCtx.preferencesDataStoreFile(PREFS_NAME)
             PreferenceDataStoreFactory.create(
                 corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
                 scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
@@ -70,7 +85,9 @@ data class SilicaEngineConfig(
     val systemPrompt: String = "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
     val darkTheme: Boolean = true,
     val onboardingCompleted: Boolean = false,
-    val webToolsEnabled: Boolean = false
+    val webToolsEnabled: Boolean = false,
+    /** Dev-only runtime override for the new UI shell; ignored in release builds. */
+    val newUiOverride: Boolean = false
 )
 
 class SilicaPreferencesRepository(private val context: Context) {
@@ -100,8 +117,10 @@ class SilicaPreferencesRepository(private val context: Context) {
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val WEB_TOOLS_ENABLED = booleanPreferencesKey("web_tools_enabled")
+        val NEW_UI_OVERRIDE = booleanPreferencesKey("new_ui_override")
     }
 
+    private val prefsStoreKey: String = silicaPrefsDataStoreKey(context)
     private val prefsDataStore: DataStore<Preferences> = getOrCreateSilicaPrefsDataStore(context)
 
     val configFlow: Flow<SilicaEngineConfig> = prefsDataStore.data.map { prefs ->
@@ -132,12 +151,13 @@ class SilicaPreferencesRepository(private val context: Context) {
                 ?: "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-            webToolsEnabled = prefs[Keys.WEB_TOOLS_ENABLED] ?: false
+            webToolsEnabled = prefs[Keys.WEB_TOOLS_ENABLED] ?: false,
+            newUiOverride = prefs[Keys.NEW_UI_OVERRIDE] ?: false
         )
     }
 
     suspend fun updateConfig(transform: (SilicaEngineConfig) -> SilicaEngineConfig) {
-        prefsWriteMutex.withLock {
+        prefsWriteMutexesByPath.getOrPut(prefsStoreKey) { Mutex() }.withLock {
             var attempt = 0
             while (true) {
                 try {
@@ -169,7 +189,8 @@ class SilicaPreferencesRepository(private val context: Context) {
                                 ?: "You are a concise, helpful local AI running across a decentralized Silica Cluster.",
                             darkTheme = prefs[Keys.DARK_THEME] ?: true,
                             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-                            webToolsEnabled = prefs[Keys.WEB_TOOLS_ENABLED] ?: false
+                            webToolsEnabled = prefs[Keys.WEB_TOOLS_ENABLED] ?: false,
+                            newUiOverride = prefs[Keys.NEW_UI_OVERRIDE] ?: false
                         )
                         val next = transform(current)
                         prefs[Keys.NODE_ROLE] = next.nodeRole
@@ -197,6 +218,7 @@ class SilicaPreferencesRepository(private val context: Context) {
                         prefs[Keys.DARK_THEME] = next.darkTheme
                         prefs[Keys.ONBOARDING_COMPLETED] = next.onboardingCompleted
                         prefs[Keys.WEB_TOOLS_ENABLED] = next.webToolsEnabled
+                        prefs[Keys.NEW_UI_OVERRIDE] = next.newUiOverride
                     }
                     return@withLock
                 } catch (ioe: IOException) {

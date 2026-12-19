@@ -782,6 +782,24 @@ class MasterConnectionCoordinatorTest {
         val pairing = coordinator.state.value as MasterConnectionState.PairingRequired
         assertEquals(PairingRequirement.TOKEN_REQUIRED, pairing.requirement)
         assertEquals("192.168.1.7:3000", pairing.candidate.hostPort)
+        assertEquals("stop:master token rejected", worker.events.last())
+    }
+
+    @Test
+    fun `noteAuthRejected stops the active sharing worker`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        val sharing = coordinator.connect(ConnectRequest(sharePhone = true)) as MasterConnectionState.Connected
+        assertTrue(sharing.sharing)
+        assertEquals(listOf("start:192.168.1.7:3000"), worker.events.toList())
+
+        coordinator.noteAuthRejected()
+
+        assertTrue(coordinator.state.value is MasterConnectionState.PairingRequired)
+        assertEquals("stop:master token rejected", worker.events.last())
+        // The coordinator no longer believes a worker is active for this master.
+        assertEquals(1, worker.starts.size)
     }
 
     @Test

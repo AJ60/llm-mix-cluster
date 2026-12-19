@@ -691,7 +691,11 @@ class RpcServiceWorkerTest {
         assertNull(neonPlan.processEnv["OMP_PLACES"])
         assertEquals("1", neonPlan.processEnv["SILICA_ARM_NEON_FASTPATH"])
         assertTrue(neonPlan.cliFlags.contains("--backend-dir"))
-        assertTrue(neonPlan.shellCommand.contains("-d CPU"))
+        // Direct argv vector: binary first, then flags as discrete args (no shell).
+        assertEquals("/data/app/lib/arm64/librpc_server_exec.so", neonPlan.argv.first())
+        assertEquals(neonPlan.cliFlags, neonPlan.argv.drop(1))
+        assertTrue(neonPlan.argv.contains("-d"))
+        assertTrue(neonPlan.argv.contains("CPU"))
 
         // Verified Vulkan 1.3 + fp16 16-bit storage + stable driver enables VULKAN_FP16 without -d CPU
         val verifiedVk = HardwareProbe.evaluateVulkanComputeSupport(
@@ -862,8 +866,11 @@ class RpcServiceWorkerTest {
         assertTrue(fallbackPlan.cliFlags.contains("--backend-dir"))
         assertTrue(fallbackPlan.cliFlags.contains("-d"))
         assertTrue(fallbackPlan.cliFlags.contains("CPU"))
-        assertTrue(fallbackPlan.shellCommand.contains("SILICA_GPU_BACKEND_DISABLED=1"))
-        assertTrue(fallbackPlan.shellCommand.contains("SILICA_ZERO_FALLBACK_CPU=1"))
+        // GPU-disabling exports now live in processEnv (applied via ProcessBuilder
+        // environment()), not a shell string.
+        assertEquals("1", fallbackPlan.processEnv["SILICA_GPU_BACKEND_DISABLED"])
+        assertEquals("1", fallbackPlan.processEnv["SILICA_ZERO_FALLBACK_CPU"])
+        assertEquals(fallbackPlan.cliFlags, fallbackPlan.argv.drop(1))
     }
 
     @Test

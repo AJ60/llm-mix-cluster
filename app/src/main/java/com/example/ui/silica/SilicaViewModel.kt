@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.ChatCompletionMessage
 import com.example.data.ChatMessageEntity
 import com.example.data.MasterAuthRejectedError
@@ -93,18 +94,31 @@ class SilicaViewModel(
     private var masterPollingJob: Job? = null
     private var uiVisible: Boolean = false
     private var lastSyncedPairedAddr: String = ""
+    private var autoConnectAttempted: Boolean = false
 
     init {
         SilicaMasterApiClient.initialize(app)
     }
 
     /**
-     * Read-only view of the shared connectivity coordinator. Legacy screens
-     * keep using [uiState]/telemetry; the new UI shell (later phase) observes
-     * this state instead of inferring connection status from worker telemetry.
+     * Connection-driven UI state lives in [SilicaConnectionController] (Phase 6 split);
+     * the ViewModel delegates the public properties so screens and tests are unchanged.
+     * The Connected-collector below stays here because it owns `syncWithMaster`.
      */
-    val connectionState: StateFlow<MasterConnectionState> =
-        MasterConnectionCoordinator.get(app).state
+    private val connectionController = SilicaConnectionController(
+        coordinator = MasterConnectionCoordinator.get(app),
+        engineConfig = repository.engineConfig,
+        scope = viewModelScope,
+    )
+
+    /** Read-only view of the shared connectivity coordinator. */
+    val connectionState: StateFlow<MasterConnectionState> = connectionController.connectionState
+
+    /** Whether the new connection-driven UI shell is active. */
+    val useNewUi: StateFlow<Boolean> = connectionController.useNewUi
+
+    /** UI projection of [connectionState] for the new shell's Home/Nodes/Settings. */
+    val connectionUi: StateFlow<ConnectionUiState> = connectionController.connectionUi
 
     private val activeMessagesFlow = activeSessionId.flatMapLatest { id ->
         if (id > 0L) repository.observeMessages(id) else flowOf(emptyList())
@@ -360,7 +374,11 @@ class SilicaViewModel(
             cacheRefreshNonce.update { it + 1 }
         }
 
-        // React when UDP Auto-Detect or QR Pairing discovers a real LAN Master address
+        // React when UDP Auto-Detect or QR Pairing discovers a real LAN Master address.
+        // Only the endpoint follows legacy telemetry: the cluster secret's single source
+        // of truth is DataStore (written by the coordinator/legacy action that actually
+        // established the pairing). Copying telemetry's stale in-memory secret here would
+        // clobber a freshly saved/claimed secret on app restart or manual endpoint save.
         viewModelScope.launch {
             RpcService.telemetry.collect { tel ->
                 val rawAddr = tel.pairedMasterAddress.substringBefore(" ").trim()
@@ -371,7 +389,7 @@ class SilicaViewModel(
                     lastSyncedPairedAddr = rawAddr
                     val url = SilicaMasterApiClient.normalizeBaseUrl("http://$rawAddr")
                     repository.updateEngineConfig { cfg ->
-                        cfg.copy(masterBaseUrl = url, clusterSecret = tel.clusterSecret)
+                        if (cfg.masterBaseUrl == url) cfg else cfg.copy(masterBaseUrl = url)
                     }
                     syncWithMaster(url)
                 }
@@ -393,9 +411,13 @@ class SilicaViewModel(
                     )
                     val isUsb = session.linkKind == MasterLinkKind.USB_LOOPBACK
                     val cfg = uiState.value.config
-                    if (cfg.masterBaseUrl != url || cfg.usbBridgeOnly != isUsb) {
+                    if (cfg.masterBaseUrl != url || cfg.usbBridgeOnly != isUsb || !cfg.onboardingCompleted) {
                         repository.updateEngineConfig {
-                            it.copy(masterBaseUrl = url, usbBridgeOnly = isUsb)
+                            it.copy(
+                                masterBaseUrl = url,
+                                usbBridgeOnly = isUsb,
+                                onboardingCompleted = true
+                            )
                         }
                     }
                     syncWithMaster(url)
@@ -418,6 +440,7 @@ class SilicaViewModel(
     fun onUiVisible() {
         if (uiVisible) return
         uiVisible = true
+        maybeAutoConnectOnOpen()
         masterPollingJob?.cancel()
         masterPollingJob = viewModelScope.launch {
             delay(450L)
@@ -426,12 +449,41 @@ class SilicaViewModel(
                 val tel = RpcService.telemetry.value
                 val workerActive = tel.workerState == WorkerRunState.RUNNING_USB ||
                     tel.workerState == WorkerRunState.RUNNING_WIFI
-                if (workerActive || masterHealth.value.reachable || clusterSnapshot.value == null) {
+                val connection = MasterConnectionCoordinator.get(app).state.value
+                val hasPollableConnection = connection is MasterConnectionState.Connected ||
+                    connection is MasterConnectionState.Degraded
+                // Only poll masters we actually have a resolved connection to (or a legacy
+                // headless worker that is still running). After Forget or a 401 we park in
+                // Idle/PairingRequired and must stop hitting the old endpoint every 6s.
+                if ((hasPollableConnection || workerActive) &&
+                    (workerActive || masterHealth.value.reachable || clusterSnapshot.value == null)
+                ) {
                     syncWithMaster(cfg.masterBaseUrl)
                 }
                 delay(6000L)
             }
         }
+    }
+
+    /**
+     * Sticky remembered master on app open: when a previous pairing exists and the
+     * persisted `auto_connect_on_open` preference is enabled, ask the coordinator to
+     * connect once per process. With no remembered session this is a no-op (fresh
+     * installs stay on onboarding). The coordinator still enforces chat-only sharing,
+     * token isolation, and secure-secret rules for the remembered master.
+     */
+    private fun maybeAutoConnectOnOpen() {
+        if (autoConnectAttempted) return
+        autoConnectAttempted = true
+        val store = MasterSessionStore(app)
+        if (store.loadSession() == null) return
+        if (!store.loadPreferences().autoConnectOnOpen) return
+        if (MasterConnectionCoordinator.get(app).state.value !is MasterConnectionState.Idle) return
+        val intent = Intent(app, RpcService::class.java).apply {
+            action = RpcService.ACTION_CONNECT
+            putExtra(RpcService.EXTRA_USER_INITIATED, false)
+        }
+        ContextCompat.startForegroundService(app, intent)
     }
 
     fun onUiHidden() {
@@ -548,6 +600,40 @@ class SilicaViewModel(
             }
         } else {
             ContextCompat.startForegroundService(app, intent)
+        }
+    }
+
+    /**
+     * Home "Reconnect" CTA (Degraded state): restarts the worker runtime through the
+     * service. Safe to call whether or not the service is alive — startForegroundService
+     * recreates it, and onCreate re-attaches the coordinator + loads pairing prefs.
+     */
+    fun requestReconnect() {
+        val intent = Intent(app, RpcService::class.java).apply {
+            action = RpcService.ACTION_RECONNECT_WORKER
+        }
+        ContextCompat.startForegroundService(app, intent)
+    }
+
+    /**
+     * Settings "Forget master": clears the pairing (coordinator + legacy prefs) and
+     * stops a shared worker. Safe whether or not the service is alive.
+     */
+    fun forgetMaster() {
+        val intent = Intent(app, RpcService::class.java).apply {
+            action = RpcService.ACTION_FORGET_MASTER
+        }
+        ContextCompat.startForegroundService(app, intent)
+    }
+
+    /**
+     * Dev-only runtime override for the new UI shell (decision from Phase 5 planning:
+     * build flag gates releases; debug builds may A/B the shell without a rebuild).
+     * Release builds never read it ([useNewUi] ignores the override when not debuggable).
+     */
+    fun setNewUiOverride(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateEngineConfig { it.copy(newUiOverride = enabled) }
         }
     }
 
@@ -786,15 +872,9 @@ class SilicaViewModel(
         }
     }
 
-    /**
-     * Data-plane endpoint: prefer the resolver-verified `baseUrl` (the port actually
-     * confirmed healthy, which may differ from the candidate `:3000`) and fall back to
-     * the configured/normalized URL during cold start before any connect round. Keeps
-     * sync/chat from re-probing `:3000`/`:8080` on every poll.
-     */
+    /** Data-plane endpoint resolution; see [SilicaConnectionController.resolvedMasterUrl]. */
     private fun resolvedMasterUrl(preferred: String): String =
-        MasterConnectionCoordinator.get(app).cachedMasterSession()?.baseUrl
-            ?: SilicaMasterApiClient.normalizeBaseUrl(preferred)
+        connectionController.resolvedMasterUrl(preferred)
 
     private suspend fun syncWithMasterOnce(baseUrl: String) {
         isProbingMaster.value = true

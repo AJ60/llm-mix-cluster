@@ -998,7 +998,15 @@ data class RpcInitializationPlan(
     val driverStabilityStatus: String,
     val cliFlags: List<String>,
     val processEnv: Map<String, String>,
-    val shellCommand: String,
+    /**
+     * Direct exec argument vector: `[binaryPath] + cliFlags`. Spawned via
+     * ProcessBuilder WITHOUT a shell so no hostIp/path value can ever be
+     * interpreted as shell metacharacters (command-injection hardening).
+     * Thread priority is applied via AndroidProcess.setThreadPriority before
+     * spawn, and all exports live in [processEnv] — the legacy `/system/bin/sh -c`
+     * string was redundant with both.
+     */
+    val argv: List<String>,
     val contextWindowTokens: Int = 4096
 )
 
@@ -1345,21 +1353,11 @@ object RpcInitializer {
             processEnv["SILICA_NEON_THREADS"] = threads.toString()
         }
 
-        val argsStr = cliFlags.joinToString(" ")
-        val vkExports = if (forceNeonCpu) {
-            "export GGML_VK_VISIBLE_DEVICES=; export GGML_VK_DISABLE_F16=1; export GGML_VK_FORCE_MAX_ALLOCATION_SIZE=0; export SILICA_GPU_BACKEND_DISABLED=1; export SILICA_ZERO_FALLBACK_CPU=1; ${if (!cpu.hasDotProd && !cpu.hasI8mm) "export GGML_ARM_DISABLE_DOTPROD=1; export GGML_ARM_DISABLE_I8MM=1; " else ""}export SILICA_CPU_EXEC_PATH=\"$cpuExecProfile\"; export SILICA_ARM_NEON_FASTPATH=1; export SILICA_NEON_THREADS=$threads; "
-        } else {
-            ""
-        }
-        val commonExports = "export LD_LIBRARY_PATH=\"$combinedLibPath\"; export SILICA_NATIVE_LIB_DIR=\"$backendDir\"; export XDG_CACHE_HOME=\"$cacheDirPath\"; export HOME=\"$cacheDirPath\"; " +
-            "export OPENBLAS_NUM_THREADS=$threads; export GGML_NUM_THREADS=$threads; " +
-            "export SILICA_CONTEXT_WINDOW=${thermal.contextWindowTokens}; export SILICA_LOAD_SCALE=$loadScaleFormatted; " +
-            "export SILICA_THERMAL_TIER=${thermal.tier.policyCode}; "
-        val execCmd = if (nicePriority > 0) {
-            "(command -v nice >/dev/null 2>&1 && exec nice -n $nicePriority \"$activeBinPath\" $argsStr) || exec \"$activeBinPath\" $argsStr"
-        } else {
-            "exec \"$activeBinPath\" $argsStr"
-        }
+        // Direct exec vector — no shell interpolation. Every export the legacy
+        // shell string performed is already present in `processEnv` (applied via
+        // ProcessBuilder.environment() by the caller), and thread priority is
+        // applied with AndroidProcess.setThreadPriority before spawn.
+        val argv = listOf(activeBinPath) + cliFlags
 
         return RpcInitializationPlan(
             selectedBackend = selectedBackend,
@@ -1369,7 +1367,7 @@ object RpcInitializer {
             driverStabilityStatus = stabilityStatus,
             cliFlags = cliFlags,
             processEnv = processEnv,
-            shellCommand = "$commonExports$vkExports$execCmd",
+            argv = argv,
             contextWindowTokens = thermal.contextWindowTokens
         )
     }

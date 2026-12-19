@@ -1049,6 +1049,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
         const val ACTION_FORGET_MASTER = "com.example.service.action.FORGET_MASTER"
         const val ACTION_PAIR_QR = "com.example.service.action.PAIR_QR"
         const val ACTION_SET_SHARE_PHONE = "com.example.service.action.SET_SHARE_PHONE"
+        const val ACTION_RECONNECT_WORKER = "com.example.service.action.RECONNECT_WORKER"
         const val ACTION_STOP_FREE_RAM = "com.example.service.action.STOP_FREE_RAM"
         const val ACTION_SIMULATE_TRIM = "com.example.service.action.SIMULATE_TRIM"
         const val ACTION_TOGGLE_BIND_MODE = "com.example.service.action.TOGGLE_BIND_MODE"
@@ -1686,7 +1687,12 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
             val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date())
             _telemetry.update { state ->
-                val updated = (listOf("[$timestamp] $message") + state.eventLogs).take(30)
+                val maxLogs = if (message.contains("[rpc]", ignoreCase = true) ||
+                                     message.contains("[vulkan-guard]", ignoreCase = true) ||
+                                     message.contains("[oom-latch]", ignoreCase = true) ||
+                                     message.contains("[load-balancer]", ignoreCase = true) ||
+                                     message.contains("[mem-watchdog]", ignoreCase = true)) 200 else 50
+                val updated = (listOf("[$timestamp] $message") + state.eventLogs).take(maxLogs)
                 state.copy(eventLogs = updated)
             }
         }
@@ -2068,6 +2074,14 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                 }
                 return START_STICKY
             }
+            ACTION_RECONNECT_WORKER -> {
+                // Phase 5 Home "Reconnect" CTA: the service may have been recreated by
+                // startForegroundService, in which case onCreate has already re-attached
+                // the coordinator and loadPairingPrefs has restored the paired master.
+                startForegroundSafely()
+                requestManualReconnect()
+                return START_STICKY
+            }
             ACTION_FORGET_MASTER -> {
                 startForegroundSafely()
                 serviceScope.launch {
@@ -2120,6 +2134,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                         "Switched bind policy to Wi-Fi Proxy with HMAC cluster_secret enforcement (:50055)"
                     }
                 )
+                serviceScope.launch { persistClusterSecret(secret) }
                 savePairingPrefs(lastPairedMasterHostPort, pairedApiToken, usbOnly)
                 val targetMaster = lastPairedMasterHostPort
                 if (!usbOnly && (targetMaster == null || targetMaster.startsWith("127.0.0.1"))) {
@@ -2171,6 +2186,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                             val resolvedSecret = claim.clusterSecret
                                 ?: details.secret?.takeIf { it.isNotBlank() }
                                 ?: _telemetry.value.clusterSecret
+                            persistClusterSecret(resolvedSecret)
                             pairedApiToken = claim.apiToken ?: parseQrApiToken(rawQr) ?: pairedApiToken
                             lastPairedMasterHostPort = resolvedMaster
                             savePairingPrefs(resolvedMaster, pairedApiToken, resolvedUsb)
@@ -2206,6 +2222,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                         startForegroundSafely()
                         startWorkerPipeline(usbOnly = initialIsUsb, clusterSecret = initialSecret)
                         serviceScope.launch {
+                            persistClusterSecret(initialSecret)
                             // Allow TCP listener to bind before notifying Master so Master's
                             // immediate handshake probe succeeds without ECONNREFUSED.
                             delay(200L)
@@ -2227,15 +2244,19 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                 autoDetectMasterNode(forceWifi = forceWifi)
                 return START_STICKY
             }
-            else -> {
-                val usbOnly = intent?.getBooleanExtra(
+            ACTION_START_WORKER -> {
+                // Legacy explicit headless start (ACTION_START_WORKER): unchanged
+                // behavior for RpcControlActivity/scripts. A null intent or unknown
+                // action must NOT fall through here — see the else branch below.
+                val usbOnly = intent.getBooleanExtra(
                     EXTRA_USB_ONLY,
                     _telemetry.value.usbLoopbackOnly
-                ) ?: _telemetry.value.usbLoopbackOnly
-                val secret = intent?.getStringExtra(EXTRA_CLUSTER_SECRET)
+                )
+                val secret = intent.getStringExtra(EXTRA_CLUSTER_SECRET)
                     ?: _telemetry.value.clusterSecret
 
                 startForegroundSafely()
+                serviceScope.launch { persistClusterSecret(secret) }
                 startWorkerPipeline(usbOnly = usbOnly, clusterSecret = secret)
                 val targetMaster = lastPairedMasterHostPort
                 if (targetMaster != null && (usbOnly || !targetMaster.startsWith("127.0.0.1"))) {
@@ -2246,6 +2267,20 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                     autoDetectMasterNode()
                 }
                 return START_STICKY
+            }
+            else -> {
+                // A sticky restart (null intent) or an unrecognized action must never
+                // start the worker pipeline or a loopback heartbeat: doing so silently
+                // advertises this phone as a worker without any pairing or onboarding
+                // consent. Sharing only starts from an explicit connect/QR/headless
+                // ACTION_START_WORKER. Stop cleanly (still starting foreground first so
+                // a startForegroundService() caller never trips the FGS timeout).
+                val why = if (intent == null) "sticky restart" else "unrecognized action ${intent.action}"
+                appendLog("Ignoring RpcService start ($why) — not starting worker")
+                startForegroundSafely()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+                return START_NOT_STICKY
             }
         }
     }
@@ -2407,6 +2442,25 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
         throw e
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * Persist a secret discovered/claimed by a legacy service action (QR pair or
+     * auto-detect/headless provisioning) so DataStore stays the single source of truth
+     * for the coordinator and future app launches.
+     */
+    private suspend fun persistClusterSecret(secret: String) {
+        val trimmed = secret.trim()
+        if (trimmed.isEmpty()) return
+        try {
+            SilicaPreferencesRepository(applicationContext).updateConfig { cfg ->
+                if (cfg.clusterSecret == trimmed) cfg else cfg.copy(clusterSecret = trimmed)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            appendLog("Failed to persist cluster secret: ${e.message}")
+        }
     }
 
     /**
@@ -3039,7 +3093,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
 
                         runCatching { AndroidProcess.setThreadPriority(initPlan.threadNicePriority) }
 
-                        val pb = ProcessBuilder("/system/bin/sh", "-c", initPlan.shellCommand)
+                        // Direct exec (no shell): argv values are passed as discrete
+                        // arguments, so hostIp/paths can never be shell-interpreted.
+                        val pb = ProcessBuilder(initPlan.argv)
                         pb.directory(cacheDir)
                         val env = pb.environment()
                         env.remove("GGML_VK_VISIBLE_DEVICES")
@@ -3104,16 +3160,31 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                                 val cpuThreads = min(4, max(2, currentSnap.bigCoreCount / 2 + 1))
                                 val cpuCapMb = (spawnSafeCapMb * 35L) / 100L
                                 val backendDir = activeBin.parentFile?.absolutePath ?: nativeDir
-                                val cpuCmd = "export LD_LIBRARY_PATH=\"$backendDir:$nativeDir\"; " +
-                                    "export XDG_CACHE_HOME=\"${cacheDir.absolutePath}\"; export HOME=\"${cacheDir.absolutePath}\"; " +
-                                    "export GGML_NUM_THREADS=$cpuThreads; export SILICA_NATIVE_LIB_DIR=\"$backendDir\"; " +
-                                    "export SILICA_FORCE_CPU=1; export SILICA_GPU_BACKEND_DISABLED=1; export GGML_VK_VISIBLE_DEVICES=; " +
-                                    "exec \"${activeBin.absolutePath}\" -H $hostIp -p $cpuCtrlPort --ggml-rpc-port $cpuGgmlPort --backend-dir \"$backendDir\" -d CPU --disable-gpu -t $cpuThreads"
-                                val cpuPb = ProcessBuilder("/system/bin/sh", "-c", cpuCmd)
+                                // Direct exec (no shell): former `export` statements moved
+                                // into ProcessBuilder.environment(); args passed discretely.
+                                val cpuPb = ProcessBuilder(
+                                    listOf(
+                                        activeBin.absolutePath,
+                                        "-H", hostIp,
+                                        "-p", cpuCtrlPort.toString(),
+                                        "--ggml-rpc-port", cpuGgmlPort.toString(),
+                                        "--backend-dir", backendDir,
+                                        "-d", "CPU",
+                                        "--disable-gpu",
+                                        "-t", cpuThreads.toString(),
+                                    )
+                                )
                                 cpuPb.directory(cacheDir)
+                                cpuPb.environment()["LD_LIBRARY_PATH"] = "$backendDir:$nativeDir"
+                                cpuPb.environment()["XDG_CACHE_HOME"] = cacheDir.absolutePath
+                                cpuPb.environment()["HOME"] = cacheDir.absolutePath
+                                cpuPb.environment()["GGML_NUM_THREADS"] = cpuThreads.toString()
+                                cpuPb.environment()["SILICA_NATIVE_LIB_DIR"] = backendDir
                                 cpuPb.environment()["SILICA_CLUSTER_SECRET"] = currentSnap.clusterSecret
                                 cpuPb.environment()["SILICA_SAFE_CAP_MB"] = cpuCapMb.toString()
                                 cpuPb.environment()["SILICA_FORCE_CPU"] = "1"
+                                cpuPb.environment()["SILICA_GPU_BACKEND_DISABLED"] = "1"
+                                cpuPb.environment()["GGML_VK_VISIBLE_DEVICES"] = ""
                                 val cpuProc = runCatching { cpuPb.start() }.getOrNull()
                                 if (cpuProc != null) {
                                     secondaryCpuProcess = cpuProc
@@ -3157,9 +3228,17 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                             }
                         )
 
-                        val outJob = launch {
+                        // Single consumer for the native child's stdout and stderr: the
+                        // two blocks were byte-identical except for the stream and the
+                        // Vulkan fault label, so one helper owns the telemetry, the
+                        // worker-restored signal, and the one-shot Vulkan guard.
+                        fun consumeNativeStream(
+                            child: Process,
+                            stream: InputStream,
+                            vulkanFaultLabel: String,
+                        ) {
                             runCatching {
-                                proc.inputStream.bufferedReader().useLines { lines ->
+                                stream.bufferedReader().useLines { lines ->
                                     lines.forEach { line ->
                                         appendLog("[rpc] $line")
                                         applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
@@ -3175,39 +3254,27 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                                         }
                                         if (useGpu && VulkanComputeProber.isVulkan16BitStorageFailureLine(line)) {
                                             if (vulkanRuntimeFailureDetected.compareAndSet(false, true)) {
-                                                appendLog("[vulkan-guard] Runtime Vulkan VK_KHR_16bit_storage/driver fault -> triggering immediate ARM NEON fallback")
-                                                runCatching { proc.destroyForcibly() }
+                                                appendLog("[vulkan-guard] $vulkanFaultLabel -> triggering immediate ARM NEON fallback")
+                                                runCatching { child.destroyForcibly() }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        val outJob = launch {
+                            consumeNativeStream(
+                                proc,
+                                proc.inputStream,
+                                "Runtime Vulkan VK_KHR_16bit_storage/driver fault",
+                            )
+                        }
                         val errJob = launch {
-                            runCatching {
-                                proc.errorStream.bufferedReader().useLines { lines ->
-                                    lines.forEach { line ->
-                                        appendLog("[rpc] $line")
-                                        applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
-                                        if (line.contains("Starting RPC server")) {
-                                            // Phase 3: the worker is serving again (fresh launch or a
-                                            // successful watchdog restart). Restore the connection
-                                            // state if a crash had degraded it. Self-guarding: a no-op
-                                            // unless the coordinator is currently Degraded.
-                                            masterCoordinator.markWorkerRestored()
-                                            lastPairedMasterHostPort?.let { master ->
-                                                notifyMasterViaUdpOrHttp(master, usbOnly)
-                                            }
-                                        }
-                                        if (useGpu && VulkanComputeProber.isVulkan16BitStorageFailureLine(line)) {
-                                            if (vulkanRuntimeFailureDetected.compareAndSet(false, true)) {
-                                                appendLog("[vulkan-guard] Runtime Vulkan error detected -> triggering immediate ARM NEON fallback")
-                                                runCatching { proc.destroyForcibly() }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            consumeNativeStream(
+                                proc,
+                                proc.errorStream,
+                                "Runtime Vulkan error detected",
+                            )
                         }
 
                         val exitCode = proc.waitFor()
@@ -3866,6 +3933,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                 if (!discoveredAuthRequired && !hasExplicitSessionApiToken) {
                     pairedApiToken = null
                 }
+                persistClusterSecret(discoveredSecret)
                 savePairingPrefs(master, pairedApiToken, useUsb)
                 _telemetry.update {
                     it.copy(
@@ -3895,6 +3963,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
                     )
                 }
                 appendLog("Headless provisioning ready on USB ADB Tunnel & Wi-Fi LAN (:50055).")
+                persistClusterSecret(discoveredSecret)
                 startWorkerPipeline(usbOnly = true, clusterSecret = discoveredSecret)
                 delay(200L)
                 notifyMasterViaUdpOrHttp("127.0.0.1:3000", true)
