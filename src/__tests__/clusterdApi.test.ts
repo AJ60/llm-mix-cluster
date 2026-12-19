@@ -36,7 +36,8 @@ describe('clusterd canonical HTTP API', () => {
     assert.equal(version.runtime, 'rust-clusterd');
     assert.ok(version.version);
     const beacon = await (await fetch(`${harness.baseUrl}/api/cluster/beacon`)).json();
-    assert.equal(beacon.protocolVersion, 9);
+    assert.equal(beacon.protocolVersion, 11);
+    assert.equal(beacon.handshakeVersion, 11);
     assert.equal(beacon.secret, undefined);
     const state = await (await fetch(`${harness.baseUrl}/api/cluster/state`)).json();
     assert.ok('activeModel' in state && 'plan' in state && 'tuningConfig' in state);

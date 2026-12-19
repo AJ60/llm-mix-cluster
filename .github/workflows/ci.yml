@@ -25,6 +25,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Supply-chain gate: fail on any known high/critical advisory in the
+      # web dependency tree (currently 0 vulnerabilities).
+      - name: npm audit (high+)
+        run: npm audit --audit-level=high
+
       - name: Type check (Lint)
         run: npm run lint
 
@@ -86,6 +91,15 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --manifest-path silica-core/Cargo.toml --all-targets -- -D warnings
+
+      # Supply-chain gate: scan the locked dependency tree against the RustSec
+      # advisory DB. Fails on any known vulnerability (yanked crates are warnings).
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: cargo audit (RustSec advisories)
+        working-directory: silica-core
+        run: cargo audit
 
       - name: Verify v10 protocol vectors and loopback proxy bypass (Python)
         run: python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass -v
@@ -263,6 +277,13 @@ jobs:
         env:
           CLUSTER_SECRET: clusterd-default-hmac-key
         run: python3 scripts/check_android_register_parity.py --payload app/build/parity/android-register-payload.json
+
+      # Source-level guard: the Android safe-RAM-cap policy is implemented in
+      # Rust (memory_policy.rs), Kotlin (DynamicLoadBalancer.kt) and TS
+      # (starClusterPlanner.ts). Catches constant/shape drift the shared
+      # fixture vectors do not exercise (e.g. SAFE_RAM_PERCENT_DEFAULT).
+      - name: Cross-language safe-RAM-cap policy parity
+        run: python3 scripts/check_planner_parity.py
 
       - name: Prepare fake llama-server stub
         run: chmod +x scripts/fake_llama_server.py
