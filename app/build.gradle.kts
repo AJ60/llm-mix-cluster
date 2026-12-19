@@ -27,10 +27,16 @@ android {
     // tab UI is retained behind this flag for one rollback cycle
     // (-PsilicaNewUi=false). Debug builds can also override at runtime.
     val silicaNewUi = (project.findProperty("silicaNewUi") as String?)?.toBoolean() ?: true
+    // Phase 3: transactional worker-reconnect engine (WorkerRuntimeSupervisor) for the
+    // manual-reconnect CTA. Default off = the legacy watchdog direct-restart path is
+    // preserved; enable with -PsilicaSupervisorReconnect=true once hardware-validated.
+    val silicaSupervisorReconnect =
+        (project.findProperty("silicaSupervisorReconnect") as String?)?.toBoolean() ?: false
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
     buildConfigField("boolean", "SILICA_OPENCL_RPC", silicaWithOpenCL.toString())
     buildConfigField("boolean", "SILICA_NEW_UI", silicaNewUi.toString())
+    buildConfigField("boolean", "SILICA_SUPERVISOR_RECONNECT", silicaSupervisorReconnect.toString())
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

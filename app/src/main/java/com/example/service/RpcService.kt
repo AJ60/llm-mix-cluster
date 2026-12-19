@@ -936,7 +936,7 @@ data class DeviceTelemetryState(
 
 internal typealias GgmlRpcDeviceTelemetry = com.example.service.rpc.GgmlRpcDeviceTelemetry
 
-class RpcService : Service(), ComponentCallbacks2, WorkerController {
+class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRuntimeOps {
 
     companion object {
         internal fun advertiseVulkanGpu(snap: DeviceTelemetryState): Boolean =
@@ -996,6 +996,25 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
             (hasActiveProcess && workerVmSwapMb >= 64L) ||
                 isLowMemory ||
                 availableMb < DynamicLoadBalancer.RAM_CRITICAL_TIER_MB
+
+        /** Upper bound for one supervisor [WorkerRuntimeOps.bind] attempt waiting for worker ready. */
+        internal const val WORKER_BIND_TIMEOUT_MS = 90_000L
+
+        /** Poll interval while a supervisor bind() waits for the worker to reach a running state. */
+        internal const val SUPERVISOR_BIND_POLL_MS = 250L
+
+        /**
+         * Maps a telemetry snapshot to a reconnect-defer reason (null = reconnect may proceed):
+         * an active memory shed / thermal throttle, low memory, or an LMK backoff in effect.
+         * Shared by [WorkerRuntimeOps.deferReason] and the unit tests so the gate is pure.
+         */
+        internal fun computeDeferReason(tel: DeviceTelemetryState): String? = when {
+            tel.workerState == WorkerRunState.SHEDDING_MEMORY -> "memory shedding active (LMK guard)"
+            tel.workerState == WorkerRunState.THROTTLED_THERMAL -> "thermal throttled"
+            tel.isLowMemory -> "low memory"
+            tel.recentLmkKill || tel.lmkBackoffStepCount > 0 -> "LMK backoff active (step ${tel.lmkBackoffStepCount})"
+            else -> null
+        }
 
         internal fun applyNativeChildTelemetry(
             line: String,
@@ -1720,6 +1739,21 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
     }
     private val masterCoordinator: MasterConnectionCoordinator
         get() = MasterConnectionCoordinator.get(applicationContext)
+
+    /**
+     * Transactional worker-reconnect engine (Phase 3). Lazily built and driven
+     * only when [BuildConfig.SILICA_SUPERVISOR_RECONNECT] is on; the automatic
+     * crash-recovery watchdog inside the native spawn loop remains the default
+     * reconnect path, so this adds no runtime behavior or risk while the flag is
+     * off. `this` implements [WorkerRuntimeOps] by delegating to the existing
+     * runtime primitives.
+     */
+    @Volatile
+    private var supervisorInstance: WorkerRuntimeSupervisor? = null
+    private val workerSupervisor: WorkerRuntimeSupervisor
+        get() = supervisorInstance ?: synchronized(this) {
+            supervisorInstance ?: WorkerRuntimeSupervisor(ops = this).also { supervisorInstance = it }
+        }
     @Volatile private var ggmlRpcOpcodeReady: Boolean = false
     @Volatile private var ggmlRpcPort: Int = 0
     @Volatile private var secondaryCpuProcess: Process? = null
@@ -4491,16 +4525,81 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController {
      * [MasterConnectionState.Degraded]). The fresh loop starts with a zeroed restart
      * budget; the coordinator is restored to Connected+sharing when the restarted
      * process reports ready ("Starting RPC server").
+     *
+     * When [BuildConfig.SILICA_SUPERVISOR_RECONNECT] is on this is driven by
+     * [WorkerRuntimeSupervisor.manualReconnect] — a transactional
+     * quiesce -> teardown -> bind -> register -> heartbeat reconnect with bounded
+     * backoff and defer handling while an LMK/thermal event is active. When off
+     * (default) the legacy direct-restart path is preserved unchanged.
      */
     fun requestManualReconnect() {
         val tel = _telemetry.value
-        appendLog("Manual worker reconnect requested — restarting RPC runtime")
+        if (BuildConfig.SILICA_SUPERVISOR_RECONNECT) {
+            appendLog("Manual worker reconnect requested (supervisor) - restarting RPC runtime")
+            val master = lastPairedMasterHostPort.orEmpty()
+            serviceScope.launch {
+                workerSupervisor.manualReconnect(master)
+            }
+            return
+        }
+        appendLog("Manual worker reconnect requested - restarting RPC runtime")
         startWorkerPipeline(usbOnly = tel.usbLoopbackOnly, clusterSecret = tel.clusterSecret)
         // The exhaustion path cancels the heartbeat; restart it so the recovered
         // worker keeps registering under the Master's TTL. The coordinator is
         // restored to Connected+sharing when the process logs "Starting RPC server".
         lastPairedMasterHostPort?.let { startMasterHeartbeatLoop(it, tel.usbLoopbackOnly) }
     }
+
+    // ---- WorkerRuntimeOps: transactional reconnect seam driven by [WorkerRuntimeSupervisor] ----
+    // Each method delegates to the existing runtime primitives and is only invoked
+    // while BuildConfig.SILICA_SUPERVISOR_RECONNECT is on. The automatic crash-recovery
+    // watchdog (Vulkan fallback, OOM latch, thermal pause) is never bypassed.
+
+    override suspend fun quiesce() {
+        // Stop periodic master registration so a reconnect transaction never races an
+        // in-flight heartbeat; the transaction's one-shot register() re-advertises after bind.
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
+    override suspend fun teardown(reason: String) {
+        // stopWorkerAndFreeRam is idempotent (jobs/sockets/processes are null-safe).
+        stopWorkerAndFreeRam(reason)
+    }
+
+    override suspend fun bind(): BindOutcome {
+        val tel = _telemetry.value
+        // startWorkerPipeline synchronously sets workerState=PROBING before spawning the
+        // native server; the spawn loop then drives it to RUNNING_USB/RUNNING_WIFI on port bind.
+        startWorkerPipeline(usbOnly = tel.usbLoopbackOnly, clusterSecret = tel.clusterSecret)
+        val deadline = System.currentTimeMillis() + WORKER_BIND_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            delay(SUPERVISOR_BIND_POLL_MS)
+            val state = _telemetry.value.workerState
+            if (state == WorkerRunState.RUNNING_USB || state == WorkerRunState.RUNNING_WIFI) {
+                return BindOutcome.Bound
+            }
+            if (state == WorkerRunState.STOPPED) {
+                return BindOutcome.Failed("worker pipeline stopped before ready")
+            }
+        }
+        return BindOutcome.Failed("bind timed out after ${WORKER_BIND_TIMEOUT_MS}ms waiting for worker ready")
+    }
+
+    override suspend fun register() {
+        val master = lastPairedMasterHostPort ?: return
+        notifyMasterViaUdpOrHttp(master, _telemetry.value.usbLoopbackOnly)
+    }
+
+    override suspend fun resumeHeartbeat() {
+        val master = lastPairedMasterHostPort ?: return
+        startMasterHeartbeatLoop(master, _telemetry.value.usbLoopbackOnly)
+    }
+
+    override suspend fun deferReason(): String? = computeDeferReason(_telemetry.value)
+
+    override fun isAlive(): Boolean =
+        nativeProcess?.isAlive == true || secondaryCpuProcess?.isAlive == true
 
     fun stopWorkerAndFreeRam(reason: String = "Manual Stop") {
         pipelineInitJob?.cancel()
