@@ -42,7 +42,6 @@ use routes::{chat::*, cluster::*, engine::*, ops::*};
 use rust_embed::RustEmbed;
 use state::*;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -172,6 +171,15 @@ async fn main() {
         );
         std::process::exit(2);
     }
+    if crate::protocol::is_default_cluster_secret(&cluster_secret) {
+        // Loopback-only allowance: the default secret is a development convenience,
+        // never a security boundary. Surface it loudly so a loopback master is not
+        // mistaken for a hardened deployment.
+        tracing::warn!(
+            "CLUSTER_SECRET is the well-known development default; acceptable ONLY for loopback dev. \
+             Set a strong CLUSTER_SECRET before exposing this master to any network."
+        );
+    }
     spawn_udp_discovery_responder(port, &bind_host);
 
     let history_store = ClusterHistoryStore::load_or_default(&ClusterHistoryStore::default_path());
@@ -179,17 +187,10 @@ async fn main() {
     let state = AppState {
         registry: WorkerRegistry::new(cluster_secret.clone()),
         engine: Arc::new(EngineSupervisor::new()),
-        upstream_pool: UpstreamPool::default(),
-        registered_replicas: Arc::new(RwLock::new(Vec::new())),
-        auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
-        indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-        blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        routing: RoutingState::new(),
+        models: ModelState::new(),
         webgpu_queue: WebGpuTaskQueue::default(),
-        history: Arc::new(RwLock::new(history_store)),
-        last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
-        chat_sessions: Arc::new(RwLock::new(chat_session_store)),
-        active_card: Arc::new(RwLock::new(None)),
-        load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+        learning: LearningState::with_stores(history_store, chat_session_store),
         cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
         http_client: reqwest::Client::builder()
             .no_proxy()
@@ -213,19 +214,8 @@ async fn main() {
             builder.build().expect("reqwest stream client")
         },
         api_token,
-        benchmarks: Arc::new(RwLock::new(Vec::new())),
-        failover_url: Arc::new(RwLock::new(None)),
-        hw_cache: Arc::new(RwLock::new(None)),
-        adb_cache: Arc::new(RwLock::new(None)),
-        snapshot_cache: Arc::new(RwLock::new(None)),
-        reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-        reload_active_job: Arc::new(RwLock::new(None)),
-        reload_job_seq: Arc::new(AtomicU64::new(1)),
-        reload_event_seq: Arc::new(AtomicU64::new(1)),
-        assignment_epoch: Arc::new(AtomicU64::new(1)),
-        reload_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
-        baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+        caches: CacheStore::new(),
+        reload: ReloadState::new(),
         pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
         cluster_secret,
         boot_id: generate_boot_id(),
@@ -245,7 +235,7 @@ async fn main() {
             let tunnels = tokio::task::spawn_blocking(ensure_adb_connect)
                 .await
                 .unwrap_or_default();
-            *connect_state.adb_cache.write().await = Some((std::time::Instant::now(), tunnels));
+            connect_state.caches.set_adb_tunnels(tunnels).await;
             invalidate_snapshot_cache(&connect_state).await;
         });
     }
@@ -257,9 +247,9 @@ async fn main() {
             context,
             &kvq,
         ) {
-            *state.active_card.write().await = Some(card);
+            *state.models.active_card.write().await = Some(card);
             if let Ok(config) = serde_json::from_value::<ModelLoadConfig>(persisted.tuning_config) {
-                *state.load_config.write().await = config;
+                *state.models.load_config.write().await = config;
             }
         }
     }
@@ -389,10 +379,9 @@ async fn main() {
                     tokio::task::spawn_blocking(move || ensure_adb_tunnels_only(port)).await
                 {
                     if !tunnels.is_empty() {
-                        *adb_state.adb_cache.write().await =
-                            Some((std::time::Instant::now(), tunnels.clone()));
+                        adb_state.caches.set_adb_tunnels(tunnels.clone()).await;
                         let busy_generating = adb_state.engine.turns.active_turns() > 0
-                            || adb_state.reload_active_job.read().await.is_some();
+                            || adb_state.reload.active_job.read().await.is_some();
                         if !busy_generating {
                             let workers = adb_state.registry.active_verified_workers().await;
                             for tunnel in tunnels {
@@ -444,12 +433,11 @@ async fn main() {
 mod tests {
     use super::*;
     use crate::auth::{constant_time_eq, crc8, pairing_payload};
-    use crate::chat_sessions::ChatSessionStore;
     use crate::gguf::GgufModelCard;
     use crate::planner::{LinkTransport, LiveNodeInput, NodeOs};
     use axum::extract::State;
     use axum::http::HeaderMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn tuning_patch_preserves_unrelated_fields() {
@@ -501,34 +489,16 @@ mod tests {
         let state = AppState {
             registry: WorkerRegistry::new(test_secret.clone()),
             engine: Arc::new(EngineSupervisor::new()),
-            upstream_pool: UpstreamPool::default(),
-            registered_replicas: Arc::new(RwLock::new(Vec::new())),
-            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
-            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            routing: RoutingState::new(),
+            models: ModelState::new(),
             webgpu_queue: WebGpuTaskQueue::default(),
-            history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
-            last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
-            chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
-            active_card: Arc::new(RwLock::new(None)),
-            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            learning: LearningState::default(),
             cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
             http_client: reqwest::Client::new(),
             stream_http_client: reqwest::Client::new(),
             api_token: Some("lan-bearer-token-99".to_string()),
-            benchmarks: Arc::new(RwLock::new(Vec::new())),
-            failover_url: Arc::new(RwLock::new(None)),
-            hw_cache: Arc::new(RwLock::new(None)),
-            adb_cache: Arc::new(RwLock::new(None)),
-            snapshot_cache: Arc::new(RwLock::new(None)),
-            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            reload_active_job: Arc::new(RwLock::new(None)),
-            reload_job_seq: Arc::new(AtomicU64::new(1)),
-            reload_event_seq: Arc::new(AtomicU64::new(1)),
-            assignment_epoch: Arc::new(AtomicU64::new(1)),
-            reload_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
-            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+            caches: CacheStore::new(),
+            reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cluster_secret: test_secret.clone(),
             boot_id: generate_boot_id(),
@@ -886,34 +856,16 @@ mod tests {
         let state = AppState {
             registry: WorkerRegistry::new("test-secret".to_string()),
             engine: Arc::new(EngineSupervisor::new()),
-            upstream_pool: UpstreamPool::default(),
-            registered_replicas: Arc::new(RwLock::new(Vec::new())),
-            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
-            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            routing: RoutingState::new(),
+            models: ModelState::new(),
             webgpu_queue: WebGpuTaskQueue::default(),
-            history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
-            last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
-            chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
-            active_card: Arc::new(RwLock::new(None)),
-            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            learning: LearningState::default(),
             cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
             http_client: reqwest::Client::new(),
             stream_http_client: reqwest::Client::new(),
             api_token: None,
-            benchmarks: Arc::new(RwLock::new(Vec::new())),
-            failover_url: Arc::new(RwLock::new(None)),
-            hw_cache: Arc::new(RwLock::new(None)),
-            adb_cache: Arc::new(RwLock::new(None)),
-            snapshot_cache: Arc::new(RwLock::new(None)),
-            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            reload_active_job: Arc::new(RwLock::new(None)),
-            reload_job_seq: Arc::new(AtomicU64::new(1)),
-            reload_event_seq: Arc::new(AtomicU64::new(1)),
-            assignment_epoch: Arc::new(AtomicU64::new(1)),
-            reload_in_progress: Arc::new(AtomicBool::new(false)),
-            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
-            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+            caches: CacheStore::new(),
+            reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cluster_secret: "test-secret".to_string(),
             boot_id: generate_boot_id(),
@@ -921,6 +873,7 @@ mod tests {
             port: 3000,
         };
         state
+            .routing
             .upstream_pool
             .sync_backends(vec![
                 (url1, "r1".to_string(), 10.0),
@@ -964,13 +917,14 @@ mod tests {
             hits_r2.load(Ordering::Acquire) >= 1,
             "r2 should have been tried once before marking unhealthy"
         );
-        let snap = state.upstream_pool.snapshot_json().await;
+        let snap = state.routing.upstream_pool.snapshot_json().await;
         for entry in snap {
             assert_eq!(entry["activeTurns"], 0);
         }
 
         // Prefill-aware routing: heavy/vision prompts prefer master-host; WebGpuTaskQueue completes tasks.
         state
+            .routing
             .upstream_pool
             .sync_backends(vec![
                 (
@@ -986,6 +940,7 @@ mod tests {
             ])
             .await;
         state
+            .routing
             .upstream_pool
             .update_ema_split("http://127.0.0.1:18080", 25.0, Some(600.0))
             .await;
@@ -1001,6 +956,7 @@ mod tests {
         let heavy_profile = classify_chat_request(&heavy_req);
         assert!(heavy_profile.is_heavy_prefill());
         let (chosen_heavy, heavy_guard) = state
+            .routing
             .upstream_pool
             .select_backend_for_request(&[], Some(&heavy_profile))
             .await
@@ -1010,6 +966,7 @@ mod tests {
             "messages": [{ "role": "user", "content": "hi" }]
         }));
         let (chosen_short, short_guard) = state
+            .routing
             .upstream_pool
             .select_backend_for_request(&[], Some(&short_profile))
             .await
@@ -1092,34 +1049,16 @@ mod tests {
         let state = AppState {
             registry: WorkerRegistry::new(secret.to_string()),
             engine: Arc::new(EngineSupervisor::new()),
-            upstream_pool: UpstreamPool::default(),
-            registered_replicas: Arc::new(RwLock::new(Vec::new())),
-            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
-            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            routing: RoutingState::new(),
+            models: ModelState::new(),
             webgpu_queue: WebGpuTaskQueue::default(),
-            history: Arc::new(RwLock::new(ClusterHistoryStore::default())),
-            last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
-            chat_sessions: Arc::new(RwLock::new(ChatSessionStore::default())),
-            active_card: Arc::new(RwLock::new(None)),
-            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            learning: LearningState::default(),
             cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
             http_client: reqwest::Client::new(),
             stream_http_client: reqwest::Client::new(),
             api_token: None,
-            benchmarks: Arc::new(RwLock::new(Vec::new())),
-            failover_url: Arc::new(RwLock::new(None)),
-            hw_cache: Arc::new(RwLock::new(None)),
-            adb_cache: Arc::new(RwLock::new(None)),
-            snapshot_cache: Arc::new(RwLock::new(None)),
-            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            reload_active_job: Arc::new(RwLock::new(None)),
-            reload_job_seq: Arc::new(AtomicU64::new(1)),
-            reload_event_seq: Arc::new(AtomicU64::new(1)),
-            assignment_epoch: Arc::new(AtomicU64::new(1)),
-            reload_in_progress: Arc::new(AtomicBool::new(false)),
-            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
-            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+            caches: CacheStore::new(),
+            reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cluster_secret: secret.to_string(),
             boot_id: generate_boot_id(),

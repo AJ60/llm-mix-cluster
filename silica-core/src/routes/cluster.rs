@@ -41,7 +41,10 @@ pub async fn beacon_handler(State(state): State<AppState>) -> impl IntoResponse 
         "port": state.port,
         "masterPort": state.port,
         "rpcPort": 50052,
-        "protocolVersion": 9,
+        // Honest protocol advertisement: the master speaks the v11 HMAC handshake
+        // (and nothing else). The legacy value 9 was never consumed by any worker
+        // (Android parses only masterPort/port) and misadvertised the wire version.
+        "protocolVersion": crate::protocol::HANDSHAKE_VERSION_V11,
         "handshakeVersion": crate::protocol::HANDSHAKE_VERSION_V11,
         "authRequired": state.api_token.is_some(),
     }))
@@ -63,7 +66,7 @@ pub async fn cluster_connect_handler(State(state): State<AppState>) -> impl Into
                 .into_response();
         }
     };
-    *state.adb_cache.write().await = Some((std::time::Instant::now(), tunnels.clone()));
+    state.caches.set_adb_tunnels(tunnels.clone()).await;
     invalidate_snapshot_cache(&state).await;
     Json(serde_json::json!({
         "ok": true,
@@ -74,7 +77,7 @@ pub async fn cluster_connect_handler(State(state): State<AppState>) -> impl Into
 }
 
 pub async fn cluster_calibrate_handler(State(state): State<AppState>) -> impl IntoResponse {
-    *state.hw_cache.write().await = None;
+    state.caches.invalidate_hardware().await;
     let hw = cached_hardware(&state).await;
     let mem_bw_gbps = crate::hardware::measure_host_mem_bw_gbps();
     let (cpu_tflops, cpu_score) = crate::hardware::cached_cpu_compute_tflops(hw.big_cores);
@@ -269,7 +272,7 @@ pub async fn register_worker_handler(
         Ok(node) => {
             invalidate_snapshot_cache(&state).await;
             let snapshot = build_snapshot(&state).await;
-            let epoch = state.assignment_epoch.load(Ordering::Relaxed);
+            let epoch = state.reload.assignment_epoch.load(Ordering::Relaxed);
             let payload = build_register_worker_payload(&node, snapshot, epoch);
             (StatusCode::OK, Json(payload)).into_response()
         }
@@ -478,7 +481,7 @@ pub async fn tuning_auto_apply_handler(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    let mut cfg = state.load_config.read().await.clone();
+    let mut cfg = state.models.load_config.read().await.clone();
     let patch_source = payload
         .get("tuningConfig")
         .or_else(|| payload.get("patch"))
@@ -491,7 +494,7 @@ pub async fn tuning_auto_apply_handler(
     let status = state.engine.status().await;
 
     if reload_requested && status.running {
-        if let Some(card) = state.active_card.read().await.clone() {
+        if let Some(card) = state.models.active_card.read().await.clone() {
             let (code, Json(mut body)) =
                 execute_transactional_reload(state.clone(), card, cfg, false).await;
             if let Some(obj) = body.as_object_mut() {
@@ -501,8 +504,11 @@ pub async fn tuning_auto_apply_handler(
         }
     }
 
-    *state.load_config.write().await = cfg;
-    state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+    *state.models.load_config.write().await = cfg;
+    state
+        .reload
+        .assignment_epoch
+        .fetch_add(1, Ordering::Relaxed);
     invalidate_snapshot_cache(&state).await;
     (
         StatusCode::OK,
@@ -689,7 +695,7 @@ pub async fn tuning_advice_handler(State(state): State<AppState>) -> impl IntoRe
         .get("tuningAdvice")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({ "healthScore": 50, "items": [] }));
-    let cfg = state.load_config.read().await.clone();
+    let cfg = state.models.load_config.read().await.clone();
     Json(serde_json::json!({ "ok": true, "advice": advice, "recommendedConfig": cfg }))
 }
 

@@ -235,7 +235,14 @@ impl EngineSupervisor {
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|secs| *secs > 0)
-                .unwrap_or(120),
+                .unwrap_or(60),
+        );
+        let health_poll_interval = Duration::from_millis(
+            std::env::var("SILICA_ENGINE_HEALTH_POLL_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .unwrap_or(250),
         );
         loop {
             if self.generation.load(Ordering::Acquire) != generation {
@@ -282,7 +289,7 @@ impl EngineSupervisor {
                 }
                 Err(_) => {}
             }
-            tokio::time::sleep(Duration::from_millis(750)).await;
+            tokio::time::sleep(health_poll_interval).await;
         }
     }
 
@@ -693,6 +700,7 @@ impl EngineSupervisor {
                                         "Post-ready RPC worker failure: {}",
                                         reason.trim()
                                     )),
+                                    ready_timeout: None,
                                 },
                             )
                             .await;
@@ -705,9 +713,14 @@ impl EngineSupervisor {
     /// Drains active turns briefly, terminates the supervised child, and marks the engine offline.
     pub async fn stop(&self) -> Result<EngineStatus, String> {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        let stop_drain_secs = std::env::var("SILICA_ENGINE_STOP_DRAIN_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(2);
         let _ = self
             .turns
-            .drain_until_turn_boundary(Duration::from_secs(5))
+            .drain_until_turn_boundary(Duration::from_secs(stop_drain_secs))
             .await;
         let _op_guard = self.op_lock.lock().await;
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -721,7 +734,7 @@ impl EngineSupervisor {
             }
         }
         if had_child {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         self.turns.resume_accepting();
         let mut st = self.status.lock().await;
@@ -767,6 +780,7 @@ impl EngineSupervisor {
         models_max: u32,
         context_length: u32,
         drain_grace: Duration,
+        ready_timeout: Option<Duration>,
     ) -> Result<EngineStatus, String> {
         let args = Self::build_router_mode_args(models_dir, models_max, 8080, context_length);
         self.hot_reload_llama_server(
@@ -775,6 +789,7 @@ impl EngineSupervisor {
             format!("router:{}", models_dir),
             false,
             drain_grace,
+            ready_timeout,
         )
         .await
     }
@@ -786,6 +801,7 @@ impl EngineSupervisor {
         model_name: String,
         has_mmproj: bool,
         drain_grace: Duration,
+        ready_timeout: Option<Duration>,
     ) -> Result<EngineStatus, String> {
         self.hot_reload_llama_server_with_fallback(
             binary,
@@ -794,10 +810,15 @@ impl EngineSupervisor {
             has_mmproj,
             drain_grace,
             None,
+            ready_timeout,
         )
         .await
     }
 
+    // Cohesive supervise-and-spawn parameter set (binary + tuned CLI + model
+    // identity + drain/readiness timing + fallback reason); bundling into a
+    // struct would obscure the call sites in routes/engine.rs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn hot_reload_llama_server_with_fallback(
         &self,
         binary: &str,
@@ -806,6 +827,7 @@ impl EngineSupervisor {
         has_mmproj: bool,
         drain_grace: Duration,
         rpc_fallback_reason: Option<String>,
+        ready_timeout: Option<Duration>,
     ) -> Result<EngineStatus, String> {
         // Cancel any sleeping exit/ready waiter before waiting on op_lock so external reloads win cleanly.
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -820,6 +842,7 @@ impl EngineSupervisor {
                 allow_safe_retry: true,
                 allow_master_only: rpc_fallback_reason.is_none(),
                 rpc_fallback_reason,
+                ready_timeout,
             },
         )
         .await
@@ -861,14 +884,14 @@ impl EngineSupervisor {
             }
         }
         if had_prev {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let release_deadline = std::time::Instant::now() + Duration::from_secs(3);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let release_deadline = std::time::Instant::now() + Duration::from_secs(1);
             let port_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
             while std::time::Instant::now() < release_deadline
-                && std::net::TcpStream::connect_timeout(&port_addr, Duration::from_millis(80))
+                && std::net::TcpStream::connect_timeout(&port_addr, Duration::from_millis(50))
                     .is_ok()
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
 
@@ -962,13 +985,19 @@ impl EngineSupervisor {
                 let _ = self.events_tx.send(st.last_event.clone());
                 drop(st);
 
-                let ready_timeout = std::env::var("SILICA_ENGINE_READY_TIMEOUT_SECS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(180);
-                let ready = self
-                    .wait_for_engine_ready(generation, Duration::from_secs(ready_timeout))
-                    .await;
+                let env_ready_timeout = Duration::from_secs(
+                    std::env::var("SILICA_ENGINE_READY_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(90),
+                );
+                // Caller-supplied ceiling (RPC worker count / link type aware) may
+                // raise — never lower — the env floor.
+                let ready_timeout = policy
+                    .ready_timeout
+                    .map(|t| t.max(env_ready_timeout))
+                    .unwrap_or(env_ready_timeout);
+                let ready = self.wait_for_engine_ready(generation, ready_timeout).await;
 
                 if !ready {
                     {
@@ -1000,7 +1029,7 @@ impl EngineSupervisor {
                     } else {
                         format!(
                             "llama-server failed to become ready within {}s | {}",
-                            ready_timeout,
+                            ready_timeout.as_secs(),
                             short_tail.replace('\n', " ")
                         )
                     };
@@ -1063,6 +1092,7 @@ impl EngineSupervisor {
                                     allow_safe_retry: true,
                                     allow_master_only: false,
                                     rpc_fallback_reason: Some(rpc_reason),
+                                    ready_timeout: policy.ready_timeout,
                                 },
                             ))
                             .await
@@ -1093,6 +1123,7 @@ impl EngineSupervisor {
                                     allow_safe_retry: false,
                                     allow_master_only: policy.allow_master_only,
                                     rpc_fallback_reason: policy.rpc_fallback_reason.clone(),
+                                    ready_timeout: policy.ready_timeout,
                                 },
                             ))
                             .await
@@ -1161,6 +1192,10 @@ struct ReloadPolicy {
     allow_safe_retry: bool,
     allow_master_only: bool,
     rpc_fallback_reason: Option<String>,
+    /// Caller-supplied engine readiness ceiling (e.g. scaled by RPC worker count
+    /// and link type). Never shortens the `SILICA_ENGINE_READY_TIMEOUT_SECS`
+    /// floor; it only raises it for large distributed topologies.
+    ready_timeout: Option<Duration>,
 }
 
 /// Minimum patched `llama.cpp` sequential build (`v1.1.1` = b12977, fixing CVE-2026-137567 & CVE-2026-137057).
@@ -1746,6 +1781,7 @@ mod tests {
             allow_safe_retry: true,
             allow_master_only: false,
             rpc_fallback_reason: Some("RPC0 peer closed".to_string()),
+            ready_timeout: None,
         };
         {
             let mut st = supervisor.status.lock().await;
@@ -1763,6 +1799,7 @@ mod tests {
             allow_safe_retry: true,
             allow_master_only: true,
             rpc_fallback_reason: None,
+            ready_timeout: None,
         };
         {
             let mut st = supervisor.status.lock().await;

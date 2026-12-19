@@ -26,6 +26,43 @@ pub type AdbCache = Arc<RwLock<Option<(std::time::Instant, Vec<AdbTunnelMapping>
 
 pub type SnapshotCache = Arc<RwLock<Option<(std::time::Instant, serde_json::Value)>>>;
 
+/// Freshness window for the host-hardware probe and ADB-tunnel-scan caches.
+const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(5);
+const ADB_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Grouped TTL caches owned by `AppState`: host-hardware probe, ADB tunnel
+/// scan, and the UI cluster snapshot. Keeping the three
+/// `Arc<RwLock<Option<(Instant, T)>>>` slots in one struct makes the cache
+/// boundary explicit (AppState decomposition increment 1.1a) and gives future
+/// domain-service extraction a natural home for cache behavior.
+#[derive(Clone, Default)]
+pub struct CacheStore {
+    pub hw: HwCache,
+    pub adb: AdbCache,
+    pub snapshot: SnapshotCache,
+}
+
+impl CacheStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop the cached UI snapshot so the next `build_snapshot` recomputes.
+    pub async fn invalidate_snapshot(&self) {
+        *self.snapshot.write().await = None;
+    }
+
+    /// Force a fresh host-hardware probe on the next `cached_hardware`.
+    pub async fn invalidate_hardware(&self) {
+        *self.hw.write().await = None;
+    }
+
+    /// Replace the cached ADB tunnel scan results (takes ownership).
+    pub async fn set_adb_tunnels(&self, tunnels: Vec<AdbTunnelMapping>) {
+        *self.adb.write().await = Some((std::time::Instant::now(), tunnels));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UpstreamBackend {
     pub url: String,
@@ -357,38 +394,116 @@ impl WebGpuTaskQueue {
     }
 }
 
+/// Grouped reload-orchestration state owned by `AppState` (decomposition
+/// increment 1.1b): the job registry + active-job pointer + sequence counters +
+/// assignment epoch + in-progress flag, plus the engine-stopped RAM/VRAM
+/// headroom baselines that stabilize live replans during reloads. Owned by the
+/// service so handlers address one cohesive unit (`state.reload.*`).
+#[derive(Clone)]
+pub struct ReloadState {
+    pub jobs: Arc<RwLock<std::collections::HashMap<String, ReloadJob>>>,
+    pub active_job: Arc<RwLock<Option<String>>>,
+    pub job_seq: Arc<AtomicU64>,
+    pub event_seq: Arc<AtomicU64>,
+    pub assignment_epoch: Arc<AtomicU64>,
+    pub in_progress: Arc<std::sync::atomic::AtomicBool>,
+    pub baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
+    pub baseline_master_ram_free_mb: Arc<RwLock<Option<f64>>>,
+}
+
+impl ReloadState {
+    /// Sequence counters and the epoch start at 1 (never 0) to match the
+    /// historical inline AppState construction.
+    pub fn new() -> Self {
+        Self {
+            jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            active_job: Arc::new(RwLock::new(None)),
+            job_seq: Arc::new(AtomicU64::new(1)),
+            event_seq: Arc::new(AtomicU64::new(1)),
+            assignment_epoch: Arc::new(AtomicU64::new(1)),
+            in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
+            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+        }
+    }
+}
+
+/// Grouped routing/replica state owned by `AppState` (decomposition
+/// increment 1.1c): upstream pool, registered replicas, auto-deployed
+/// replicas, and failover URL. Handlers address one cohesive unit
+/// (`state.routing.*`).
+#[derive(Clone, Default)]
+pub struct RoutingState {
+    pub upstream_pool: UpstreamPool,
+    pub registered_replicas: Arc<RwLock<Vec<(String, String, f64)>>>,
+    pub auto_deployed_replicas: Arc<RwLock<Vec<AutoDeployedReplica>>>,
+    pub failover_url: Arc<RwLock<Option<String>>>,
+}
+
+impl RoutingState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Grouped model state owned by `AppState` (decomposition increment 1.1d):
+/// the active GGUF card, the tuning/load config, the fingerprint→path blob
+/// index, and the fingerprint→(len, sha256) digest cache. Handlers address one
+/// cohesive unit (`state.models.*`).
+#[derive(Clone, Default)]
+pub struct ModelState {
+    pub active_card: Arc<RwLock<Option<GgufModelCard>>>,
+    pub load_config: Arc<RwLock<ModelLoadConfig>>,
+    pub indexed_model_blobs: Arc<RwLock<std::collections::HashMap<String, std::path::PathBuf>>>,
+    pub blob_sha256_cache: Arc<RwLock<std::collections::HashMap<String, (u64, String)>>>,
+}
+
+impl ModelState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Grouped learning/persistence state owned by `AppState` (decomposition
+/// increment 1.1e): the cluster history store + its throttled save epoch,
+/// the chat session store, and the benchmark results buffer. Handlers address
+/// one cohesive unit (`state.learning.*`).
+#[derive(Clone, Default)]
+pub struct LearningState {
+    pub history: Arc<RwLock<ClusterHistoryStore>>,
+    pub last_history_save_epoch_s: Arc<AtomicU64>,
+    pub chat_sessions: Arc<RwLock<ChatSessionStore>>,
+    pub benchmarks: Arc<RwLock<Vec<serde_json::Value>>>,
+}
+
+impl LearningState {
+    /// Construct from stores loaded from disk at startup (the load path owns
+    /// persistence rehydration; everything else defaults). Test and default
+    /// construction go through `LearningState::default()`.
+    pub fn with_stores(history: ClusterHistoryStore, chat_sessions: ChatSessionStore) -> Self {
+        Self {
+            history: Arc::new(RwLock::new(history)),
+            last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
+            chat_sessions: Arc::new(RwLock::new(chat_sessions)),
+            benchmarks: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub registry: WorkerRegistry,
     pub engine: Arc<EngineSupervisor>,
-    pub upstream_pool: UpstreamPool,
-    pub registered_replicas: Arc<RwLock<Vec<(String, String, f64)>>>,
-    pub auto_deployed_replicas: Arc<RwLock<Vec<AutoDeployedReplica>>>,
-    pub indexed_model_blobs: Arc<RwLock<std::collections::HashMap<String, std::path::PathBuf>>>,
-    pub blob_sha256_cache: Arc<RwLock<std::collections::HashMap<String, (u64, String)>>>,
+    pub routing: RoutingState,
+    pub models: ModelState,
+    pub learning: LearningState,
     pub webgpu_queue: WebGpuTaskQueue,
-    pub history: Arc<RwLock<ClusterHistoryStore>>,
-    pub last_history_save_epoch_s: Arc<AtomicU64>,
-    pub chat_sessions: Arc<RwLock<ChatSessionStore>>,
-    pub active_card: Arc<RwLock<Option<GgufModelCard>>>,
-    pub load_config: Arc<RwLock<ModelLoadConfig>>,
     pub cluster_mode: Arc<RwLock<String>>,
     pub http_client: reqwest::Client,
     pub stream_http_client: reqwest::Client,
     pub api_token: Option<String>,
-    pub benchmarks: Arc<RwLock<Vec<serde_json::Value>>>,
-    pub failover_url: Arc<RwLock<Option<String>>>,
-    pub hw_cache: HwCache,
-    pub adb_cache: AdbCache,
-    pub snapshot_cache: SnapshotCache,
-    pub reload_jobs: Arc<RwLock<std::collections::HashMap<String, ReloadJob>>>,
-    pub reload_active_job: Arc<RwLock<Option<String>>>,
-    pub reload_job_seq: Arc<AtomicU64>,
-    pub reload_event_seq: Arc<AtomicU64>,
-    pub assignment_epoch: Arc<AtomicU64>,
-    pub reload_in_progress: Arc<std::sync::atomic::AtomicBool>,
-    pub baseline_master_vram_free_mb: Arc<RwLock<Option<f64>>>,
-    pub baseline_master_ram_free_mb: Arc<RwLock<Option<f64>>>,
+    pub caches: CacheStore,
+    pub reload: ReloadState,
     pub pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
     pub cluster_secret: String,
     pub boot_id: String,
@@ -439,8 +554,8 @@ pub fn load_cluster_state() -> Option<PersistedClusterState> {
 }
 
 pub async fn save_cluster_state(state: &AppState) {
-    let card = state.active_card.read().await.clone();
-    let config = state.load_config.read().await.clone();
+    let card = state.models.active_card.read().await.clone();
+    let config = state.models.load_config.read().await.clone();
     let Some(card) = card else {
         return;
     };
@@ -461,22 +576,22 @@ pub async fn save_cluster_state(state: &AppState) {
 
 pub async fn cached_hardware(state: &AppState) -> hardware::HostHardwareSnapshot {
     let now = std::time::Instant::now();
-    if let Some((timestamp, snapshot)) = state.hw_cache.read().await.as_ref() {
-        if now.duration_since(*timestamp) < Duration::from_secs(5) {
+    if let Some((timestamp, snapshot)) = state.caches.hw.read().await.as_ref() {
+        if now.duration_since(*timestamp) < HARDWARE_CACHE_TTL {
             return snapshot.clone();
         }
     }
     let snapshot = tokio::task::spawn_blocking(probe_real_host_hardware)
         .await
         .unwrap_or_else(|_| probe_real_host_hardware());
-    *state.hw_cache.write().await = Some((now, snapshot.clone()));
+    *state.caches.hw.write().await = Some((now, snapshot.clone()));
     snapshot
 }
 
 pub async fn cached_adb_tunnels(state: &AppState) -> Vec<AdbTunnelMapping> {
     let now = std::time::Instant::now();
-    if let Some((timestamp, tunnels)) = state.adb_cache.read().await.as_ref() {
-        if now.duration_since(*timestamp) < Duration::from_secs(5) {
+    if let Some((timestamp, tunnels)) = state.caches.adb.read().await.as_ref() {
+        if now.duration_since(*timestamp) < ADB_CACHE_TTL {
             return tunnels.clone();
         }
     }
@@ -490,7 +605,7 @@ pub async fn cached_adb_tunnels(state: &AppState) -> Vec<AdbTunnelMapping> {
         Ok(Ok(tunnels)) => tunnels,
         _ => Vec::new(),
     };
-    *state.adb_cache.write().await = Some((now, tunnels.clone()));
+    *state.caches.adb.write().await = Some((now, tunnels.clone()));
     tunnels
 }
 
@@ -563,7 +678,7 @@ pub fn measured_mem_bw_gbps() -> f64 {
 }
 
 pub async fn inspect_context(state: &AppState) -> (u32, String) {
-    let config = state.load_config.read().await;
+    let config = state.models.load_config.read().await;
     (config.context_length, config.kv_cache_quant.clone())
 }
 
@@ -574,9 +689,9 @@ pub async fn inspect_context(state: &AppState) -> (u32, String) {
 /// - 10-second SSE `: keepalive\n\n` heartbeats during long prompt prefills
 pub async fn sync_upstream_pool_from_state(state: &AppState) {
     let status = state.engine.status().await;
-    let failover = state.failover_url.read().await.clone();
-    let replicas = state.registered_replicas.read().await.clone();
-    let auto_replicas = state.auto_deployed_replicas.read().await.clone();
+    let failover = state.routing.failover_url.read().await.clone();
+    let replicas = state.routing.registered_replicas.read().await.clone();
+    let auto_replicas = state.routing.auto_deployed_replicas.read().await.clone();
     let mut entries: Vec<(String, String, f64)> = Vec::new();
     if let Some(url) = status.upstream_url {
         entries.push((url, "master-host".to_string(), 15.0));
@@ -590,7 +705,7 @@ pub async fn sync_upstream_pool_from_state(state: &AppState) {
     if let Some(furl) = failover {
         entries.push((furl, "failover".to_string(), 5.0));
     }
-    state.upstream_pool.sync_backends(entries).await;
+    state.routing.upstream_pool.sync_backends(entries).await;
 }
 
 pub fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
@@ -682,14 +797,14 @@ pub fn model_card_to_preset(card: &GgufModelCard) -> serde_json::Value {
 pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
     let hw = cached_hardware(state).await;
     let eng_running = state.engine.status().await.running;
-    let reloading = state.reload_in_progress.load(Ordering::Acquire);
+    let reloading = state.reload.in_progress.load(Ordering::Acquire);
     let (effective_vram_free_mb, effective_ram_free_mb) = if !eng_running && !reloading {
-        *state.baseline_master_vram_free_mb.write().await = Some(hw.vram_free_mb);
-        *state.baseline_master_ram_free_mb.write().await = Some(hw.available_ram_mb);
+        *state.reload.baseline_master_vram_free_mb.write().await = Some(hw.vram_free_mb);
+        *state.reload.baseline_master_ram_free_mb.write().await = Some(hw.available_ram_mb);
         (hw.vram_free_mb, hw.available_ram_mb)
     } else {
-        let base_vram = *state.baseline_master_vram_free_mb.read().await;
-        let base_ram = *state.baseline_master_ram_free_mb.read().await;
+        let base_vram = *state.reload.baseline_master_vram_free_mb.read().await;
+        let base_ram = *state.reload.baseline_master_ram_free_mb.read().await;
         (
             base_vram.unwrap_or(hw.vram_free_mb).max(hw.vram_free_mb),
             base_ram
@@ -702,6 +817,7 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         _ => NodeOs::Linux,
     };
     let disk_read_estimate = state
+        .models
         .active_card
         .read()
         .await
@@ -1057,7 +1173,7 @@ pub fn plan_to_ui(
 pub const SNAPSHOT_TTL: Duration = Duration::from_millis(750);
 
 pub async fn invalidate_snapshot_cache(state: &AppState) {
-    *state.snapshot_cache.write().await = None;
+    state.caches.invalidate_snapshot().await;
 }
 
 pub fn snapshot_etag(value: &serde_json::Value) -> String {
@@ -1107,7 +1223,7 @@ pub fn compute_snapshot_plan(
 
 pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
     {
-        let cache = state.snapshot_cache.read().await;
+        let cache = state.caches.snapshot.read().await;
         if let Some((created, value)) = cache.as_ref() {
             if created.elapsed() < SNAPSHOT_TTL {
                 return value.clone();
@@ -1115,8 +1231,8 @@ pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
         }
     }
     let eng = state.engine.status().await;
-    let card = state.active_card.read().await.clone();
-    let cfg = state.load_config.read().await.clone();
+    let card = state.models.active_card.read().await.clone();
+    let cfg = state.models.load_config.read().await.clone();
     let cluster_mode = state.cluster_mode.read().await.clone();
     let nodes = collect_nodes(state).await;
     let mut learned_profile = serde_json::Value::Null;
@@ -1136,7 +1252,7 @@ pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
             .as_ref()
             .map(|p| serde_json::to_value(p).unwrap_or(serde_json::Value::Null))
             .unwrap_or(serde_json::Value::Null);
-        let assignment_epoch = state.assignment_epoch.load(Ordering::Relaxed);
+        let assignment_epoch = state.reload.assignment_epoch.load(Ordering::Relaxed);
         let computed = compute_snapshot_plan(
             card,
             &nodes,
@@ -1292,13 +1408,13 @@ pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
         "plan": plan,
         "tuningAdvice": tuning_advice,
         "connectedWorkers": connected_workers,
-        "assignmentEpoch": state.assignment_epoch.load(Ordering::Relaxed),
+        "assignmentEpoch": state.reload.assignment_epoch.load(Ordering::Relaxed),
         "simulationConfig": default_simulation_config(),
         "vmLabProcesses": [],
         "lastVmVerificationReport": serde_json::Value::Null,
         "updatedAt": iso8601_now(),
     });
-    *state.snapshot_cache.write().await = Some((std::time::Instant::now(), snapshot.clone()));
+    *state.caches.snapshot.write().await = Some((std::time::Instant::now(), snapshot.clone()));
     snapshot
 }
 

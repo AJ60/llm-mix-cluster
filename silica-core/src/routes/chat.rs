@@ -23,10 +23,10 @@ pub async fn record_live_chat_ema_observation(
     observed_prompt_tps: Option<f64>,
     observed_ttft_ms: f64,
 ) {
-    let Some(card) = state.active_card.read().await.clone() else {
+    let Some(card) = state.models.active_card.read().await.clone() else {
         return;
     };
-    let cfg = state.load_config.read().await.clone();
+    let cfg = state.models.load_config.read().await.clone();
     let nodes = collect_nodes(&state).await;
     let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
     let profile_key =
@@ -72,16 +72,20 @@ pub async fn record_live_chat_ema_observation(
         node_observed_efficiency: node_eff,
         timestamp_epoch_s: now_s,
     };
-    let mut store = state.history.write().await;
+    let mut store = state.learning.history.write().await;
     if store.profiles.len() >= 256 {
         if let Some(key) = store.profiles.keys().next().cloned() {
             store.profiles.remove(&key);
         }
     }
     store.record_run(obs);
-    let last_save = state.last_history_save_epoch_s.load(Ordering::Acquire);
+    let last_save = state
+        .learning
+        .last_history_save_epoch_s
+        .load(Ordering::Acquire);
     if now_s.saturating_sub(last_save) >= 30 {
         state
+            .learning
             .last_history_save_epoch_s
             .store(now_s, Ordering::Release);
         let _ = store.save(&ClusterHistoryStore::default_path());
@@ -179,7 +183,7 @@ pub async fn chat_completions_handler(
     headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    if state.upstream_pool.is_empty().await {
+    if state.routing.upstream_pool.is_empty().await {
         sync_upstream_pool_from_state(&state).await;
     }
     let req_profile = classify_chat_request(&payload);
@@ -188,6 +192,7 @@ pub async fn chat_completions_handler(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let Some((first_backend, first_replica_guard)) = state
+        .routing
         .upstream_pool
         .select_backend_for_request(&[], Some(&req_profile))
         .await
@@ -228,7 +233,7 @@ pub async fn chat_completions_handler(
                     }
                 }
             }
-            let is_loading = state.reload_active_job.read().await.is_some();
+            let is_loading = state.reload.active_job.read().await.is_some();
             let (code, message, recovery) = if is_loading {
                 (
                     "ENGINE_LOADING",
@@ -297,10 +302,12 @@ pub async fn chat_completions_handler(
                     let raw_status = resp.status().as_u16();
                     if (raw_status == 502 || raw_status == 503) && attempt == 0 {
                         state
+                            .routing
                             .upstream_pool
                             .mark_unhealthy(&active_backend.url)
                             .await;
                         if let Some((next_backend, next_guard)) = state
+                            .routing
                             .upstream_pool
                             .select_backend_for_request(
                                 &[active_backend.url.clone()],
@@ -354,6 +361,7 @@ pub async fn chat_completions_handler(
                                 let backend_url = active_backend.url.clone();
                                 tokio::spawn(async move {
                                     st_clone
+                                        .routing
                                         .upstream_pool
                                         .update_ema_split(&backend_url, obs_tps, obs_prompt_tps)
                                         .await;
@@ -374,10 +382,12 @@ pub async fn chat_completions_handler(
                 Err(e) => {
                     if attempt == 0 {
                         state
+                            .routing
                             .upstream_pool
                             .mark_unhealthy(&active_backend.url)
                             .await;
                         if let Some((next_backend, next_guard)) = state
+                            .routing
                             .upstream_pool
                             .select_backend_for_request(
                                 &[active_backend.url.clone()],
@@ -467,11 +477,13 @@ pub async fn chat_completions_handler(
                     let st = r.status().as_u16();
                     if (st == 502 || st == 503) && attempt == 0 {
                         feedback_state
+                            .routing
                             .upstream_pool
                             .mark_unhealthy(&selected_backend.url)
                             .await;
                         excluded.push(selected_backend.url.clone());
                         if let Some((next_b, next_g)) = feedback_state
+                            .routing
                             .upstream_pool
                             .select_backend_for_request(&excluded, Some(&req_profile_stream))
                             .await
@@ -487,11 +499,13 @@ pub async fn chat_completions_handler(
                 Err(e) => {
                     if attempt == 0 {
                         feedback_state
+                            .routing
                             .upstream_pool
                             .mark_unhealthy(&selected_backend.url)
                             .await;
                         excluded.push(selected_backend.url.clone());
                         if let Some((next_b, next_g)) = feedback_state
+                            .routing
                             .upstream_pool
                             .select_backend_for_request(&excluded, Some(&req_profile_stream))
                             .await
@@ -679,6 +693,7 @@ pub async fn chat_completions_handler(
             let selected_url = selected_backend.url.clone();
             tokio::spawn(async move {
                 feedback_state
+                    .routing
                     .upstream_pool
                     .update_ema_split(&selected_url, final_tps, observed_prompt_tps)
                     .await;
@@ -724,7 +739,7 @@ pub async fn chat_sessions_list_handler(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
     let model_id = params.get("modelId").map(|value| value.as_str());
-    let store = state.chat_sessions.read().await;
+    let store = state.learning.chat_sessions.read().await;
     Json(serde_json::json!({ "sessions": store.list_summaries(model_id) }))
 }
 
@@ -751,7 +766,7 @@ pub async fn chat_sessions_create_handler(
         .map(|v| v.to_string());
     let messages = parse_chat_turns(payload.get("messages"));
     let (session, snapshot) = {
-        let mut store = state.chat_sessions.write().await;
+        let mut store = state.learning.chat_sessions.write().await;
         let session = store.create(&model_id, title, messages);
         (session, store.clone())
     };
@@ -769,7 +784,7 @@ pub async fn chat_sessions_get_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let store = state.chat_sessions.read().await;
+    let store = state.learning.chat_sessions.read().await;
     match store.get(&id) {
         Some(session) => {
             Json(serde_json::json!({ "ok": true, "session": session })).into_response()
@@ -795,7 +810,7 @@ pub async fn chat_sessions_update_handler(
         .get("messages")
         .map(|value| parse_chat_turns(Some(value)));
     let updated = {
-        let mut store = state.chat_sessions.write().await;
+        let mut store = state.learning.chat_sessions.write().await;
         store
             .update(&id, title, messages)
             .map(|session| (session, store.clone()))
@@ -822,7 +837,7 @@ pub async fn chat_sessions_delete_handler(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let snapshot_if_removed = {
-        let mut store = state.chat_sessions.write().await;
+        let mut store = state.learning.chat_sessions.write().await;
         if store.delete(&id) {
             Some(store.clone())
         } else {
@@ -843,7 +858,7 @@ pub async fn chat_sessions_delete_handler(
 }
 
 pub async fn v1_models_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let data = match state.active_card.read().await.as_ref() {
+    let data = match state.models.active_card.read().await.as_ref() {
         Some(card) => vec![serde_json::json!({
             "id": card.basename,
             "object": "model",
@@ -857,7 +872,7 @@ pub async fn v1_models_handler(State(state): State<AppState>) -> impl IntoRespon
 pub async fn tools_cluster_status_handler(State(state): State<AppState>) -> impl IntoResponse {
     let eng = state.engine.status().await;
     let workers = state.registry.active_verified_workers().await;
-    let card = state.active_card.read().await.clone();
+    let card = state.models.active_card.read().await.clone();
     let throughput = if eng.running {
         "Rust planner active"
     } else {

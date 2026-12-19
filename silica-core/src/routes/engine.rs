@@ -61,7 +61,7 @@ pub async fn inspect_gguf_handler(
         Ok(card) => {
             let model = model_card_to_preset(&card);
             let nodes = collect_nodes(&state).await;
-            let mut cfg = state.load_config.read().await.clone();
+            let mut cfg = state.models.load_config.read().await.clone();
             if req.context_length.is_some() {
                 cfg.context_length = ctx;
             }
@@ -83,7 +83,7 @@ pub async fn inspect_gguf_handler(
                 mmproj_missing,
             );
             register_indexed_model_blob(&state, &card).await;
-            *state.active_card.write().await = Some(card.clone());
+            *state.models.active_card.write().await = Some(card.clone());
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -247,7 +247,7 @@ pub async fn rollback_worker_allocations(
 }
 
 pub fn reload_event(state: &AppState, phase: &str, pct: u8, message: &str) {
-    let event_seq = state.reload_event_seq.fetch_add(1, Ordering::Relaxed);
+    let event_seq = state.reload.event_seq.fetch_add(1, Ordering::Relaxed);
     let event = serde_json::json!({
         "type": "reload",
         "phase": phase,
@@ -266,7 +266,7 @@ pub async fn set_reload_job(
     phase: &str,
     message: &str,
 ) {
-    let mut jobs = state.reload_jobs.write().await;
+    let mut jobs = state.reload.jobs.write().await;
     if let Some(job) = jobs.get_mut(id) {
         job.status = status.to_string();
         job.pct = pct;
@@ -285,7 +285,7 @@ pub async fn report_reload_progress(
     reload_event(state, phase, pct, message);
     let job_id = match id {
         Some(id) => Some(id.to_string()),
-        None => state.reload_active_job.read().await.clone(),
+        None => state.reload.active_job.read().await.clone(),
     };
     if let Some(id) = job_id {
         set_reload_job(state, &id, "running", pct, phase, message).await;
@@ -305,7 +305,7 @@ pub async fn reload_model_handler(
         return perform_reload(state, req).await.into_response();
     }
 
-    if let Some(active_id) = state.reload_active_job.read().await.clone() {
+    if let Some(active_id) = state.reload.active_job.read().await.clone() {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -317,10 +317,10 @@ pub async fn reload_model_handler(
             .into_response();
     }
 
-    let job_seq = state.reload_job_seq.fetch_add(1, Ordering::Relaxed);
+    let job_seq = state.reload.job_seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("reload-{}", job_seq);
     {
-        let mut jobs = state.reload_jobs.write().await;
+        let mut jobs = state.reload.jobs.write().await;
         if jobs.len() >= 64 {
             if let Some(oldest_key) = jobs
                 .iter()
@@ -344,7 +344,7 @@ pub async fn reload_model_handler(
     }
     report_reload_progress(&state, Some(&id), "accepted", 0, "Reload request accepted").await;
 
-    *state.reload_active_job.write().await = Some(id.clone());
+    *state.reload.active_job.write().await = Some(id.clone());
 
     let background_state = state.clone();
     let background_job_id = id.clone();
@@ -372,7 +372,7 @@ pub async fn reload_model_handler(
         )
         .await;
         reload_event(&background_state, phase, pct, &message);
-        let mut active = background_state.reload_active_job.write().await;
+        let mut active = background_state.reload.active_job.write().await;
         if active.as_deref() == Some(background_job_id.as_str()) {
             *active = None;
         }
@@ -439,7 +439,7 @@ pub async fn perform_reload(
             );
         }
     };
-    let current_cfg = state.load_config.read().await.clone();
+    let current_cfg = state.models.load_config.read().await.clone();
     let cfg: ModelLoadConfig = match req.config {
         Some(patch) => merge_load_config(&current_cfg, &patch),
         None => {
@@ -488,7 +488,7 @@ pub async fn lookup_learned_profile(
         &probe_plan.topology_fingerprint,
     );
     let legacy_key = format!("{}:{}nodes", card.architecture, nodes.len());
-    let guard = state.history.read().await;
+    let guard = state.learning.history.read().await;
     guard
         .profiles
         .get(&fp_key)
@@ -570,16 +570,43 @@ pub async fn execute_transactional_reload(
             self.flag.store(false, Ordering::Release);
         }
     }
-    state.reload_in_progress.store(true, Ordering::Release);
+    state.reload.in_progress.store(true, Ordering::Release);
     let _reload_guard = ReloadInProgressGuard {
-        flag: Arc::clone(&state.reload_in_progress),
+        flag: Arc::clone(&state.reload.in_progress),
     };
 
     let binary = crate::hardware::resolve_llama_server_binary(
         cfg.binary_path.as_deref(),
         Some(&cfg.windows_accelerator),
     );
-    let epoch = state.assignment_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    // Advisory CUDA validation: when the configured accelerator requests CUDA but
+    // the resolved binary does not report CUDA/cuBLAS in `--version`, warn loudly
+    // instead of silently degrading to CPU/Vulkan inference. Non-fatal: dynamic
+    // backend builds may legitimately omit the marker, so this is telemetry, not
+    // a hard gate.
+    let accelerator_requests_cuda = cfg
+        .windows_accelerator
+        .to_ascii_uppercase()
+        .contains("CUDA")
+        || cfg.linux_accelerator.to_ascii_uppercase().contains("CUDA");
+    if accelerator_requests_cuda {
+        let bin_for_check = binary.clone();
+        let has_cuda = tokio::task::spawn_blocking(move || {
+            crate::hardware::binary_has_cuda_support(&bin_for_check)
+        })
+        .await
+        .unwrap_or(false);
+        if !has_cuda {
+            let msg = format!(
+                "Configured accelerator requests CUDA but `{binary}` does not report CUDA/cuBLAS support; \
+                 inference will fall back to Vulkan/CPU. Install a CUDA-enabled llama-server build or set \
+                 binaryPath to one."
+            );
+            tracing::warn!("{msg}");
+            report_reload_progress(&state, None, "planning", 45, &msg).await;
+        }
+    }
+    let epoch = state.reload.assignment_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     report_reload_progress(&state, None, "planning", 45, "Layer placement planned").await;
     register_indexed_model_blob(&state, &card).await;
     unload_auto_deployed_replicas(&state).await;
@@ -846,6 +873,13 @@ pub async fn execute_transactional_reload(
                 alloc.prune_reason = Some(reason.clone());
             }
         }
+        let drain_grace = Duration::from_secs(
+            std::env::var("SILICA_ENGINE_RELOAD_DRAIN_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|secs| *secs > 0)
+                .unwrap_or(2),
+        );
         let can_master_fallback =
             fallback_plan.fits_safely || (!fallback_plan.use_no_mmap && !enforce_fit);
         if can_master_fallback {
@@ -856,13 +890,16 @@ pub async fn execute_transactional_reload(
                     fallback_plan.cli_args.clone(),
                     card.name.clone(),
                     card.mmproj_path.is_some(),
-                    Duration::from_secs(30),
+                    drain_grace,
                     Some(reason.clone()),
+                    // Master-only degraded fallback: no RPC workers to wait on,
+                    // so the engine's env ready-timeout floor applies.
+                    None,
                 )
                 .await
             {
-                *state.active_card.write().await = Some(card.clone());
-                *state.load_config.write().await = cfg;
+                *state.models.active_card.write().await = Some(card.clone());
+                *state.models.load_config.write().await = cfg;
                 invalidate_snapshot_cache(&state).await;
                 save_cluster_state(&state).await;
                 report_reload_progress(&state, None, "ready", 100, &reason).await;
@@ -904,6 +941,13 @@ pub async fn execute_transactional_reload(
     }
 
     report_reload_progress(&state, None, "spawning", 65, "Starting llama-server").await;
+    let drain_grace = Duration::from_secs(
+        std::env::var("SILICA_ENGINE_RELOAD_DRAIN_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(2),
+    );
     let rpc_worker_count = plan
         .cli_args
         .windows(2)
@@ -933,7 +977,8 @@ pub async fn execute_transactional_reload(
                         dir.trim(),
                         2,
                         plan.effective_context,
-                        startup_timeout,
+                        drain_grace,
+                        Some(startup_timeout),
                     )
                     .await
             } else {
@@ -944,7 +989,8 @@ pub async fn execute_transactional_reload(
                         plan.cli_args.clone(),
                         card.name.clone(),
                         card.mmproj_path.is_some(),
-                        startup_timeout,
+                        drain_grace,
+                        Some(startup_timeout),
                     )
                     .await
             }
@@ -956,7 +1002,8 @@ pub async fn execute_transactional_reload(
                     plan.cli_args.clone(),
                     card.name.clone(),
                     card.mmproj_path.is_some(),
-                    startup_timeout,
+                    drain_grace,
+                    Some(startup_timeout),
                 )
                 .await
         }
@@ -968,7 +1015,8 @@ pub async fn execute_transactional_reload(
                 plan.cli_args.clone(),
                 card.name.clone(),
                 card.mmproj_path.is_some(),
-                startup_timeout,
+                drain_grace,
+                Some(startup_timeout),
             )
             .await
     };
@@ -988,8 +1036,8 @@ pub async fn execute_transactional_reload(
                 plan.degraded_fallback = true;
                 plan.degraded_reason = status.rpc_fallback_reason.clone();
             }
-            *state.active_card.write().await = Some(card.clone());
-            *state.load_config.write().await = cfg.clone();
+            *state.models.active_card.write().await = Some(card.clone());
+            *state.models.load_config.write().await = cfg.clone();
             if cfg.execution_topology == planner::ExecutionTopology::ReplicaPool
                 && !status.rpc_fallback_active
             {
@@ -1052,7 +1100,7 @@ pub async fn reload_job_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let job = state.reload_jobs.read().await.get(&id).cloned();
+    let job = state.reload.jobs.read().await.get(&id).cloned();
     match job {
         Some(job) => Json(serde_json::json!({ "ok": true, "job": job })).into_response(),
         None => (
@@ -1077,11 +1125,12 @@ pub async fn engine_events_sse(
 }
 
 pub async fn models_list_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let models = match state.active_card.read().await.as_ref() {
+    let models = match state.models.active_card.read().await.as_ref() {
         Some(card) => vec![model_card_to_preset(card)],
         None => Vec::new(),
     };
     let active_id = state
+        .models
         .active_card
         .read()
         .await
@@ -1241,9 +1290,12 @@ pub async fn models_activate_handler(
         Ok(card) => {
             register_indexed_model_blob(&state, &card).await;
             let defaults = ModelLoadConfig::for_card(&card);
-            *state.load_config.write().await = defaults;
-            *state.active_card.write().await = Some(card);
-            state.assignment_epoch.fetch_add(1, Ordering::Relaxed);
+            *state.models.load_config.write().await = defaults;
+            *state.models.active_card.write().await = Some(card);
+            state
+                .reload
+                .assignment_epoch
+                .fetch_add(1, Ordering::Relaxed);
             invalidate_snapshot_cache(&state).await;
             save_cluster_state(&state).await;
             (
@@ -1261,7 +1313,7 @@ pub async fn models_activate_handler(
 pub async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.engine.stop().await {
         Ok(status) => {
-            if let Some(active_id) = state.reload_active_job.write().await.take() {
+            if let Some(active_id) = state.reload.active_job.write().await.take() {
                 set_reload_job(
                     &state,
                     &active_id,
@@ -1272,7 +1324,7 @@ pub async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResp
                 )
                 .await;
             }
-            *state.hw_cache.write().await = None;
+            state.caches.invalidate_hardware().await;
             unload_auto_deployed_replicas(&state).await;
             sync_upstream_pool_from_state(&state).await;
             invalidate_snapshot_cache(&state).await;
@@ -1291,8 +1343,8 @@ pub async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResp
 }
 
 pub async fn backends_script_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let cfg = state.load_config.read().await.clone();
-    let card = state.active_card.read().await.clone();
+    let cfg = state.models.load_config.read().await.clone();
+    let card = state.models.active_card.read().await.clone();
     let plan = match card.as_ref() {
         Some(card) => Some(compute_cluster_plan(
             card,
@@ -1666,7 +1718,7 @@ pub async fn cache_clear_handler() -> impl IntoResponse {
 pub async fn get_replicas_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
-        "backends": state.upstream_pool.snapshot_json().await
+        "backends": state.routing.upstream_pool.snapshot_json().await
     }))
 }
 
@@ -1695,11 +1747,11 @@ pub async fn post_replicas_handler(
             }
         }
     }
-    *state.registered_replicas.write().await = list;
+    *state.routing.registered_replicas.write().await = list;
     sync_upstream_pool_from_state(&state).await;
     Json(serde_json::json!({
         "ok": true,
-        "backends": state.upstream_pool.snapshot_json().await
+        "backends": state.routing.upstream_pool.snapshot_json().await
     }))
 }
 
@@ -1711,7 +1763,7 @@ pub async fn failover_config_handler(
         .get("failoverMasterUrl")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    *state.failover_url.write().await = url.clone();
+    *state.routing.failover_url.write().await = url.clone();
     sync_upstream_pool_from_state(&state).await;
     Json(serde_json::json!({ "ok": true, "failoverMasterUrl": url }))
 }
@@ -1735,7 +1787,7 @@ pub async fn local_models_add_handler(
     match inspect_gguf_async(PathBuf::from(path), ctx, kvq).await {
         Ok(card) => {
             register_indexed_model_blob(&state, &card).await;
-            *state.active_card.write().await = Some(card.clone());
+            *state.models.active_card.write().await = Some(card.clone());
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": true, "model": model_card_to_preset(&card) })),
@@ -1751,6 +1803,7 @@ pub async fn local_models_add_handler(
 pub async fn register_indexed_model_blob(state: &AppState, card: &GgufModelCard) {
     let fp = planner::compute_model_fingerprint(card);
     state
+        .models
         .indexed_model_blobs
         .write()
         .await
@@ -1759,6 +1812,7 @@ pub async fn register_indexed_model_blob(state: &AppState, card: &GgufModelCard)
 
 async fn resolve_indexed_blob_path(state: &AppState, fingerprint: &str) -> Option<PathBuf> {
     if let Some(p) = state
+        .models
         .indexed_model_blobs
         .read()
         .await
@@ -1769,7 +1823,7 @@ async fn resolve_indexed_blob_path(state: &AppState, fingerprint: &str) -> Optio
             return Some(p);
         }
     }
-    if let Some(ref active) = *state.active_card.read().await {
+    if let Some(ref active) = *state.models.active_card.read().await {
         if planner::compute_model_fingerprint(active) == fingerprint {
             let p = PathBuf::from(&active.path);
             if p.is_file() {
@@ -1932,7 +1986,7 @@ pub async fn model_blob_handler(
 
 async fn cached_blob_sha256(state: &AppState, fp: &str, path: &std::path::Path) -> Option<String> {
     let file_len = tokio::fs::metadata(path).await.ok()?.len();
-    if let Some((cached_len, hex)) = state.blob_sha256_cache.read().await.get(fp).cloned() {
+    if let Some((cached_len, hex)) = state.models.blob_sha256_cache.read().await.get(fp).cloned() {
         if cached_len == file_len {
             return Some(hex);
         }
@@ -1943,6 +1997,7 @@ async fn cached_blob_sha256(state: &AppState, fp: &str, path: &std::path::Path) 
         .ok()?
         .ok()?;
     state
+        .models
         .blob_sha256_cache
         .write()
         .await
@@ -1952,7 +2007,7 @@ async fn cached_blob_sha256(state: &AppState, fp: &str, path: &std::path::Path) 
 
 pub async fn unload_auto_deployed_replicas(state: &AppState) {
     let previous = {
-        let mut guard = state.auto_deployed_replicas.write().await;
+        let mut guard = state.routing.auto_deployed_replicas.write().await;
         std::mem::take(&mut *guard)
     };
     for rep in previous {
@@ -2060,7 +2115,7 @@ async fn deploy_replicas_for_pool(
         }
     }
 
-    *state.auto_deployed_replicas.write().await = deployed;
+    *state.routing.auto_deployed_replicas.write().await = deployed;
 }
 
 #[cfg(test)]
@@ -2082,36 +2137,16 @@ mod replica_blob_tests {
         let state = AppState {
             registry: WorkerRegistry::new("test-secret".to_string()),
             engine: Arc::new(crate::engine::EngineSupervisor::new()),
-            upstream_pool: UpstreamPool::default(),
-            registered_replicas: Arc::new(RwLock::new(Vec::new())),
-            auto_deployed_replicas: Arc::new(RwLock::new(Vec::new())),
-            indexed_model_blobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            blob_sha256_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            routing: RoutingState::new(),
+            models: ModelState::new(),
             webgpu_queue: WebGpuTaskQueue::default(),
-            history: Arc::new(RwLock::new(crate::history::ClusterHistoryStore::default())),
-            last_history_save_epoch_s: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            chat_sessions: Arc::new(RwLock::new(
-                crate::chat_sessions::ChatSessionStore::default(),
-            )),
-            active_card: Arc::new(RwLock::new(None)),
-            load_config: Arc::new(RwLock::new(ModelLoadConfig::default())),
+            learning: LearningState::default(),
             cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
             http_client: reqwest::Client::new(),
             stream_http_client: reqwest::Client::new(),
             api_token: None,
-            benchmarks: Arc::new(RwLock::new(Vec::new())),
-            failover_url: Arc::new(RwLock::new(None)),
-            hw_cache: Arc::new(RwLock::new(None)),
-            adb_cache: Arc::new(RwLock::new(None)),
-            snapshot_cache: Arc::new(RwLock::new(None)),
-            reload_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            reload_active_job: Arc::new(RwLock::new(None)),
-            reload_job_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            reload_event_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            assignment_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            reload_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            baseline_master_vram_free_mb: Arc::new(RwLock::new(None)),
-            baseline_master_ram_free_mb: Arc::new(RwLock::new(None)),
+            caches: CacheStore::new(),
+            reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cluster_secret: "test-secret".to_string(),
             boot_id: generate_boot_id(),
@@ -2119,6 +2154,7 @@ mod replica_blob_tests {
             port: 3000,
         };
         state
+            .models
             .indexed_model_blobs
             .write()
             .await

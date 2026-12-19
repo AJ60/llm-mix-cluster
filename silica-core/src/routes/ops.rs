@@ -89,7 +89,7 @@ pub async fn history_record_handler(
     State(state): State<AppState>,
     Json(obs): Json<RunObservation>,
 ) -> impl IntoResponse {
-    let mut store = state.history.write().await;
+    let mut store = state.learning.history.write().await;
     if store.profiles.len() >= 256 {
         if let Some(key) = store.profiles.keys().next().cloned() {
             store.profiles.remove(&key);
@@ -106,6 +106,7 @@ pub async fn benchmarks_handler(
 ) -> impl IntoResponse {
     let model = params.get("modelId").cloned().unwrap_or_default();
     let history: Vec<serde_json::Value> = state
+        .learning
         .benchmarks
         .read()
         .await
@@ -270,7 +271,7 @@ pub async fn benchmarks_run_handler(
         "timestamp": chrono_like_now(),
         "nodes": []
     });
-    let mut history = state.benchmarks.write().await;
+    let mut history = state.learning.benchmarks.write().await;
     history.insert(0, result.clone());
     if history.len() > 20 {
         history.truncate(20);
@@ -283,6 +284,48 @@ pub fn chrono_like_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Maximum simultaneously-live pairing codes. When exceeded, the oldest
+/// unconsumed ticket is evicted so a leaked QR screen cannot accumulate codes.
+pub const MAX_ACTIVE_PAIRING_CODES: usize = 64;
+
+/// Global pairing-claim rate limit: claims per 60-second window. Pairing codes
+/// carry 128 bits of entropy, so this only needs to blunt brute-force and
+/// accidental hammering — not to be a tight per-IP bucket (client IP is not
+/// available without a ConnectInfo layer; the global window is the honest
+/// minimum for a loopback/LAN master).
+pub const PAIRING_CLAIM_RATE_LIMIT_PER_MIN: u32 = 30;
+
+static PAIRING_CLAIM_WINDOW: std::sync::OnceLock<std::sync::Mutex<(u64, u32)>> =
+    std::sync::OnceLock::new();
+
+/// Returns true when the current 60s window is exhausted. Consumes one slot
+/// when allowed. Window state is process-global (single-master design).
+pub fn pairing_claim_rate_limited() -> bool {
+    let window =
+        PAIRING_CLAIM_WINDOW.get_or_init(|| std::sync::Mutex::new((chrono_like_now() / 60, 0u32)));
+    let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+    let current_minute = chrono_like_now() / 60;
+    if guard.0 != current_minute {
+        guard.0 = current_minute;
+        guard.1 = 0;
+    }
+    if guard.1 >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN {
+        return true;
+    }
+    guard.1 += 1;
+    false
+}
+
+/// Test-only: reset the pairing-claim rate limiter window.
+#[cfg(test)]
+pub fn reset_pairing_claim_rate_limiter() {
+    if let Some(window) = PAIRING_CLAIM_WINDOW.get() {
+        let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = chrono_like_now() / 60;
+        guard.1 = 0;
+    }
 }
 
 pub async fn sentinel_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -321,6 +364,21 @@ pub async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse
     {
         let mut store = state.pairing_codes.write().await;
         store.retain(|_, ticket| !ticket.consumed && ticket.expires_at > now);
+        // Cap simultaneously-live codes: evict the oldest unconsumed ticket so a
+        // leaked pairing screen cannot accumulate unbounded claim surface.
+        while store.len() >= MAX_ACTIVE_PAIRING_CODES {
+            match store
+                .iter()
+                .filter(|(_, t)| !t.consumed)
+                .min_by_key(|(_, t)| t.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                Some(oldest) => {
+                    store.remove(&oldest);
+                }
+                None => break,
+            }
+        }
         store.insert(
             code.clone(),
             PairingTicket {
@@ -380,6 +438,18 @@ pub async fn pairing_claim_handler(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // Blunt brute-force / hammering of the public claim endpoint. Consumed even
+    // for malformed requests so garbage codes cannot reset the window.
+    if pairing_claim_rate_limited() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Pairing claim rate limit exceeded; retry in under a minute",
+            })),
+        )
+            .into_response();
+    }
     let code = payload
         .get("code")
         .and_then(|v| v.as_str())
@@ -517,6 +587,40 @@ pub async fn upstream_test_handler(
 }
 
 pub async fn history_get_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let store = state.history.read().await;
+    let store = state.learning.history.read().await;
     Json(serde_json::json!({ "profiles": store.profiles }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_claim_rate_limiter_eventually_blocks_and_reset_reopens() {
+        // Consume the window; tolerate a 60s boundary rollover mid-loop by
+        // capping at 2x the limit and asserting the eventual block.
+        reset_pairing_claim_rate_limiter();
+        let cap = PAIRING_CLAIM_RATE_LIMIT_PER_MIN * 2;
+        let mut allowed = 0u32;
+        while allowed < cap && !pairing_claim_rate_limited() {
+            allowed += 1;
+        }
+        assert!(
+            pairing_claim_rate_limited(),
+            "window must be exhausted after {} allowed claims",
+            allowed
+        );
+        assert!(
+            allowed >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN - 1 && allowed <= cap,
+            "allowed {} outside sane range [{}-1, {}]",
+            allowed,
+            PAIRING_CLAIM_RATE_LIMIT_PER_MIN,
+            cap
+        );
+        reset_pairing_claim_rate_limiter();
+        assert!(
+            !pairing_claim_rate_limited(),
+            "reset must reopen the window"
+        );
+    }
 }

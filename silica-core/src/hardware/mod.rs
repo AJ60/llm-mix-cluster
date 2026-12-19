@@ -245,6 +245,26 @@ pub fn resolve_llama_server_binary(
     exe_name.to_string()
 }
 
+/// Checks if a llama-server binary has CUDA support by running `--version` and looking for CUDA indicators.
+pub fn binary_has_cuda_support(binary: &str) -> bool {
+    let out = Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok();
+    match out {
+        Some(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let combined = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
+            combined.contains("cuda") || combined.contains("cuBLAS") || combined.contains("cublas")
+        }
+        None => false,
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn find_windows_cuda_llama_server() -> Option<String> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
