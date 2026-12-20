@@ -121,14 +121,23 @@ class SilicaViewModelAutoConnectTest {
             )
         )
 
-        // 10s budget: the endpoint-sync write traverses DataStore IO + main-looper
-        // resumptions; 3s was flaky under full-suite machine load.
+        // The endpoint sync runs in a viewModelScope collector on Dispatchers.Main, which
+        // Robolectric's PAUSED looper mode only executes when the main looper is idled.
+        // Idle it each poll iteration so the collector (and its DataStore IO + main-looper
+        // resumption chain) makes deterministic progress; without this the write starves
+        // and the wait times out under full-suite machine load. The 10s budget is ample
+        // once the looper is driven (3s was flaky even before this fix).
         withTimeout(10_000) {
             while (prefs.configFlow.first().masterBaseUrl != "http://192.168.1.20:3000") {
+                shadowOf(Looper.getMainLooper()).idle()
                 delay(20)
             }
         }
-        delay(100)
+        // Let any trailing resumption (the secret-preserving write) land before asserting.
+        repeat(4) {
+            shadowOf(Looper.getMainLooper()).idle()
+            delay(20)
+        }
         assertEquals(storedSecret, prefs.configFlow.first().clusterSecret)
     }
 }
