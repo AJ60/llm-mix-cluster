@@ -185,9 +185,11 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
      `WorkerRuntimeSupervisor` had no logcat logging; both are addressed in the performance pass
      (`LMK_BACKOFF_STABLE_RESET_MS = 10 min` auto-clear, `[supervisor]` transition logs). A 2026-12-20
      USB follow-up (SM-G990E + SM-X216B) re-validated the handoff and `[supervisor]` transition logs
-     plus the no-second-handoff Degraded path (`reports/supervisor-single-phone-*.log`); only the
-     10-minute LMK auto-clear window remains unexercised on hardware;
-     manual runbook models absent; worker fault-injection requires
+      plus the no-second-handoff Degraded path (`reports/supervisor-single-phone-*.log`). The
+      10-minute LMK auto-clear was then exercised on hardware (SIGKILL -> exit-137 latch -> 30s
+      cooldown respawn -> +10 min `[lmk-backoff] ... clearing LMK backoff`, `recent_lmk_kill` clearing
+      to false; `reports/lmk-autoclear-revalidation.log`);
+      manual runbook models absent; worker fault-injection requires
      `SILICA_DISABLE_ADB_AUTO_CONNECT=1` on `clusterd` (discovery auto-connect otherwise force-stops
      and relaunches the worker, masking the crash test).
 2. **Phase 4: CUDA/Vulkan device selection** (`planner/tiers.rs`) — beyond the current advisory
