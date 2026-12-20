@@ -45,6 +45,8 @@ python3 scripts/benchmark_local_models.py --model-dir /path/to/models
 python3 scripts/bench_stages.py --stage 5 --model-dir /path/to/models
 ```
 
+Benchmark methodology: each config is warmed once, then measured over `--runs` (default 3) low-temperature requests with `cache_prompt=false` so prompt-processing speed is not inflated by llama-server's prompt cache. The report uses the **median** decode/prompt rate and records `min`/`max`/`stdev` in `decode_stats`/`prompt_stats`/`wall_stats`; TTFT comes from a separate streaming request. Long-context and topology validation failures are reported explicitly instead of being averaged away. Stage 5 summaries derive their model label and findings from the recorded JSON rather than assuming the original 27B model names.
+
 ### Calibration Smoke Check
 ```bash
 curl -s -X POST http://127.0.0.1:3000/api/cluster/calibrate \

@@ -10,7 +10,7 @@ use crate::tuning_advisor;
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -171,7 +171,7 @@ pub async fn hardware_handler(State(state): State<AppState>) -> impl IntoRespons
 
 pub fn build_register_worker_payload(
     node: &LiveNodeInput,
-    snapshot: serde_json::Value,
+    snapshot: &serde_json::Value,
     assignment_epoch: u64,
 ) -> serde_json::Value {
     let assigned = snapshot
@@ -226,7 +226,7 @@ pub fn build_register_worker_payload(
                 reason: None,
             })
         });
-    let etag = snapshot_etag(&snapshot);
+    let etag = snapshot_etag(snapshot);
     serde_json::json!({
         "ok": true,
         "nodeId": node.node_id,
@@ -246,6 +246,43 @@ pub fn build_register_worker_payload(
         "loadState": node.load_state,
         "recommendedConfig": recommended_config
     })
+}
+
+fn same_load_state_plan(
+    a: Option<&planner::WorkerLoadState>,
+    b: Option<&planner::WorkerLoadState>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.assignment_epoch == b.assignment_epoch
+                && a.model_fingerprint == b.model_fingerprint
+                && a.engine_fingerprint == b.engine_fingerprint
+                && a.model_id == b.model_id
+                && a.phase == b.phase
+                && a.layer_start == b.layer_start
+                && a.layer_end == b.layer_end
+                && a.assigned_layers == b.assigned_layers
+                && a.resident_layers_verified == b.resident_layers_verified
+                && a.native_rpc_ready == b.native_rpc_ready
+                && a.verification_status == b.verification_status
+                && a.error_code == b.error_code
+        }
+        _ => false,
+    }
+}
+
+fn registration_changed_plan_inputs(prev: &LiveNodeInput, next: &LiveNodeInput) -> bool {
+    prev.ip != next.ip
+        || prev.rpc_port != next.rpc_port
+        || prev.os != next.os
+        || prev.transport != next.transport
+        || prev.handshake_verified != next.handshake_verified
+        || prev.native_rpc_ready != next.native_rpc_ready
+        || prev.ggml_rpc_port != next.ggml_rpc_port
+        || prev.control_port != next.control_port
+        || prev.negotiated_protocol != next.negotiated_protocol
+        || !same_load_state_plan(prev.load_state.as_ref(), next.load_state.as_ref())
 }
 
 pub async fn register_worker_handler(
@@ -268,12 +305,19 @@ pub async fn register_worker_handler(
             .into_response();
     }
     let requested_id = req.id.clone();
+    let previous = state.registry.get_worker(requested_id.trim()).await;
     match state.registry.register_and_verify(req).await {
         Ok(node) => {
-            invalidate_snapshot_cache(&state).await;
-            let snapshot = build_snapshot(&state).await;
+            let plan_inputs_changed = previous
+                .as_ref()
+                .map(|prev| registration_changed_plan_inputs(prev, &node))
+                .unwrap_or(true);
+            if plan_inputs_changed {
+                invalidate_snapshot_cache(&state).await;
+            }
+            let entry = build_snapshot_reusing_stale(&state, REGISTER_SNAPSHOT_MAX_AGE).await;
             let epoch = state.reload.assignment_epoch.load(Ordering::Relaxed);
-            let payload = build_register_worker_payload(&node, snapshot, epoch);
+            let payload = build_register_worker_payload(&node, &entry.value, epoch);
             (StatusCode::OK, Json(payload)).into_response()
         }
         Err(e) => {
@@ -373,26 +417,24 @@ pub fn is_worker_load_ready(ls: &planner::WorkerLoadState) -> bool {
         && ls.verification_status.as_deref() == Some("verified")
 }
 
-pub async fn cluster_state_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let snapshot = build_snapshot(&state).await;
-    let etag = snapshot_etag(&snapshot);
-    if headers
+pub async fn cluster_state_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let entry = build_snapshot_entry(&state).await;
+    let if_none_match = headers
         .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value == etag.as_str())
-        .unwrap_or(false)
-    {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [(header::ETAG, etag)],
-            Body::empty(),
-        )
-            .into_response();
+        .and_then(|value| value.to_str().ok());
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&entry.etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+    );
+    if if_none_match_matches(if_none_match, &entry.etag) {
+        return (StatusCode::NOT_MODIFIED, response_headers).into_response();
     }
-    (StatusCode::OK, [(header::ETAG, etag)], Json(snapshot)).into_response()
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    (StatusCode::OK, response_headers, Body::from(entry.body)).into_response()
 }
 
 pub async fn cluster_state_post_handler(

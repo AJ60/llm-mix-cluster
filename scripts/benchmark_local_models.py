@@ -396,13 +396,14 @@ def wait_upstream(timeout=120):
     raise RuntimeError(f"llama-server did not become healthy: {last_error}")
 
 
-def chat_once(prompt, max_tokens=64, timeout=300, seed=42):
+def chat_once(prompt, max_tokens=64, timeout=300, seed=42, cache_prompt=True):
     payload = {
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,
         "seed": seed,
+        "cache_prompt": cache_prompt,
     }
     request = urllib.request.Request(
         BASE_URL + "/v1/chat/completions",
@@ -509,7 +510,7 @@ def validate_agentic_run(run, target_prompt_tokens):
     return issues
 
 
-def chat_stream(prompt, max_tokens=64, timeout=300, seed=42):
+def chat_stream(prompt, max_tokens=64, timeout=300, seed=42, cache_prompt=True):
     payload = {
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
@@ -518,6 +519,7 @@ def chat_stream(prompt, max_tokens=64, timeout=300, seed=42):
         "seed": seed,
         "stream": True,
         "stream_options": {"include_usage": True},
+        "cache_prompt": cache_prompt,
     }
     request = urllib.request.Request(
         BASE_URL + "/v1/chat/completions",
@@ -803,6 +805,30 @@ def run_thermal_soak(soak_minutes, interval_secs, max_gen_tokens, seed, csv_path
     return {"csv": str(csv_path), "samples": len(rows), "turns": len(soak_turns), "turn_metrics": soak_turns}
 
 
+def summarize_samples(values):
+    """Return robust statistics for repeated measurements.
+
+    Benchmarks report the median alongside min/max/mean/stdev so a single slow
+    request cannot masquerade as the steady-state rate.
+    """
+    samples = sorted(float(v) for v in values if v is not None)
+    if not samples:
+        return {"n": 0, "median": None, "mean": None, "min": None, "max": None, "stdev": None}
+    n = len(samples)
+    mean = sum(samples) / n
+    variance = sum((x - mean) ** 2 for x in samples) / n if n > 0 else 0.0
+    mid = n // 2
+    median = samples[mid] if n % 2 == 1 else (samples[mid - 1] + samples[mid]) / 2.0
+    return {
+        "n": n,
+        "median": round(median, 2),
+        "mean": round(mean, 2),
+        "min": round(samples[0], 2),
+        "max": round(samples[-1], 2),
+        "stdev": round(variance ** 0.5, 2),
+    }
+
+
 def benchmark_config(
     model_path,
     config,
@@ -816,6 +842,7 @@ def benchmark_config(
     soak_interval_secs=5.0,
     soak_csv=None,
     chat_timeout=600,
+    runs=3,
 ):
     wait_engine_stopped(timeout=30)
     if config.get("use_server_defaults"):
@@ -866,8 +893,23 @@ def benchmark_config(
     soak_summary = None
     try:
         chat_once(short_prompt, max_tokens=min(32, max_gen_tokens), timeout=chat_timeout, seed=seed)
-        measured = [chat_once(short_prompt, max_tokens=max_gen_tokens, timeout=chat_timeout, seed=seed) for _ in range(2)]
-        streamed = chat_stream(short_prompt, max_tokens=max_gen_tokens, timeout=chat_timeout, seed=seed)
+        measured = [
+            chat_once(
+                short_prompt,
+                max_tokens=max_gen_tokens,
+                timeout=chat_timeout,
+                seed=seed,
+                cache_prompt=False,
+            )
+            for _ in range(max(1, int(runs)))
+        ]
+        streamed = chat_stream(
+            short_prompt,
+            max_tokens=max_gen_tokens,
+            timeout=chat_timeout,
+            seed=seed,
+            cache_prompt=False,
+        )
         if agentic_long_context:
             if agentic_targets:
                 targets = sorted({
@@ -886,7 +928,13 @@ def benchmark_config(
             for target_tok in targets:
                 print(f"    agentic ~{target_tok} tok (eff_ctx={effective_ctx})...", flush=True)
                 long_prompt = build_agentic_long_prompt(target_tok)
-                res = chat_stream(long_prompt, max_tokens=max(max_gen_tokens, 192), timeout=900, seed=seed)
+                res = chat_stream(
+                    long_prompt,
+                    max_tokens=max(max_gen_tokens, 192),
+                    timeout=900,
+                    seed=seed,
+                    cache_prompt=False,
+                )
                 res["target_prompt_tokens"] = target_tok
                 issues = validate_agentic_run(res, target_tok)
                 res["validation_errors"] = issues
@@ -912,6 +960,19 @@ def benchmark_config(
     total_elapsed = sum(item["elapsed_s"] for item in measured)
     prompt_speeds = [item["prompt_per_s"] for item in measured if item.get("prompt_per_s")]
     predicted_speeds = [item["tokens_per_s"] for item in measured if item.get("tokens_per_s")]
+    decode_stats = summarize_samples(predicted_speeds)
+    prompt_stats = summarize_samples(prompt_speeds)
+    wall_stats = summarize_samples([item.get("wall_tokens_per_s") for item in measured])
+    sample_validation_errors = [
+        {
+            "sample": idx,
+            "issues": ["no completion tokens"]
+            if int(item.get("completion_tokens") or 0) <= 0
+            else [],
+        }
+        for idx, item in enumerate(measured)
+    ]
+    sample_validation_errors = [item for item in sample_validation_errors if item["issues"]]
     return {
         "config": config["name"],
         "settings": config,
@@ -926,11 +987,20 @@ def benchmark_config(
         "agentic_validation_failures": agentic_failures,
         "soak": soak_summary,
         "telemetry_snapshot": telemetry_snapshot,
-        "prompt_per_s": round(sum(prompt_speeds) / len(prompt_speeds), 2) if prompt_speeds else (streamed.get("prompt_per_s") or 0.0),
-        "tokens_per_s": round(sum(predicted_speeds) / len(predicted_speeds), 2)
-        if predicted_speeds
+        "runs": max(1, int(runs)),
+        "decode_stats": decode_stats,
+        "prompt_stats": prompt_stats,
+        "wall_stats": wall_stats,
+        "sample_validation_errors": sample_validation_errors,
+        "prompt_per_s": prompt_stats["median"]
+        if prompt_stats["median"] is not None
+        else (streamed.get("prompt_per_s") or 0.0),
+        "tokens_per_s": decode_stats["median"]
+        if decode_stats["median"] is not None
         else (round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0),
-        "wall_tokens_per_s": round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0,
+        "wall_tokens_per_s": wall_stats["median"]
+        if wall_stats["median"] is not None
+        else (round(total_completion / total_elapsed, 2) if total_elapsed > 0 else 0.0),
         "error": error,
         "actual_cli_args": actual_cli_args,
         "load_validation_errors": load_validation_errors,
@@ -1108,7 +1178,11 @@ def markdown_report(report):
     lines.append("")
     lines.append("- Android workers forward the v10 control port (`50055+i`), the ggml tensor RPC port (`51055+i`), and the HTTP worker-control port (`52055+i`) and launch in native RPC mode (`extra_native_rpc=true`) by default.")
     lines.append("- Context is not split into independent windows. Stock llama.cpp keeps one KV context; KV cache is resident on the node owning each layer and the planner sizes `-c` from the safe memory pool.")
-    lines.append("- Tokens/s is measured from two identical low-temperature prompts per config after one warmup; TTFT comes from a separate streaming run.")
+    lines.append(
+        f"- Tokens/s and prompt tok/s are the median of {report.get('runs', 'multiple')} repeated low-temperature "
+        "prompts per config after one warmup, with `cache_prompt=false` so prompt-processing speed is not inflated "
+        "by the server prompt cache; min/max/stdev are in the JSON (`decode_stats`/`prompt_stats`). TTFT comes from a separate streaming run."
+    )
     lines.append("")
     return "\n".join(lines)
 
@@ -1130,6 +1204,7 @@ def main():
     parser.add_argument("--agentic-targets", default="", help="Comma-separated prompt token targets (e.g. 2048,4096,8192)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic sampler seed (default 42)")
     parser.add_argument("--max-gen-tokens", type=int, default=128, help="Generated tokens per measured prompt (default 128)")
+    parser.add_argument("--runs", type=int, default=3, help="Measured samples per config (median is reported; default 3)")
     parser.add_argument("--short-prompt-tokens", type=int, default=0, help="If >0, build a synthetic prompt of N target tokens instead of the 1-line prompt")
     parser.add_argument("--chat-timeout", type=int, default=600, help="Per-request HTTP chat timeout in seconds (default 600)")
     parser.add_argument("--warm-reload", action="store_true", help="Reload each config twice to compare cold vs warm (-c) load times")
@@ -1209,6 +1284,7 @@ def main():
                             soak_interval_secs=args.soak_interval_secs,
                             soak_csv=soak_csv_path if (args.soak_minutes > 0 and index == 0) else None,
                             chat_timeout=args.chat_timeout,
+                            runs=args.runs,
                         )
                     )
                 except Exception as exc:
@@ -1220,6 +1296,7 @@ def main():
         uname = os.uname() if hasattr(os, "uname") else None
         report = {
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "runs": args.runs,
             "environment": {
                 "platform": sys.platform,
                 "machine": os.environ.get("COMPUTERNAME") or (uname.nodename if uname else "unknown"),

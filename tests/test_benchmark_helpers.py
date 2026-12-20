@@ -210,6 +210,49 @@ class StageHarnessTests(unittest.TestCase):
         self.assertIn("| 1.68 | 2.27 | 39.46 | 38.72 | 57/8 | no | 1 |", text)
 
 
+class SampleStatisticsTests(unittest.TestCase):
+    def test_reports_median_and_dispersion(self):
+        stats = bench.summarize_samples([4.0, 6.0, 5.0])
+        self.assertEqual(stats["n"], 3)
+        self.assertEqual(stats["median"], 5.0)
+        self.assertEqual(stats["min"], 4.0)
+        self.assertEqual(stats["max"], 6.0)
+        self.assertEqual(stats["stdev"], 0.82)
+
+    def test_empty_samples_are_safe(self):
+        stats = bench.summarize_samples([None, 0])
+        self.assertEqual(stats["n"], 1)
+        self.assertEqual(stats["median"], 0.0)
+        self.assertIsNone(bench.summarize_samples([])["median"])
+
+
+class StageSummaryTests(unittest.TestCase):
+    def test_summary_uses_recorded_model_name_and_derives_findings(self):
+        report = {
+            "generated_at": "2026-12-20T00:00:00+05:30",
+            "models": {"bonsai": "Nanbeige4.3-3B-AD-IQ3_XXS.gguf", "inkling": "Qwen.gguf"},
+            "T1_bonsai_summary": {"load_s": 1.0, "prompt_per_s": 10.0, "tokens_per_s": 8.0},
+            "topologies": [
+                {
+                    "id": "T2",
+                    "label": "Master + primary",
+                    "bonsai": {
+                        "tokens_per_s": 6.0,
+                        "prompt_per_s": 9.0,
+                        "load_s": 2.0,
+                        "telemetry_snapshot": {"nodes": [{"allocated_layers": 10}]},
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "stage5.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            text = stages.summarize_report(path)
+        self.assertIn("## T1 - Master only (Nanbeige4.3-3B-AD-IQ3_XXS.gguf)", text)
+        self.assertIn("USB RPC adds latency", text)
+
+
 class CliArgTests(unittest.TestCase):
     def test_extract_cli_flag(self):
         args = ["-m", "model.gguf", "-c", "4096", "--rpc", "127.0.0.1:51055"]

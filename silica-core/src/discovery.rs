@@ -23,7 +23,7 @@ pub const WORKER_TTL_SECS: u64 = 75;
 pub const WORKER_RECONNECTING_SECS: u64 = 25;
 pub const BANDWIDTH_PROBE_INTERVAL_SECS: u64 = 300;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdbTunnelMapping {
     pub serial: String,
@@ -577,15 +577,27 @@ impl WorkerRegistry {
     /// Returns verified workers together with optional backend_type metadata.
     pub async fn active_verified_workers_with_meta(&self) -> Vec<(LiveNodeInput, Option<String>)> {
         let now = Instant::now();
+        let collect = |map: &BTreeMap<String, VerifiedWorkerRecord>| {
+            map.values()
+                .map(|rec| {
+                    let mut n = rec.node.clone();
+                    n.heartbeat_age_s = now.duration_since(rec.last_seen).as_secs();
+                    (n, rec.backend_type.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        {
+            let map = self.inner.read().await;
+            if map
+                .values()
+                .all(|rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS)
+            {
+                return collect(&map);
+            }
+        }
         let mut map = self.inner.write().await;
         map.retain(|_, rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS);
-        map.values()
-            .map(|rec| {
-                let mut n = rec.node.clone();
-                n.heartbeat_age_s = now.duration_since(rec.last_seen).as_secs();
-                (n, rec.backend_type.clone())
-            })
-            .collect()
+        collect(&map)
     }
 
     /// Re-runs active link-quality & 256 KB BWPR throughput calibration across all
@@ -796,7 +808,7 @@ where
 
 /// Lists attached ADB serials in `adb devices` order (only fully `device` rows),
 /// deduplicating simultaneous USB + Wireless ADB entries for the same device.
-fn list_adb_serials() -> Vec<String> {
+pub fn list_adb_serials() -> Vec<String> {
     let Ok(out) = Command::new("adb").args(["devices", "-l"]).output() else {
         return Vec::new();
     };

@@ -173,6 +173,24 @@ class SilicaMasterApiClientTest {
         assertEquals(4, get.calls.size)
     }
 
+    @Test
+    fun `conditional cluster state fetch treats 304 as not modified and keeps the etag`() {
+        val notModified = SilicaMasterApiClient.interpretClusterStateResponse(304, "", "\"abc\"")
+        assertTrue(notModified != null)
+        assertTrue(notModified!!.notModified)
+        assertEquals("\"abc\"", notModified.etag)
+        assertEquals(null, notModified.snapshot)
+
+        val body = """{"plan":{"nodes":[]}}"""
+        val fresh = SilicaMasterApiClient.interpretClusterStateResponse(200, body, "\"def\"")
+        assertTrue(fresh != null)
+        assertFalse(fresh!!.notModified)
+        assertEquals("\"def\"", fresh.etag)
+        assertTrue(fresh.snapshot != null)
+
+        assertEquals(null, SilicaMasterApiClient.interpretClusterStateResponse(500, "{}", null))
+    }
+
     private class FakeGet(private val responder: (String, String?) -> RawHttpResponse?) : RawHttpGet {
         // probeHostHealth fires /health + /v1/models concurrently on Dispatchers.IO, so the
         // call log must be thread-safe (production uses a stateless HttpURLConnection fetcher).

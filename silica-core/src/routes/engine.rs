@@ -482,6 +482,9 @@ pub async fn lookup_learned_profile(
     nodes: &[LiveNodeInput],
     cfg: &ModelLoadConfig,
 ) -> Option<history::LearnedProfile> {
+    if state.learning.history.read().await.profiles.is_empty() {
+        return None;
+    }
     let probe_plan = compute_cluster_plan(card, nodes, cfg, None);
     let fp_key = history::profile_key_for_plan(
         &probe_plan.model_fingerprint,

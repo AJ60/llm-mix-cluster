@@ -48,6 +48,8 @@ def parse_args():
 def main():
     args = parse_args()
     out_dir = pathlib.Path(args.output_dir)
+    if not out_dir.is_absolute():
+        out_dir = (ROOT / out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     serials = args.serial or []
@@ -131,7 +133,7 @@ def main():
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "config": args.config,
         "gpu_offload_layers": 0,
-        "source_report": str(src.relative_to(ROOT)),
+        "source_report": str(src.resolve().relative_to(ROOT)) if src.resolve().is_relative_to(ROOT) else str(src),
         "workers": workers_out,
         "reference_serials": list(serials),
     }

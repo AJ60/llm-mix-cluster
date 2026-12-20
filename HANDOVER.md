@@ -24,14 +24,25 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
 
 ## 2. State at handover
 
-- **Branch:** `main`, tracking `origin/main`. **Working tree clean.** ~9 unpushed commits
-  (remote is behind) — **pushing is a pending user decision**, not done.
-- **All gates green** (verified this effort):
-  - Rust: `cargo test` **148/148**, `clippy -D warnings` clean, `cargo fmt` clean, `cargo audit` clean (198 deps).
+- **Branch:** `main`, tracking `origin/main`. 20 unpushed commits (remote is behind) —
+  **pushing is a pending user decision**, not done. Working tree also carries uncommitted
+  validation/doc fixes (`AGENTS.md`, `HANDOVER.md`, `CHANGELOG.md`, plus the two script fixes below).
+- **All gates green** (verified this effort, re-run after the performance pass):
+  - Rust: `cargo test` **149/149**, `clippy -D warnings` clean, `cargo fmt` clean, `cargo audit` clean (198 deps).
   - Web: `npm test` **157/157**.
-  - Python: **26/26** (`test_protocol_vectors`, `test_loopback_proxy_bypass`, `test_benchmark_helpers`) + `check_planner_parity.py` (10 vectors) + `check_request_dto_parity.py` (4 documented diffs).
-  - Android: `:app:testDebugUnitTest` **338/338** (run twice consecutively, incl. a forced `--rerun-tasks`), `:app:compileDebugKotlin` clean.
-- **Not validated on hardware:** the Phase 3 supervisor reconnect path (flag-gated, default off) and any CUDA/Vulkan device-selection behavior. See §5.
+  - Python: **29/29** (`test_protocol_vectors`, `test_loopback_proxy_bypass`, `test_benchmark_helpers`) + `check_planner_parity.py` (10 vectors) + `check_request_dto_parity.py` (4 documented diffs) + `check_android_register_parity.py`.
+  - Android: `:app:testDebugUnitTest` **340/340**, `:app:compileDebugKotlin` clean.
+- **Performance pass (uncommitted, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s unless plan inputs changed), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
+- **Hardware validation (2026-12-20, 2-phone USB fleet + RTX 3050 master):** runbook §1–6
+  executed. Supervisor flag-on: §6b manual reconnect (`Manual worker reconnect requested (supervisor)`
+  → teardown → respawn → register) and §6c SIGABRT crash handoff (exactly one handoff; supervisor
+  teardown → respawn → register; no native process left during handoff) passed; §6d flag-off
+  regression stayed on legacy Degraded (no supervisor handoff). Stage 5 completed with substituted
+  local models (original Bonsai 27B / Inkling files absent); `preflight --strict` fails only the
+  RTT p95 ≤10 ms threshold (measured 10.6–15.2 ms). See §5 for artifacts and open gaps.
+- **Not validated on hardware:** CUDA/Vulkan device-selection behavior. Supervisor transitions now
+  emit `[supervisor]` logcat/telemetry lines and LMK backoff auto-clears after stable serving, but
+  these follow-ups were verified by unit tests/build only, not re-run on the two-phone fleet. See §5.
 
 ### This effort's commits (newest first)
 ```
@@ -59,7 +70,7 @@ Prior baseline (already present at handover start): `2dbd52d`, `1545093`, `d4e19
 | `reload: ReloadState` | jobs / active_job / job_seq / event_seq / assignment_epoch / in_progress / baseline RAM-VRAM | `new()` keeps seq/epoch **start-at-1** |
 | `routing: RoutingState` | upstream_pool / registered_replicas / auto_deployed_replicas / failover_url | `Default` |
 | `models: ModelState` | active_card / load_config / indexed_model_blobs / blob_sha256_cache | `Default` |
-| `learning: LearningState` | history / last_history_save_epoch_s / chat_sessions / benchmarks | startup uses `with_stores(history, chat_sessions)`; tests use `default()` |
+| `learning: LearningState` | history / last_history_save_epoch_s / chat_sessions / benchmarks / history_save_lock | startup uses `with_stores(history, chat_sessions)`; tests use `default()` |
 
 Remaining flat fields: `registry`, `engine`, `webgpu_queue`, `cluster_mode`, `http_client`,
 `stream_http_client`, `api_token`, `pairing_codes`, `cluster_secret`, `boot_id`, `bind_host`, `port`.
@@ -138,8 +149,47 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 ## 5. Remaining work (resume context)
 
 ### Blocked on physical hardware (your fleet)
-1. **Phase 5 fleet validation** — execute [`docs/FLEET_VALIDATION_RUNBOOK.md`](FLEET_VALIDATION_RUNBOOK.md)
-   on 2+ real Android phones + master (+ dGPU for MoE/GPU tests). This is the **gate** for §5.3.
+1. **Phase 5 fleet validation** — [`docs/FLEET_VALIDATION_RUNBOOK.md`](FLEET_VALIDATION_RUNBOOK.md)
+   executed on 2026-12-20 with two USB phones (`RZCT810AMVV` Samsung SM-G990E, `ab52c291` Redmi
+   Note 7 Pro) + RTX 3050 master, with substituted local models. Results and artifacts:
+   - **Gates:** all software gates green (see §2).
+   - **Two-device verify / fleet deploy / calibration:** 5/5 fault-injection + inference smoke
+     (48 tokens) PASS (`reports/two-node-verify.log`); 2 workers registered with
+     `native_rpc_ready=True` (`reports/fleet-deploy.log`); `POST /api/cluster/calibrate` → RTT p95
+     5.8–18.4 ms, BW 114–143 Mbps, 0% loss (`reports/calibrate.json`).
+   - **Preflight `--strict`:** all checks pass except RTT p95 ≤10 ms (10.6–15.2 ms measured;
+     `reports/preflight-strict.log`). Beacon check fixed for protocol v11.
+   - **NEON baseline:** 7.64 tok/s (`reports/neon-baseline.json`; backup in
+     `reports/neon-baseline.prev.json`); script relative-path/`source_report` fixes applied.
+   - **Stage 5 scaling (`reports/stage5.json`, `reports/stage5-summary.md`,
+     `reports/stage5-run.log`):** completed with local substitutes (Nanbeige4.3-3B-AD-IQ3_XXS,
+     Qwen4-35B-A3B-UD-IQ4_XS split, qwen2.5-0.5b); no validation failures. Summary header still
+     says "Ternary-Bonsai 27B" (hardcoded in `scripts/bench_stages.py:149`) — note when reading.
+   - **Supervisor flag-on (`-PsilicaSupervisorReconnect=true`):**
+     - §6c SIGABRT: 5 kills → exactly one `[watchdog] Restart budget exhausted (5 attempts) -
+       handing off to the supervisor for a defer-aware transactional reconnect`; supervisor
+       teardown → spawn → `Starting RPC server`; single native process; master shows
+       `native_rpc_ready=True`; second budget exhaustion while supervisor `Running` fell back to
+       legacy `staying Degraded` (at-most-once handoff verified).
+     - §6b manual CTA: tapped "Reconnect worker" in Home → `Manual worker reconnect requested
+       (supervisor) - restarting RPC runtime` → `Worker stopped & RAM freed (supervisor teardown
+       (attempt 1))` → new native child → registered; master `native_rpc_ready=True`.
+     - Evidence: `reports/supervisor-crash-handoff.log`,
+       `reports/supervisor-manual-reconnect.log`.
+   - **Supervisor flag-off (default APK) & §6d regression:** rebuilt `:app:assembleDebug` without
+     `-PsilicaSupervisorReconnect`; 5× SIGABRT → legacy
+     `[watchdog] Restart budget exhausted (5 attempts) - staying Degraded; a manual reconnect is
+     required`, **no** handoff line. Evidence: `reports/supervisor-flag-off-crash.log`,
+     `reports/fleet-deploy-flagoff.log`.
+   - **Known gaps / decisions:** at validation time `clearLmkBackoff` was never called and
+     `WorkerRuntimeSupervisor` had no logcat logging; both are addressed in the performance pass
+     (`LMK_BACKOFF_STABLE_RESET_MS = 10 min` auto-clear, `[supervisor]` transition logs). A 2026-12-20
+     USB follow-up (SM-G990E + SM-X216B) re-validated the handoff and `[supervisor]` transition logs
+     plus the no-second-handoff Degraded path (`reports/supervisor-single-phone-*.log`); only the
+     10-minute LMK auto-clear window remains unexercised on hardware;
+     manual runbook models absent; worker fault-injection requires
+     `SILICA_DISABLE_ADB_AUTO_CONNECT=1` on `clusterd` (discovery auto-connect otherwise force-stops
+     and relaunches the worker, masking the crash test).
 2. **Phase 4: CUDA/Vulkan device selection** (`planner/tiers.rs`) — beyond the current advisory
    warning (`hardware::binary_has_cuda_support`); needs a dGPU to validate.
 3. **Phase 4: slow model load/reload** — needs profiling on real hardware; don't optimize blind.
@@ -152,9 +202,11 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    hardware validation. **Do not force it.**
 5. **Terminal logs in the new UI** — CHANGELOG records logs/diagnostics as "legacy-only **by
    decision**"; reversing is a product call.
-6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — only after the runbook's §6 supervisor
-   scenarios pass on hardware.
-7. **Push commits / trigger CI** — ~9 unpushed commits; pushing is the user's call.
+6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — runbook §6 supervisor scenarios have now
+   passed on hardware, and the follow-up `clearLmkBackoff` auto-clear + supervisor logcat logging
+   are now implemented (unit-tested; hardware re-check pending). Flipping the default remains a
+   user/product decision.
+7. **Push commits / trigger CI** — **20 unpushed commits**; pushing is the user's call.
 
 ### Known flake (fixed, watch for regression)
 - `SilicaViewModelAutoConnectTest > telemetry endpoint sync…` used to time out under full-suite

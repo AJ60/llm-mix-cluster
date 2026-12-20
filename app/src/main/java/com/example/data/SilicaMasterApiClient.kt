@@ -92,6 +92,13 @@ data class MasterClusterSnapshot(
     val workers: Map<String, RemoteWorkerLinkInfo> = emptyMap()
 )
 
+/** Outcome of `GET /api/cluster/state`; [notModified] means the cached snapshot is still current. */
+data class MasterClusterStateFetch(
+    val snapshot: MasterClusterSnapshot?,
+    val etag: String? = null,
+    val notModified: Boolean = false
+)
+
 data class ChatCompletionMessage(
     val role: String,
     val content: String,
@@ -241,7 +248,10 @@ object SilicaMasterApiClient {
             emptyList()
         }
 
-    suspend fun fetchClusterState(baseUrl: String): MasterClusterSnapshot? =
+    suspend fun fetchClusterState(
+        baseUrl: String,
+        ifNoneMatch: String? = null
+    ): MasterClusterStateFetch =
         withContext(Dispatchers.IO) {
             val normalized = normalizeBaseUrl(baseUrl)
             val altUrl = when {
@@ -251,29 +261,48 @@ object SilicaMasterApiClient {
             }
             val urls = listOf("$normalized/api/cluster/state", "$altUrl/api/cluster/state")
             for (targetUrl in urls) {
-                val snapshot = runCatching {
+                val result = runCatching {
                     val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 2500
                         readTimeout = 3000
                         setRequestProperty("Accept", "application/json")
+                        ifNoneMatch?.takeIf { it.isNotBlank() }?.let { tag ->
+                            setRequestProperty("If-None-Match", tag)
+                        }
                         pairedApiToken()?.takeIf { it.isNotBlank() }?.let { tok ->
                             setRequestProperty("Authorization", "Bearer $tok")
                         }
                     }
                     try {
-                        if (conn.responseCode !in 200..299) return@runCatching null
-                        val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                        parseClusterSnapshot(JSONObject(text))
+                        val code = conn.responseCode
+                        val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                        if (code == 304) {
+                            interpretClusterStateResponse(code, "", etag)
+                        } else {
+                            val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                            interpretClusterStateResponse(code, text, etag)
+                        }
                     } finally {
                         conn.disconnect()
                     }
                 }.getOrNull()
 
-                if (snapshot != null) return@withContext snapshot
+                if (result != null) return@withContext result
             }
-            null
+            MasterClusterStateFetch(snapshot = null)
         }
+
+    internal fun interpretClusterStateResponse(
+        status: Int,
+        body: String,
+        etag: String?
+    ): MasterClusterStateFetch? {
+        if (status == 304) return MasterClusterStateFetch(null, etag, notModified = true)
+        if (status !in 200..299) return null
+        val snapshot = runCatching { parseClusterSnapshot(JSONObject(body)) }.getOrNull() ?: return null
+        return MasterClusterStateFetch(snapshot, etag, notModified = false)
+    }
 
     internal fun parseClusterSnapshot(root: JSONObject): MasterClusterSnapshot? {
         val activeModelObj = root.optJSONObject("activeModel")

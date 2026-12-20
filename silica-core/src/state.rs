@@ -15,7 +15,7 @@ use crate::tuning_advisor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 pub const PAIRING_CODE_TTL_SECS: u64 = 300;
@@ -24,7 +24,15 @@ pub type HwCache = Arc<RwLock<Option<(std::time::Instant, hardware::HostHardware
 
 pub type AdbCache = Arc<RwLock<Option<(std::time::Instant, Vec<AdbTunnelMapping>)>>>;
 
-pub type SnapshotCache = Arc<RwLock<Option<(std::time::Instant, serde_json::Value)>>>;
+#[derive(Clone)]
+pub struct SnapshotEntry {
+    pub created: Instant,
+    pub value: Arc<serde_json::Value>,
+    pub etag: String,
+    pub body: bytes::Bytes,
+}
+
+pub type SnapshotCache = Arc<RwLock<Option<SnapshotEntry>>>;
 
 /// Freshness window for the host-hardware probe and ADB-tunnel-scan caches.
 const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -40,6 +48,7 @@ pub struct CacheStore {
     pub hw: HwCache,
     pub adb: AdbCache,
     pub snapshot: SnapshotCache,
+    pub snapshot_build: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CacheStore {
@@ -50,6 +59,15 @@ impl CacheStore {
     /// Drop the cached UI snapshot so the next `build_snapshot` recomputes.
     pub async fn invalidate_snapshot(&self) {
         *self.snapshot.write().await = None;
+    }
+
+    /// Return the cached snapshot when it is no older than `max_age`.
+    pub async fn cached_snapshot(&self, max_age: Duration) -> Option<SnapshotEntry> {
+        let cache = self.snapshot.read().await;
+        cache
+            .as_ref()
+            .filter(|entry| entry.created.elapsed() < max_age)
+            .cloned()
     }
 
     /// Force a fresh host-hardware probe on the next `cached_hardware`.
@@ -472,6 +490,7 @@ impl ModelState {
 pub struct LearningState {
     pub history: Arc<RwLock<ClusterHistoryStore>>,
     pub last_history_save_epoch_s: Arc<AtomicU64>,
+    pub history_save_lock: Arc<tokio::sync::Mutex<()>>,
     pub chat_sessions: Arc<RwLock<ChatSessionStore>>,
     pub benchmarks: Arc<RwLock<Vec<serde_json::Value>>>,
 }
@@ -484,6 +503,7 @@ impl LearningState {
         Self {
             history: Arc::new(RwLock::new(history)),
             last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
+            history_save_lock: Arc::new(tokio::sync::Mutex::new(())),
             chat_sessions: Arc::new(RwLock::new(chat_sessions)),
             benchmarks: Arc::new(RwLock::new(Vec::new())),
         }
@@ -799,8 +819,12 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
     let eng_running = state.engine.status().await.running;
     let reloading = state.reload.in_progress.load(Ordering::Acquire);
     let (effective_vram_free_mb, effective_ram_free_mb) = if !eng_running && !reloading {
-        *state.reload.baseline_master_vram_free_mb.write().await = Some(hw.vram_free_mb);
-        *state.reload.baseline_master_ram_free_mb.write().await = Some(hw.available_ram_mb);
+        if *state.reload.baseline_master_vram_free_mb.read().await != Some(hw.vram_free_mb) {
+            *state.reload.baseline_master_vram_free_mb.write().await = Some(hw.vram_free_mb);
+        }
+        if *state.reload.baseline_master_ram_free_mb.read().await != Some(hw.available_ram_mb) {
+            *state.reload.baseline_master_ram_free_mb.write().await = Some(hw.available_ram_mb);
+        }
         (hw.vram_free_mb, hw.available_ram_mb)
     } else {
         let base_vram = *state.reload.baseline_master_vram_free_mb.read().await;
@@ -1170,19 +1194,40 @@ pub fn plan_to_ui(
     })
 }
 
-pub const SNAPSHOT_TTL: Duration = Duration::from_millis(750);
+pub const SNAPSHOT_TTL: Duration = Duration::from_secs(3);
+/// Worker heartbeats reuse a slightly stale snapshot so telemetry refreshes do not
+/// trigger a full planner/tuning rebuild for every worker every 5 seconds.
+pub const REGISTER_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(10);
 
 pub async fn invalidate_snapshot_cache(state: &AppState) {
     state.caches.invalidate_snapshot().await;
 }
 
-pub fn snapshot_etag(value: &serde_json::Value) -> String {
+fn snapshot_etag_bytes(bytes: &[u8]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in value.to_string().as_bytes() {
+    for byte in bytes {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3u64);
     }
     format!("\"{:x}\"", hash)
+}
+
+pub fn snapshot_etag(value: &serde_json::Value) -> String {
+    snapshot_etag_bytes(value.to_string().as_bytes())
+}
+
+pub fn if_none_match_matches(header_value: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = header_value else {
+        return false;
+    };
+    raw.split(',').map(str::trim).any(|candidate| {
+        candidate == "*"
+            || candidate == etag
+            || candidate
+                .strip_prefix("W/")
+                .map(|v| v == etag)
+                .unwrap_or(false)
+    })
 }
 
 pub fn compute_snapshot_plan(
@@ -1203,7 +1248,7 @@ pub fn compute_snapshot_plan(
         }
         let mut fallback_plan = compute_cluster_plan(card, &master_only_nodes, cfg, learned);
         let reason = rpc_fallback_reason
-            .unwrap_or("RPC fallback active — running master-only")
+            .unwrap_or("RPC fallback active - running master-only")
             .to_string();
         fallback_plan.degraded_fallback = true;
         fallback_plan.degraded_reason = Some(reason.clone());
@@ -1221,15 +1266,7 @@ pub fn compute_snapshot_plan(
     }
 }
 
-pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
-    {
-        let cache = state.caches.snapshot.read().await;
-        if let Some((created, value)) = cache.as_ref() {
-            if created.elapsed() < SNAPSHOT_TTL {
-                return value.clone();
-            }
-        }
-    }
+async fn compute_snapshot_value(state: &AppState) -> serde_json::Value {
     let eng = state.engine.status().await;
     let card = state.models.active_card.read().await.clone();
     let cfg = state.models.load_config.read().await.clone();
@@ -1414,8 +1451,43 @@ pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
         "lastVmVerificationReport": serde_json::Value::Null,
         "updatedAt": iso8601_now(),
     });
-    *state.caches.snapshot.write().await = Some((std::time::Instant::now(), snapshot.clone()));
     snapshot
+}
+
+async fn build_snapshot_entry_with_max_age(state: &AppState, max_age: Duration) -> SnapshotEntry {
+    if let Some(entry) = state.caches.cached_snapshot(max_age).await {
+        return entry;
+    }
+    let _build_guard = state.caches.snapshot_build.lock().await;
+    if let Some(entry) = state.caches.cached_snapshot(max_age).await {
+        return entry;
+    }
+    let value = compute_snapshot_value(state).await;
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let etag = snapshot_etag_bytes(&body);
+    let entry = SnapshotEntry {
+        created: Instant::now(),
+        value: Arc::new(value),
+        etag,
+        body: bytes::Bytes::from(body),
+    };
+    *state.caches.snapshot.write().await = Some(entry.clone());
+    entry
+}
+
+/// Build (or reuse a fresh) snapshot together with its precomputed ETag and JSON body.
+pub async fn build_snapshot_entry(state: &AppState) -> SnapshotEntry {
+    build_snapshot_entry_with_max_age(state, SNAPSHOT_TTL).await
+}
+
+/// Reuse a snapshot up to `max_age` old; used by worker heartbeats to avoid
+/// rebuilding the full plan for every registration refresh.
+pub async fn build_snapshot_reusing_stale(state: &AppState, max_age: Duration) -> SnapshotEntry {
+    build_snapshot_entry_with_max_age(state, max_age).await
+}
+
+pub async fn build_snapshot(state: &AppState) -> serde_json::Value {
+    (*build_snapshot_entry(state).await.value).clone()
 }
 
 pub fn pairing_host_for_state(state: &AppState) -> String {

@@ -59,6 +59,22 @@ class WorkerRuntimeSupervisorTest {
     }
 
     @Test
+    fun `state changes are reported to the observability callback`() = runBlocking {
+        val seen = mutableListOf<SupervisorPhase>()
+        val s = WorkerRuntimeSupervisor(
+            ops = ops,
+            clock = vclock,
+            sleep = vsleep,
+            onStateChange = { seen.add(it.phase) },
+        )
+
+        assertTrue(s.startShared("10.0.0.1:3000"))
+        assertEquals(SupervisorPhase.Running, seen.last())
+        assertTrue(seen.contains(SupervisorPhase.Quiescing))
+        assertTrue(seen.contains(SupervisorPhase.Binding))
+    }
+
+    @Test
     fun `startShared bind failure returns false and stays Idle without retrying`() = runBlocking {
         ops.enqueueBind(BindOutcome.Failed("bind refused"))
         val s = supervisor()

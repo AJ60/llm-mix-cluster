@@ -32,7 +32,7 @@ use axum::{
 use chat_sessions::ChatSessionStore;
 use discovery::{
     discover_master_udp, ensure_adb_connect, ensure_adb_tunnels_only, launch_adb_worker,
-    spawn_udp_discovery_responder, WorkerRegistry,
+    list_adb_serials, spawn_udp_discovery_responder, AdbTunnelMapping, WorkerRegistry,
 };
 use engine::EngineSupervisor;
 use gguf::inspect_gguf_file;
@@ -372,46 +372,73 @@ async fn main() {
     if std::env::var("SILICA_DISABLE_ADB_AUTO_CONNECT").as_deref() != Ok("1") {
         let adb_state = state.clone();
         tokio::spawn(async move {
+            const ADB_TICK: Duration = Duration::from_secs(5);
+            const ADB_TUNNEL_REFRESH: Duration = Duration::from_secs(15);
             let mut last_launch: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
+            let mut cached_tunnels: Vec<AdbTunnelMapping> = Vec::new();
+            let mut cached_serials: Option<Vec<String>> = None;
+            let mut last_ensure: Option<std::time::Instant> = None;
             loop {
-                if let Ok(tunnels) =
-                    tokio::task::spawn_blocking(move || ensure_adb_tunnels_only(port)).await
-                {
-                    if !tunnels.is_empty() {
-                        adb_state.caches.set_adb_tunnels(tunnels.clone()).await;
-                        let busy_generating = adb_state.engine.turns.active_turns() > 0
-                            || adb_state.reload.active_job.read().await.is_some();
-                        if !busy_generating {
-                            let workers = adb_state.registry.active_verified_workers().await;
-                            for tunnel in tunnels {
-                                let registered = workers.iter().any(|w| {
-                                    w.rpc_port == tunnel.control_port
-                                        && (w.ip == "127.0.0.1" || w.ip == "::1")
-                                });
-                                if !registered {
-                                    let should_launch = last_launch
-                                        .get(&tunnel.serial)
-                                        .map(|ts| ts.elapsed() >= Duration::from_secs(30))
-                                        .unwrap_or(true);
-                                    if should_launch {
-                                        last_launch.insert(
-                                            tunnel.serial.clone(),
-                                            std::time::Instant::now(),
-                                        );
-                                        let serial = tunnel.serial.clone();
-                                        let control_port = tunnel.control_port;
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            launch_adb_worker(&serial, control_port);
-                                        })
-                                        .await;
-                                    }
-                                }
+                let serials = tokio::task::spawn_blocking(list_adb_serials)
+                    .await
+                    .unwrap_or_default();
+                let serials_changed = cached_serials.as_ref() != Some(&serials);
+                let busy_generating = adb_state.engine.turns.active_turns() > 0
+                    || adb_state.reload.active_job.read().await.is_some();
+                let due = last_ensure
+                    .map(|ts| ts.elapsed() >= ADB_TUNNEL_REFRESH)
+                    .unwrap_or(true);
+                let should_ensure = !serials.is_empty()
+                    && (serials_changed || cached_tunnels.is_empty() || (!busy_generating && due));
+                if should_ensure {
+                    if let Ok(tunnels) =
+                        tokio::task::spawn_blocking(move || ensure_adb_tunnels_only(port)).await
+                    {
+                        let changed = tunnels != cached_tunnels;
+                        cached_tunnels = tunnels;
+                        cached_serials = Some(serials);
+                        last_ensure = Some(std::time::Instant::now());
+                        if changed {
+                            adb_state
+                                .caches
+                                .set_adb_tunnels(cached_tunnels.clone())
+                                .await;
+                            invalidate_snapshot_cache(&adb_state).await;
+                        }
+                    }
+                } else if serials.is_empty() && !cached_tunnels.is_empty() {
+                    cached_tunnels.clear();
+                    cached_serials = Some(serials);
+                    adb_state.caches.set_adb_tunnels(Vec::new()).await;
+                    invalidate_snapshot_cache(&adb_state).await;
+                }
+                if !busy_generating && !cached_tunnels.is_empty() {
+                    let workers = adb_state.registry.active_verified_workers().await;
+                    for tunnel in cached_tunnels.clone() {
+                        let registered = workers.iter().any(|w| {
+                            w.rpc_port == tunnel.control_port
+                                && (w.ip == "127.0.0.1" || w.ip == "::1")
+                        });
+                        if !registered {
+                            let should_launch = last_launch
+                                .get(&tunnel.serial)
+                                .map(|ts| ts.elapsed() >= Duration::from_secs(30))
+                                .unwrap_or(true);
+                            if should_launch {
+                                last_launch
+                                    .insert(tunnel.serial.clone(), std::time::Instant::now());
+                                let serial = tunnel.serial.clone();
+                                let control_port = tunnel.control_port;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    launch_adb_worker(&serial, control_port);
+                                })
+                                .await;
                             }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(ADB_TICK).await;
             }
         });
     }
@@ -457,6 +484,20 @@ mod tests {
         assert_eq!(snapshot_etag(&a), snapshot_etag(&b));
         assert_ne!(snapshot_etag(&a), snapshot_etag(&c));
         assert!(snapshot_etag(&a).starts_with('"'));
+    }
+
+    #[test]
+    fn if_none_match_accepts_exact_weak_list_and_wildcard() {
+        let etag = snapshot_etag(&serde_json::json!({ "a": 1 }));
+        assert!(if_none_match_matches(Some(&etag), &etag));
+        assert!(if_none_match_matches(Some(&format!("W/{}", etag)), &etag));
+        assert!(if_none_match_matches(
+            Some(&format!("\"other\", {}", etag)),
+            &etag
+        ));
+        assert!(if_none_match_matches(Some("*"), &etag));
+        assert!(!if_none_match_matches(Some("\"other\""), &etag));
+        assert!(!if_none_match_matches(None, &etag));
     }
 
     #[test]
@@ -739,7 +780,7 @@ mod tests {
             }
         });
 
-        let payload = build_register_worker_payload(&worker, snapshot, 7);
+        let payload = build_register_worker_payload(&worker, &snapshot, 7);
         assert_eq!(payload["ok"], true);
         assert_eq!(payload["nodeId"], "android-samsung-sm-g990e-e2e001");
         assert_eq!(payload["handshakeVerified"], true);

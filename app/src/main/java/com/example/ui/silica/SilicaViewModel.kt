@@ -68,6 +68,8 @@ class SilicaViewModel(
     private val isProbingMaster = MutableStateFlow(false)
     private val liveModels = MutableStateFlow<List<String>>(emptyList())
     private val clusterSnapshot = MutableStateFlow<MasterClusterSnapshot?>(null)
+    private var clusterStateEtag: String? = null
+    private var clusterStateEtagUrl: String? = null
     private val activeSessionId = MutableStateFlow(-1L)
     private val isStreamingChat = MutableStateFlow(false)
     private val liveStreamingTokPerSec = MutableStateFlow(0f)
@@ -887,6 +889,8 @@ class SilicaViewModel(
                 // The master demands a valid token — not a network blip. Invalidate the
                 // cached endpoint and surface TOKEN_REQUIRED instead of polling a 401.
                 clusterSnapshot.value = null
+                clusterStateEtag = null
+                clusterStateEtagUrl = null
                 MasterConnectionCoordinator.get(app).noteAuthRejected()
                 RpcService.logEngineEvent("Master requires a valid API token: $normalized")
             } else if (health.reachable) {
@@ -894,33 +898,50 @@ class SilicaViewModel(
                 if (models.isNotEmpty()) {
                     liveModels.value = models
                 }
-                val snap = SilicaMasterApiClient.fetchClusterState(normalized)
-                clusterSnapshot.value = snap
-                if (snap != null && snap.nodes.isNotEmpty()) {
-                    val phoneNode = findLocalWorkerNode(snap)
-
-                    if (phoneNode != null) {
-                        RpcService.syncAssignedLayersFromMaster(
-                            layers = phoneNode.allocatedLayers,
-                            layerStart = phoneNode.layerStart,
-                            layerEnd = phoneNode.layerEnd,
-                            allocatedMb = phoneNode.allocatedMb
-                        )
+                val cachedEtag = clusterStateEtag
+                    ?.takeIf { clusterSnapshot.value != null && clusterStateEtagUrl == normalized }
+                val stateFetch = SilicaMasterApiClient.fetchClusterState(normalized, cachedEtag)
+                if (stateFetch.notModified) {
+                    stateFetch.etag?.let { tag ->
+                        clusterStateEtag = tag
+                        clusterStateEtagUrl = normalized
                     }
                     if (!wasReachable) {
-                        val summary = snap.nodes.joinToString(" + ") { n ->
-                            "${n.label} (L${n.layerStart}-L${n.layerEnd}, ${n.allocatedLayers}L, ${n.allocatedMb}MB)"
-                        }
-                        RpcService.logEngineEvent("Master synced ($normalized • ${health.latencyMs}ms)")
-                        RpcService.logEngineEvent("[SHARD] Model ${snap.activeModelName}: $summary")
+                        RpcService.logEngineEvent("Master synced ($normalized  ${health.latencyMs}ms)")
                     }
-                } else if (!wasReachable) {
-                    RpcService.logEngineEvent(
-                        "Master synced ($normalized • ${health.latencyMs}ms • ${models.size} model(s))"
-                    )
+                } else {
+                    val snap = stateFetch.snapshot
+                    clusterStateEtag = stateFetch.etag
+                    clusterStateEtagUrl = if (stateFetch.etag != null) normalized else null
+                    clusterSnapshot.value = snap
+                    if (snap != null && snap.nodes.isNotEmpty()) {
+                        val phoneNode = findLocalWorkerNode(snap)
+
+                        if (phoneNode != null) {
+                            RpcService.syncAssignedLayersFromMaster(
+                                layers = phoneNode.allocatedLayers,
+                                layerStart = phoneNode.layerStart,
+                                layerEnd = phoneNode.layerEnd,
+                                allocatedMb = phoneNode.allocatedMb
+                            )
+                        }
+                        if (!wasReachable) {
+                            val summary = snap.nodes.joinToString(" + ") { n ->
+                                "${n.label} (L${n.layerStart}-L${n.layerEnd}, ${n.allocatedLayers}L, ${n.allocatedMb}MB)"
+                            }
+                            RpcService.logEngineEvent("Master synced ($normalized  ${health.latencyMs}ms)")
+                            RpcService.logEngineEvent("[SHARD] Model ${snap.activeModelName}: $summary")
+                        }
+                    } else if (!wasReachable) {
+                        RpcService.logEngineEvent(
+                            "Master synced ($normalized  ${health.latencyMs}ms  ${models.size} model(s))"
+                        )
+                    }
                 }
             } else {
                 clusterSnapshot.value = null
+                clusterStateEtag = null
+                clusterStateEtagUrl = null
                 if (wasReachable) {
                     RpcService.logEngineEvent("Master probe unreachable: $normalized")
                 }

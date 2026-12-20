@@ -118,6 +118,7 @@ class WorkerRuntimeSupervisor(
     private val baseBackoffMs: Long = 1_000L,
     private val maxBackoffMs: Long = 30_000L,
     private val deferPatienceMs: Long = 120_000L,
+    private val onStateChange: (SupervisorState) -> Unit = {},
 ) {
     private val _state = MutableStateFlow(SupervisorState(SupervisorPhase.Idle))
     val state: StateFlow<SupervisorState> = _state.asStateFlow()
@@ -289,7 +290,12 @@ class WorkerRuntimeSupervisor(
     ): SupervisorState = SupervisorState(value, masterHostPort, attempt, detail, now)
 
     private fun publish(ticket: Long, newState: SupervisorState) {
-        if (!isStale(ticket)) _state.value = newState
+        if (isStale(ticket)) return
+        val previous = _state.value
+        _state.value = newState
+        if (previous.phase != newState.phase || previous.detail != newState.detail || previous.attempt != newState.attempt) {
+            runCatching { onStateChange(newState) }
+        }
     }
 
     private fun isStale(ticket: Long): Boolean = generation.get() != ticket

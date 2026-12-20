@@ -1,7 +1,6 @@
 use crate::chat_sessions::{self, ChatSessionStore};
 use crate::dto::*;
 use crate::history::{self, ClusterHistoryStore, RunObservation};
-use crate::planner::compute_cluster_plan;
 use crate::routes::engine::{state_http_client, urlencoding};
 use crate::routes::ops::chrono_like_now;
 use crate::state::*;
@@ -23,37 +22,54 @@ pub async fn record_live_chat_ema_observation(
     observed_prompt_tps: Option<f64>,
     observed_ttft_ms: f64,
 ) {
-    let Some(card) = state.models.active_card.read().await.clone() else {
+    if state.models.active_card.read().await.is_none() {
+        return;
+    }
+    let cfg = state.models.load_config.read().await.clone();
+    let entry = build_snapshot_reusing_stale(&state, Duration::from_secs(30)).await;
+    let plan = &entry.value["plan"];
+    let Some(model_fingerprint) = plan["modelFingerprint"].as_str() else {
         return;
     };
-    let cfg = state.models.load_config.read().await.clone();
-    let nodes = collect_nodes(&state).await;
-    let plan = compute_cluster_plan(&card, &nodes, &cfg, None);
-    let profile_key =
-        history::profile_key_for_plan(&plan.model_fingerprint, &plan.topology_fingerprint);
-    let active_nodes: Vec<_> = plan
-        .nodes
-        .iter()
-        .filter(|n| !n.pruned && n.layer_count > 0)
-        .collect();
-    let est_cluster_tps = plan.estimated_cluster_tok_per_sec.max(0.1);
+    let topology_fingerprint = plan["topologyFingerprint"].as_str().unwrap_or("");
+    let profile_key = history::profile_key_for_plan(model_fingerprint, topology_fingerprint);
+    let active_nodes: Vec<(String, f64)> = plan["nodes"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|n| !n["pruned"].as_bool().unwrap_or(false))
+                .filter(|n| n["allocatedLayers"].as_u64().unwrap_or(0) > 0)
+                .filter_map(|n| {
+                    Some((
+                        n["nodeId"].as_str()?.to_string(),
+                        n["estimatedTokPerSec"].as_f64().unwrap_or(1.0),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let est_cluster_tps = plan["estimatedClusterTokPerSec"]
+        .as_f64()
+        .unwrap_or(0.1)
+        .max(0.1);
     let ratio = (observed_tps / est_cluster_tps).clamp(0.25, 2.0);
     let mut node_eff = std::collections::HashMap::new();
     if active_nodes.len() == 1 {
-        node_eff.insert(active_nodes[0].node_id.clone(), ratio);
+        node_eff.insert(active_nodes[0].0.clone(), ratio);
     } else {
         let total_stage_ms: f64 = active_nodes
             .iter()
-            .map(|n| 1000.0 / n.estimated_tok_per_sec.max(0.1))
+            .map(|(_, tps)| 1000.0 / tps.max(0.1))
             .sum::<f64>()
             .max(1e-6);
-        for n in active_nodes {
-            let share = (1000.0 / n.estimated_tok_per_sec.max(0.1)) / total_stage_ms;
+        for (node_id, estimated_tps) in &active_nodes {
+            let share = (1000.0 / estimated_tps.max(0.1)) / total_stage_ms;
             // Weight efficiency update toward the bottleneck stage rather than penalizing fast stages.
             let weighted = 1.0 + (ratio - 1.0) * share.clamp(0.1, 1.0);
-            node_eff.insert(n.node_id.clone(), weighted.clamp(0.25, 2.0));
+            node_eff.insert(node_id.clone(), weighted.clamp(0.25, 2.0));
         }
     }
+    let used_nkvo = plan["autoNkvo"].as_bool().unwrap_or(false);
     let now_s = chrono_like_now();
     let hw = cached_hardware(&state).await;
     let obs = RunObservation {
@@ -66,29 +82,52 @@ pub async fn record_live_chat_ema_observation(
         observed_link_rtt_ms: None,
         batch_size: cfg.batch_size,
         ubatch_size: cfg.ubatch_size,
-        used_nkvo: plan.auto_nkvo,
+        used_nkvo,
         throttled: false,
         oom_or_fail: false,
         node_observed_efficiency: node_eff,
         timestamp_epoch_s: now_s,
     };
-    let mut store = state.learning.history.write().await;
-    if store.profiles.len() >= 256 {
-        if let Some(key) = store.profiles.keys().next().cloned() {
-            store.profiles.remove(&key);
+    let snapshot_to_save = {
+        let mut store = state.learning.history.write().await;
+        if store.profiles.len() >= 256 {
+            if let Some(key) = store.profiles.keys().next().cloned() {
+                store.profiles.remove(&key);
+            }
         }
-    }
-    store.record_run(obs);
-    let last_save = state
-        .learning
-        .last_history_save_epoch_s
-        .load(Ordering::Acquire);
-    if now_s.saturating_sub(last_save) >= 30 {
-        state
+        store.record_run(obs);
+        let last_save = state
             .learning
             .last_history_save_epoch_s
-            .store(now_s, Ordering::Release);
-        let _ = store.save(&ClusterHistoryStore::default_path());
+            .load(Ordering::Acquire);
+        if now_s.saturating_sub(last_save) >= 30
+            && state
+                .learning
+                .last_history_save_epoch_s
+                .compare_exchange(last_save, now_s, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            Some(store.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = snapshot_to_save {
+        let save_lock = state.learning.history_save_lock.clone();
+        let last_save_epoch = state.learning.last_history_save_epoch_s.clone();
+        let path = ClusterHistoryStore::default_path();
+        tokio::spawn(async move {
+            let _guard = save_lock.lock().await;
+            let saved = tokio::task::spawn_blocking(move || snapshot.save(&path))
+                .await
+                .map_err(|e| format!("History save task failed: {}", e))
+                .and_then(|result| result);
+            if let Err(error) = saved {
+                tracing::warn!("Background cluster_history.json save failed: {}", error);
+                let _ =
+                    last_save_epoch.compare_exchange(now_s, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        });
     }
 }
 

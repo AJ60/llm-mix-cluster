@@ -64,6 +64,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -1003,6 +1004,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         /** Poll interval while a supervisor bind() waits for the worker to reach a running state. */
         internal const val SUPERVISOR_BIND_POLL_MS = 250L
 
+        /** Stable serving time before a persisted LMK backoff is cleared automatically. */
+        internal const val LMK_BACKOFF_STABLE_RESET_MS = 10 * 60_000L
+
         /**
          * Maps a telemetry snapshot to a reconnect-defer reason (null = reconnect may proceed):
          * an active memory shed / thermal throttle, low memory, or an LMK backoff in effect.
@@ -1710,7 +1714,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                                      message.contains("[vulkan-guard]", ignoreCase = true) ||
                                      message.contains("[oom-latch]", ignoreCase = true) ||
                                      message.contains("[load-balancer]", ignoreCase = true) ||
-                                     message.contains("[mem-watchdog]", ignoreCase = true)) 200 else 50
+                                     message.contains("[mem-watchdog]", ignoreCase = true) ||
+                                     message.contains("[supervisor]", ignoreCase = true) ||
+                                     message.contains("[lmk-backoff]", ignoreCase = true)) 200 else 50
                 val updated = (listOf("[$timestamp] $message") + state.eventLogs).take(maxLogs)
                 state.copy(eventLogs = updated)
             }
@@ -1752,7 +1758,13 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     private var supervisorInstance: WorkerRuntimeSupervisor? = null
     private val workerSupervisor: WorkerRuntimeSupervisor
         get() = supervisorInstance ?: synchronized(this) {
-            supervisorInstance ?: WorkerRuntimeSupervisor(ops = this).also { supervisorInstance = it }
+            supervisorInstance ?: WorkerRuntimeSupervisor(
+                ops = this,
+                onStateChange = { state ->
+                    val detail = state.detail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    appendLog("[supervisor] ${state.phase} attempt=${state.attempt}$detail")
+                }
+            ).also { supervisorInstance = it }
         }
     @Volatile private var ggmlRpcOpcodeReady: Boolean = false
     @Volatile private var ggmlRpcPort: Int = 0
@@ -1767,6 +1779,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         (effectiveRpcPort() + 2000).coerceAtMost(65535)
     private var nativeProcess: Process? = null
     @Volatile private var nativeProcessPid: Int = 0
+    @Volatile private var workerServingSinceMs: Long = 0L
     private var serverSocket: ServerSocket? = null
     @Volatile private var controlServerSocket: ServerSocket? = null
     private var lastPairedMasterHostPort: String? = null
@@ -3277,6 +3290,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                                         appendLog("[rpc] $line")
                                         applyNativeChildTelemetry(line) { pid -> nativeProcessPid = pid }
                                         if (line.contains("Starting RPC server")) {
+                                            if (workerServingSinceMs == 0L) {
+                                                workerServingSinceMs = System.currentTimeMillis()
+                                            }
                                             // Phase 3: the worker is serving again (fresh launch or a
                                             // successful watchdog restart). Restore the connection
                                             // state if a crash had degraded it. Self-guarding: a no-op
@@ -3313,6 +3329,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
 
                         val exitCode = proc.waitFor()
                         nativeProcessPid = 0
+                        workerServingSinceMs = 0L
                         _telemetry.update { it.copy(workerVmRssMb = 0L, workerVmSwapMb = 0L) }
                         // Phase 3.5: latch on OOM SIGKILL (exit 137) and step safe RAM ceiling down 5%.
                         if (exitCode == 137 &&
@@ -3588,6 +3605,22 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                     } else false
                 }.getOrDefault(false)
                 val current = _telemetry.value.copy(isLowMemory = liveLowMemory)
+                val workerServing = nativeProcess?.isAlive == true &&
+                    (current.workerState == WorkerRunState.RUNNING_USB ||
+                        current.workerState == WorkerRunState.RUNNING_WIFI)
+                if (!workerServing) {
+                    workerServingSinceMs = 0L
+                } else if (workerServingSinceMs == 0L) {
+                    workerServingSinceMs = nowMs
+                } else if (nowMs - workerServingSinceMs >= LMK_BACKOFF_STABLE_RESET_MS &&
+                    (current.recentLmkKill || current.lmkBackoffStepCount > 0)
+                ) {
+                    RpcService.clearLmkBackoff(applicationContext)
+                    appendLog(
+                        "[lmk-backoff] Worker stable for ${LMK_BACKOFF_STABLE_RESET_MS / 60_000} min - " +
+                            "clearing LMK backoff (safe RAM cap now ${_telemetry.value.safeRamPercentOverride}%)"
+                    )
+                }
                 val effectiveHeatC = max(bat.internalHeatCelsius, bat.tempCelsius)
 
                 val nextSlopeCPerMin = if (!lastSampledTempC.isNaN() && lastSampledTempEpochMs > 0L) {
@@ -4607,18 +4640,20 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         // startWorkerPipeline synchronously sets workerState=PROBING before spawning the
         // native server; the spawn loop then drives it to RUNNING_USB/RUNNING_WIFI on port bind.
         startWorkerPipeline(usbOnly = tel.usbLoopbackOnly, clusterSecret = tel.clusterSecret)
-        val deadline = System.currentTimeMillis() + WORKER_BIND_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
-            delay(SUPERVISOR_BIND_POLL_MS)
-            val state = _telemetry.value.workerState
-            if (state == WorkerRunState.RUNNING_USB || state == WorkerRunState.RUNNING_WIFI) {
-                return BindOutcome.Bound
-            }
-            if (state == WorkerRunState.STOPPED) {
-                return BindOutcome.Failed("worker pipeline stopped before ready")
+        val settled = withTimeoutOrNull(WORKER_BIND_TIMEOUT_MS) {
+            _telemetry.first { state ->
+                state.workerState == WorkerRunState.RUNNING_USB ||
+                    state.workerState == WorkerRunState.RUNNING_WIFI ||
+                    state.workerState == WorkerRunState.STOPPED
             }
         }
-        return BindOutcome.Failed("bind timed out after ${WORKER_BIND_TIMEOUT_MS}ms waiting for worker ready")
+        return when {
+            settled == null ->
+                BindOutcome.Failed("bind timed out after ${WORKER_BIND_TIMEOUT_MS}ms waiting for worker ready")
+            settled.workerState == WorkerRunState.STOPPED ->
+                BindOutcome.Failed("worker pipeline stopped before ready")
+            else -> BindOutcome.Bound
+        }
     }
 
     override suspend fun register() {
@@ -4653,6 +4688,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         controlServerSocket = null
         runCatching { nativeProcess?.destroyForcibly() }
         nativeProcess = null
+        workerServingSinceMs = 0L
         runCatching { secondaryCpuProcess?.destroyForcibly() }
         secondaryCpuProcess = null
         secondaryCpuGgmlPort = 0

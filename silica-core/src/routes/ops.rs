@@ -96,7 +96,18 @@ pub async fn history_record_handler(
         }
     }
     let updated = store.record_run(obs);
-    let _ = store.save(&ClusterHistoryStore::default_path());
+    let snapshot = store.clone();
+    drop(store);
+    let path = ClusterHistoryStore::default_path();
+    tokio::spawn(async move {
+        let saved = tokio::task::spawn_blocking(move || snapshot.save(&path))
+            .await
+            .map_err(|e| format!("History save task failed: {}", e))
+            .and_then(|result| result);
+        if let Err(error) = saved {
+            tracing::warn!("Background cluster_history.json save failed: {}", error);
+        }
+    });
     Json(serde_json::json!({ "ok": true, "profile": updated }))
 }
 
