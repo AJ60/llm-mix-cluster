@@ -28,10 +28,12 @@ android {
     // (-PsilicaNewUi=false). Debug builds can also override at runtime.
     val silicaNewUi = (project.findProperty("silicaNewUi") as String?)?.toBoolean() ?: true
     // Phase 3: transactional worker-reconnect engine (WorkerRuntimeSupervisor) for the
-    // manual-reconnect CTA. Default off = the legacy watchdog direct-restart path is
-    // preserved; enable with -PsilicaSupervisorReconnect=true once hardware-validated.
+    // manual-reconnect CTA and crash-recovery handoff. Default ON since the runbook §6
+    // hardware validation passed (manual reconnect, crash handoff, flag-off regression,
+    // [supervisor] logging, and the 10-min LMK auto-clear). Rollback with
+    // -PsilicaSupervisorReconnect=false restores the legacy watchdog direct-restart path.
     val silicaSupervisorReconnect =
-        (project.findProperty("silicaSupervisorReconnect") as String?)?.toBoolean() ?: false
+        (project.findProperty("silicaSupervisorReconnect") as String?)?.toBoolean() ?: true
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
     buildConfigField("boolean", "SILICA_OPENCL_RPC", silicaWithOpenCL.toString())

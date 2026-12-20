@@ -1748,11 +1748,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
 
     /**
      * Transactional worker-reconnect engine (Phase 3). Lazily built and driven
-     * only when [BuildConfig.SILICA_SUPERVISOR_RECONNECT] is on; the automatic
-     * crash-recovery watchdog inside the native spawn loop remains the default
-     * reconnect path, so this adds no runtime behavior or risk while the flag is
-     * off. `this` implements [WorkerRuntimeOps] by delegating to the existing
-     * runtime primitives.
+     * when [BuildConfig.SILICA_SUPERVISOR_RECONNECT] is on (the shipped default since
+     * hardware validation); the automatic crash-recovery watchdog inside the native
+     * spawn loop remains the fallback if the flag is rolled off with
+     * -PsilicaSupervisorReconnect=false. `this` implements [WorkerRuntimeOps] by
+     * delegating to the existing runtime primitives.
      */
     @Volatile
     private var supervisorInstance: WorkerRuntimeSupervisor? = null
@@ -3423,7 +3423,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                             // to the legacy Degraded + manual path. The supervisor's transaction
                             // owns teardown/bind/register/heartbeat, so the legacy lock-release /
                             // heartbeat-cancel is skipped on the handoff branch to avoid racing
-                            // the two cleanups. Flag off (default) => supervisorPhase stays null
+                            // the two cleanups. Flag off (rollback) => supervisorPhase stays null
                             // and the legacy path below runs exactly as before.
                             val master = lastPairedMasterHostPort
                             val supervisorPhase =
@@ -4596,10 +4596,10 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
      *
      * When [BuildConfig.SILICA_SUPERVISOR_RECONNECT] is on this is driven by
      * [WorkerRuntimeSupervisor.manualReconnect] — a transactional
-     * quiesce -> teardown -> bind -> register -> heartbeat reconnect with bounded
-     * backoff and defer handling while an LMK/thermal event is active. When off
-     * (default) the legacy direct-restart path is preserved unchanged.
-     */
+      * quiesce -> teardown -> bind -> register -> heartbeat reconnect with bounded
+      * backoff and defer handling while an LMK/thermal event is active. When off
+      * (rollback) the legacy direct-restart path is preserved unchanged.
+      */
     fun requestManualReconnect() {
         val tel = _telemetry.value
         if (BuildConfig.SILICA_SUPERVISOR_RECONNECT) {

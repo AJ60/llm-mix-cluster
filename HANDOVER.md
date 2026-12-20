@@ -99,14 +99,15 @@ planner code in the matching submodule, don't re-grow the root.
 - **`RpcService.kt`**: implements `WorkerRuntimeOps` (7 methods delegating to existing primitives:
   `stopWorkerAndFreeRam`, `startWorkerPipeline`, `notifyMasterViaUdpOrHttp`,
   `startMasterHeartbeatLoop`, mem/thermal/LMK defer, `nativeProcess?.isAlive`).
-- **Flag:** `BuildConfig.SILICA_SUPERVISOR_RECONNECT` (**default off**; build with
-  `-PsilicaSupervisorReconnect=true`). Wired paths (flag-on only):
+- **Flag:** `BuildConfig.SILICA_SUPERVISOR_RECONNECT` (**default ON** since hardware validation;
+  roll back with `-PsilicaSupervisorReconnect=false`). Wired paths:
   1. **Manual-reconnect CTA** (`requestManualReconnect`) → `supervisor.manualReconnect`.
   2. **Crash-recovery handoff** at watchdog budget exhaustion (`restartAttempt >= 5`) →
      `supervisor.handleUnexpectedStop`, **phase-guarded** to fire only while the supervisor is
      `Idle`/`Degraded` (prevents reconnect loops; after handoff it's `Running` and later
      exhaustion falls through to legacy Degraded+manual).
-- **Flag-off = byte-for-byte legacy behavior** (verified: 338/338 with flag off).
+- **Flag-off (rollback) = byte-for-byte legacy behavior**; the default-on path is hardware-validated
+  and unit-tested (340/340 with the flag on).
 
 ### 3.4 Cross-language parity (keep in sync)
 - **Android safe-RAM cap:** Rust `memory_policy.rs` ↔ Kotlin `DynamicLoadBalancer.androidSpawnSafeCapMb`
@@ -204,10 +205,10 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    hardware validation. **Do not force it.**
 5. **Terminal logs in the new UI** — CHANGELOG records logs/diagnostics as "legacy-only **by
    decision**"; reversing is a product call.
-6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — runbook §6 supervisor scenarios have now
-   passed on hardware, and the follow-up `clearLmkBackoff` auto-clear + supervisor logcat logging
-   are now implemented (unit-tested; hardware re-check pending). Flipping the default remains a
-   user/product decision.
+6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — **DONE.** Runbook §6 supervisor scenarios
+   passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
+   hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).
+   Android suite 340/340 with the flag on.
 7. **Push commits / trigger CI** — **20 unpushed commits**; pushing is the user's call.
 
 ### Known flake (fixed, watch for regression)
@@ -262,7 +263,8 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 
 1. **Fleet session** (hardware): run `docs/FLEET_VALIDATION_RUNBOOK.md` §1–5, then §6 supervisor
    validation. Capture `reports/` artifacts.
-2. If §6 passes → decide on flipping `SILICA_SUPERVISOR_RECONNECT` default-on (§5.6).
+2. ~~If §6 passes → decide on flipping `SILICA_SUPERVISOR_RECONNECT` default-on (§5.6).~~ **Done —
+   the build default is now on.**
 3. Design call on share-lifecycle wiring (§5.4) if you want the supervisor to own share start/stop.
 4. Phase 4 debt (CUDA selection, load profiling) once hardware data is in hand.
 5. Push the accumulated commits + watch CI (§5.7).
