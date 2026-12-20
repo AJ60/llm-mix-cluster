@@ -3396,8 +3396,43 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                         // the existing watchdog restart behaviour is preserved.
                         masterCoordinator.markWorkerDegraded("worker process crashed (attempt $restartAttempt)")
                         if (restartAttempt >= MAX_WORKER_RECONNECT_ATTEMPTS) {
+                            // Phase 3 (flag-gated): instead of parking at Degraded and
+                            // requiring a manual CTA, hand the worker off to the transactional
+                            // supervisor for ONE defer-aware reconnect (quiesce -> teardown ->
+                            // bind/re-calibrate -> register -> heartbeat). The guard fires only
+                            // while the supervisor is not already driving (Idle/Degraded), so a
+                            // persistently crashing worker can never loop: after the handoff the
+                            // supervisor is Running and any later budget exhaustion falls through
+                            // to the legacy Degraded + manual path. The supervisor's transaction
+                            // owns teardown/bind/register/heartbeat, so the legacy lock-release /
+                            // heartbeat-cancel is skipped on the handoff branch to avoid racing
+                            // the two cleanups. Flag off (default) => supervisorPhase stays null
+                            // and the legacy path below runs exactly as before.
+                            val master = lastPairedMasterHostPort
+                            val supervisorPhase =
+                                if (BuildConfig.SILICA_SUPERVISOR_RECONNECT && master != null) {
+                                    workerSupervisor.state.value.phase
+                                } else {
+                                    null
+                                }
+                            if (master != null &&
+                                (supervisorPhase == SupervisorPhase.Idle ||
+                                    supervisorPhase == SupervisorPhase.Degraded)
+                            ) {
+                                appendLog(
+                                    "[watchdog] Restart budget exhausted ($restartAttempt attempts) - " +
+                                        "handing off to the supervisor for a defer-aware transactional reconnect"
+                                )
+                                serviceScope.launch {
+                                    workerSupervisor.handleUnexpectedStop(
+                                        master,
+                                        "watchdog budget exhausted after $restartAttempt attempts"
+                                    )
+                                }
+                                break
+                            }
                             appendLog(
-                                "[watchdog] Restart budget exhausted ($restartAttempt attempts) — " +
+                                "[watchdog] Restart budget exhausted ($restartAttempt attempts) - " +
                                     "staying Degraded; a manual reconnect is required"
                             )
                             // Release battery locks and stop re-registering a dead worker so the
