@@ -4565,8 +4565,24 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                     )
                 }
                 startForegroundSafely()
-                startWorkerPipeline(usbOnly = usbOnly, clusterSecret = clusterSecret)
-                startMasterHeartbeatLoop(session.masterHostPort, usbOnly)
+            }
+            if (BuildConfig.SILICA_SUPERVISOR_RECONNECT) {
+                // The supervisor owns the share lifecycle: quiesce -> teardown -> bind ->
+                // register -> heartbeat, waiting for the runtime to be ready. The initial
+                // start is a single bounded attempt (fails fast; the coordinator surfaces
+                // the reason). Crash recovery and manual reconnect already route through
+                // the supervisor, so this makes it the single owner of the runtime.
+                if (!workerSupervisor.startShared(session.masterHostPort)) {
+                    val reason = workerSupervisor.state.value.detail
+                        ?: "supervisor could not bring the worker runtime to Running"
+                    appendLog("Worker runtime start failed for ${session.masterHostPort}: $reason")
+                    return WorkerStartResult.Failed(reason)
+                }
+            } else {
+                withContext(Dispatchers.Main.immediate) {
+                    startWorkerPipeline(usbOnly = usbOnly, clusterSecret = clusterSecret)
+                    startMasterHeartbeatLoop(session.masterHostPort, usbOnly)
+                }
             }
             appendLog(
                 "Worker runtime started for ${session.masterHostPort} " +
@@ -4582,8 +4598,14 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     }
 
     override suspend fun stopWorker(reason: String) {
-        withContext(Dispatchers.Main.immediate) {
-            stopWorkerAndFreeRam(reason)
+        if (BuildConfig.SILICA_SUPERVISOR_RECONNECT) {
+            // Route the stop through the supervisor so it also quiesces the heartbeat and
+            // settles the SupervisorState (Idle); teardown still runs stopWorkerAndFreeRam.
+            workerSupervisor.stopShared(reason)
+        } else {
+            withContext(Dispatchers.Main.immediate) {
+                stopWorkerAndFreeRam(reason)
+            }
         }
     }
 

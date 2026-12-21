@@ -46,9 +46,10 @@ import com.example.BuildConfig
 import com.example.ui.silica.ConnectionUiState
 import com.example.ui.silica.SilicaViewModel
 import com.example.ui.silica.rememberEngineNotificationGate
+import kotlin.collections.List
 
 /** Tabs of the new connection-driven shell. */
-internal enum class NewUiTab { HOME, NODES, CHAT, SETTINGS }
+internal enum class NewUiTab { HOME, NODES, CHAT, LOGS, SETTINGS }
 
 /**
  * Phase 5 connection-driven shell. Rendered by [com.example.ui.silica.SilicaAppScreen]
@@ -99,7 +100,6 @@ fun SilicaNewUiShell(viewModel: SilicaViewModel) {
                     onReconnect = viewModel::requestReconnect,
                     modifier = Modifier.fillMaxSize()
                 )
-
                 NewUiTab.NODES -> SilicaNodesScreen(
                     activeModelName = uiState.activeModelDisplayName,
                     engineRunning = uiState.clusterSnapshot?.engineRunning == true,
@@ -130,6 +130,11 @@ fun SilicaNewUiShell(viewModel: SilicaViewModel) {
                     onOpenSessions = viewModel::openSessionsDialog,
                     onNewSession = viewModel::createNewChatSession,
                     onAutoDetect = viewModel::autoDetectCluster,
+                    modifier = Modifier.fillMaxSize()
+                )
+                NewUiTab.LOGS -> SilicaLogsScreen(
+                    logs = uiState.telemetry.eventLogs,
+                    onClearLogs = viewModel::clearTerminalLogs,
                     modifier = Modifier.fillMaxSize()
                 )
                 NewUiTab.SETTINGS -> SilicaSettingsScreen(
@@ -202,6 +207,7 @@ private fun navIcon(tab: NewUiTab, selected: Boolean) = when (tab) {
     NewUiTab.HOME -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
     NewUiTab.NODES -> if (selected) Icons.Filled.Hub else Icons.Outlined.Hub
     NewUiTab.CHAT -> if (selected) Icons.Filled.ChatBubble else Icons.Outlined.ChatBubbleOutline
+    NewUiTab.LOGS -> Icons.Filled.Settings
     NewUiTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
 }
 
@@ -209,5 +215,6 @@ private fun navLabel(tab: NewUiTab): String = when (tab) {
     NewUiTab.HOME -> "Home"
     NewUiTab.NODES -> "Nodes"
     NewUiTab.CHAT -> "Chat"
+    NewUiTab.LOGS -> "Logs"
     NewUiTab.SETTINGS -> "Settings"
 }

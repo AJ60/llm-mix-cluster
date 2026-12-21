@@ -91,13 +91,14 @@ interface WorkerRuntimeOps {
  * honest [SupervisorState] stream so the coordinator/UI can reconcile instead of
  * showing a stale "connected + sharing" badge.
  *
- * Wiring note (Phase 3 / Option A): production crash recovery currently rides
- * `RpcService`'s existing watchdog loop — bounded restarts (`MAX_WORKER_RECONNECT_ATTEMPTS`)
- * reconciled through `MasterConnectionCoordinator.markWorkerDegraded` /
- * `markWorkerRestored`. This supervisor is retained as the prepared
- * transactional-reconnect engine for a future worker-level reconnect (e.g.
- * re-calibration on a repeated fault); it is intentionally not driven by
- * `RpcService` yet, so it adds no runtime behavior or risk.
+ * Wiring note: with `SILICA_SUPERVISOR_RECONNECT` on (the shipped default), the
+ * coordinator-driven share lifecycle routes through the supervisor —
+ * `WorkerController.startWorker` delegates to [startShared] and `stopWorker` to
+ * [stopShared]; the watchdog's budget-exhaustion handoff calls
+ * [handleUnexpectedStop] and the Home reconnect CTA calls [manualReconnect].
+ * Headless `ACTION_AUTO_DETECT_MASTER` / `ACTION_START_WORKER` provisioning still
+ * binds the runtime directly (legacy path). With the flag off, the legacy watchdog
+ * direct-restart path is preserved unchanged.
  *
  * Guarantees:
  * - Single-flight + latest-wins: every entry takes a generation ticket; a

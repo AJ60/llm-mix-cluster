@@ -198,13 +198,15 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 3. **Phase 4: slow model load/reload** — needs profiling on real hardware; don't optimize blind.
 
 ### Blocked on a user decision
-4. **Task 2 — share-lifecycle wiring** (`supervisor.startShared/stopShared`): **deferred on
-   purpose.** `WorkerController.startWorker` is fire-and-forget (returns `Started` immediately);
-   `supervisor.startShared` is wait-for-ready (blocks up to 90s). Routing one through the other
-   changes the coordinator's connect-flow timing and risks double-control. Needs a design call +
-   hardware validation. **Do not force it.**
-5. **Terminal logs in the new UI** — CHANGELOG records logs/diagnostics as "legacy-only **by
-   decision**"; reversing is a product call.
+4. **Task 2 — share-lifecycle wiring** (`supervisor.startShared/stopShared`): **DONE.** User
+   approved wiring. `WorkerController.startWorker` now delegates to `supervisor.startShared`
+   (waits for runtime ready, fails fast on error) and `stopWorker` to `supervisor.stopShared`
+   (quiesces heartbeat + settles SupervisorState to Idle). Legacy fire-and-forget path preserved
+   when flag is off. Headless `ACTION_AUTO_DETECT_MASTER`/`ACTION_START_WORKER` provisioning
+   still binds directly. Android suite 340/340. Hardware validation pending.
+5. **Terminal logs in the new UI** — **DONE.** User approved. Added `SilicaLogsScreen` to the
+   new connection-driven shell (Logs tab in bottom nav) showing `RpcService.telemetry.eventLogs`
+   with color-coded severity, scrollable, plus clear action. Reverses the "legacy-only" decision.
 6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — **DONE.** Runbook §6 supervisor scenarios
    passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
    hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).
