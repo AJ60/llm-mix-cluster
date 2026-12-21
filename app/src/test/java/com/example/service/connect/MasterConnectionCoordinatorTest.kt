@@ -742,6 +742,55 @@ class MasterConnectionCoordinatorTest {
     }
 
     @Test
+    fun `markShareStartFailed drops a sharing connection and re-arms a later start`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        val sharing = coordinator.connect(ConnectRequest(sharePhone = true)) as MasterConnectionState.Connected
+        assertTrue(sharing.sharing)
+        val startsAfterConnect = worker.starts.size
+
+        coordinator.markShareStartFailed("192.168.1.7:3000")
+
+        val dropped = coordinator.state.value as MasterConnectionState.Connected
+        assertFalse(dropped.sharing)
+        assertEquals("192.168.1.7:3000", dropped.session.masterHostPort)
+
+        // The runtime never came up, so a later share toggle must re-attempt the start
+        // instead of short-circuiting as "already running for this master".
+        coordinator.setShareEnabled(true)
+        assertTrue((coordinator.state.value as MasterConnectionState.Connected).sharing)
+        assertEquals(startsAfterConnect + 1, worker.starts.size)
+    }
+
+    @Test
+    fun `markShareStartFailed is a no-op for a chat-only connection`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect() as MasterConnectionState.Connected // chat-only
+
+        coordinator.markShareStartFailed("192.168.1.7:3000")
+
+        val still = coordinator.state.value as MasterConnectionState.Connected
+        assertFalse(still.sharing)
+    }
+
+    @Test
+    fun `markShareStartFailed does not clobber a different master`() = runBlocking {
+        secret = "real-cluster-secret"
+        discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
+        probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }
+        coordinator.connect(ConnectRequest(sharePhone = true)) as MasterConnectionState.Connected
+
+        coordinator.markShareStartFailed("10.0.0.99:3000") // a different master
+
+        val still = coordinator.state.value as MasterConnectionState.Connected
+        assertTrue(still.sharing)
+        assertEquals("192.168.1.7:3000", still.session.masterHostPort)
+    }
+
+    @Test
     fun `cachedMasterSession exposes the resolved endpoint and noteAuthRejected clears it`() = runBlocking {
         discovery.udp = candidate("192.168.1.7:3000", MasterLinkKind.LAN, MasterCandidateSource.UDP)
         probe.responder = { _, _ -> EndpointProbe(reachable = true, httpStatus = 200) }

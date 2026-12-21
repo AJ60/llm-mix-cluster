@@ -31,7 +31,7 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   - Rust: `cargo test` **149/149**, `clippy -D warnings` clean, `cargo fmt` clean, `cargo audit` clean (198 deps).
   - Web: `npm test` **157/157**.
   - Python: **29/29** (`test_protocol_vectors`, `test_loopback_proxy_bypass`, `test_benchmark_helpers`) + `check_planner_parity.py` (10 vectors) + `check_request_dto_parity.py` (4 documented diffs) + `check_android_register_parity.py`.
-  - Android: `:app:testDebugUnitTest` **340/340**, `:app:compileDebugKotlin` clean.
+  - Android: `:app:testDebugUnitTest` **348/348**, `:app:compileDebugKotlin` clean.
 - **Performance pass (uncommitted, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s unless plan inputs changed), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
 - **Hardware validation (2026-12-20, 2-phone USB fleet + RTX 3050 master):** runbook §1–6
   executed. Supervisor flag-on: §6b manual reconnect (`Manual worker reconnect requested (supervisor)`
@@ -198,15 +198,20 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 3. **Phase 4: slow model load/reload** — needs profiling on real hardware; don't optimize blind.
 
 ### Blocked on a user decision
-4. **Task 2 — share-lifecycle wiring** (`supervisor.startShared/stopShared`): **DONE.** User
-   approved wiring. `WorkerController.startWorker` now delegates to `supervisor.startShared`
-   (waits for runtime ready, fails fast on error) and `stopWorker` to `supervisor.stopShared`
+4. **Task 2 — share-lifecycle wiring** (`supervisor.startShared/stopShared`): **DONE (Option B,
+   non-blocking).** User approved wiring. `WorkerController.startWorker` fires
+   `supervisor.startShared` on `serviceScope` and returns `Started` immediately, so the
+   coordinator mutex is never held across the ~90s bind; a failed start is reconciled async via
+   the new `MasterConnectionCoordinator.markShareStartFailed`, dropping to `Connected(sharing=false)`
+   (same-master guarded so it can't clobber a newer start). `stopWorker` → `supervisor.stopShared`
    (quiesces heartbeat + settles SupervisorState to Idle). Legacy fire-and-forget path preserved
-   when flag is off. Headless `ACTION_AUTO_DETECT_MASTER`/`ACTION_START_WORKER` provisioning
-   still binds directly. Android suite 340/340. Hardware validation pending.
-5. **Terminal logs in the new UI** — **DONE.** User approved. Added `SilicaLogsScreen` to the
-   new connection-driven shell (Logs tab in bottom nav) showing `RpcService.telemetry.eventLogs`
-   with color-coded severity, scrollable, plus clear action. Reverses the "legacy-only" decision.
+   when flag is off. Headless `ACTION_AUTO_DETECT_MASTER`/`ACTION_START_WORKER` provisioning still
+   binds directly. Coordinator reconciliation tests added; Android suite 348/348. **Hardware
+   validation of the share flow still pending.**
+5. **Terminal logs in the new UI** — **DONE.** User approved. `SilicaLogsScreen` (Logs tab, list
+   icon) ports the legacy Command-screen terminal: color-coded severity, All/Net/Guard/RPC filter
+   chips, copy, clear, and follow-the-tail auto-scroll over `RpcService.telemetry.eventLogs`. The
+   filter is a tested pure function (`filterLogs`). Reverses the "legacy-only" decision.
 6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — **DONE.** Runbook §6 supervisor scenarios
    passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
    hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).

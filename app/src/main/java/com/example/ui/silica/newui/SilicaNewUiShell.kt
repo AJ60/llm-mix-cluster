@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Home
@@ -46,7 +47,6 @@ import com.example.BuildConfig
 import com.example.ui.silica.ConnectionUiState
 import com.example.ui.silica.SilicaViewModel
 import com.example.ui.silica.rememberEngineNotificationGate
-import kotlin.collections.List
 
 /** Tabs of the new connection-driven shell. */
 internal enum class NewUiTab { HOME, NODES, CHAT, LOGS, SETTINGS }
@@ -134,6 +134,8 @@ fun SilicaNewUiShell(viewModel: SilicaViewModel) {
                 )
                 NewUiTab.LOGS -> SilicaLogsScreen(
                     logs = uiState.telemetry.eventLogs,
+                    logFilter = uiState.logFilter,
+                    onSelectLogFilter = viewModel::setLogFilter,
                     onClearLogs = viewModel::clearTerminalLogs,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -207,7 +209,7 @@ private fun navIcon(tab: NewUiTab, selected: Boolean) = when (tab) {
     NewUiTab.HOME -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
     NewUiTab.NODES -> if (selected) Icons.Filled.Hub else Icons.Outlined.Hub
     NewUiTab.CHAT -> if (selected) Icons.Filled.ChatBubble else Icons.Outlined.ChatBubbleOutline
-    NewUiTab.LOGS -> Icons.Filled.Settings
+    NewUiTab.LOGS -> Icons.AutoMirrored.Filled.List
     NewUiTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
 }
 

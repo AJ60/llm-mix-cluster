@@ -4567,16 +4567,24 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                 startForegroundSafely()
             }
             if (BuildConfig.SILICA_SUPERVISOR_RECONNECT) {
-                // The supervisor owns the share lifecycle: quiesce -> teardown -> bind ->
-                // register -> heartbeat, waiting for the runtime to be ready. The initial
-                // start is a single bounded attempt (fails fast; the coordinator surfaces
-                // the reason). Crash recovery and manual reconnect already route through
-                // the supervisor, so this makes it the single owner of the runtime.
-                if (!workerSupervisor.startShared(session.masterHostPort)) {
-                    val reason = workerSupervisor.state.value.detail
-                        ?: "supervisor could not bring the worker runtime to Running"
-                    appendLog("Worker runtime start failed for ${session.masterHostPort}: $reason")
-                    return WorkerStartResult.Failed(reason)
+                // Option B: the supervisor owns the share lifecycle, but the start is
+                // NON-BLOCKING. startShared (quiesce -> teardown -> bind -> register ->
+                // heartbeat, waiting for readiness) runs on serviceScope so the
+                // coordinator mutex is never held across the ~90s bind wait. startWorker
+                // returns Started immediately and sharing is set optimistically (legacy
+                // timing); a failed start is reconciled async via markShareStartFailed,
+                // which drops back to Connected(sharing=false). Crash recovery / manual
+                // reconnect of an already-running worker still route through the
+                // supervisor + watchdog unchanged.
+                val master = session.masterHostPort
+                serviceScope.launch {
+                    val started = workerSupervisor.startShared(master)
+                    if (!started) {
+                        val reason = workerSupervisor.state.value.detail
+                            ?: "supervisor could not bring the worker runtime to Running"
+                        appendLog("Worker runtime start failed for $master: $reason")
+                        masterCoordinator.markShareStartFailed(master)
+                    }
                 }
             } else {
                 withContext(Dispatchers.Main.immediate) {

@@ -122,6 +122,28 @@ class MasterConnectionCoordinator(
     }
 
     /**
+     * Called when a coordinator-driven share *start* fails before the runtime reaches
+     * Running — the supervisor's single bounded `WorkerRuntimeSupervisor.startShared`
+     * attempt returned false. The connection itself is healthy (only the share attempt
+     * failed), so this drops back to [MasterConnectionState.Connected] with
+     * `sharing = false` and clears [activeWorkerSession]: the runtime never came up, so
+     * a later share toggle must not be treated as a no-op "already running". No-op
+     * unless currently Connected+sharing for the same master, so a failed start for a
+     * previous master can never clobber a newer one. The failure reason is logged by the
+     * caller. Distinct from [markWorkerDegraded], which parks a previously-running
+     * worker that went offline.
+     */
+    fun markShareStartFailed(masterHostPort: String) {
+        val current = _state.value
+        if (current is MasterConnectionState.Connected && current.sharing &&
+            sameMaster(current.session.masterHostPort, masterHostPort)
+        ) {
+            activeWorkerSession = null
+            _state.value = current.copy(sharing = false)
+        }
+    }
+
+    /**
      * The last resolver-verified healthy endpoint (`baseUrl` + bearer token) for this
      * master, or null when none has been resolved yet. Data-plane calls (health,
      * models, cluster state, chat) should target this instead of re-probing :3000/:8080
