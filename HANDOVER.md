@@ -2,7 +2,7 @@
 
 **Point-in-time handover for whoever resumes this work.** Read this first, then
 [`AGENTS.md`](AGENTS.md) (canonical agent memory: commands, gotchas, wire agreements) and
-[`CHANGELOG.md`](CHANGELOG.md) (what shipped). Last updated: **2026-12-22**.
+[`CHANGELOG.md`](CHANGELOG.md) (what shipped). Last updated: **2026-12-23**.
 
 ---
 
@@ -24,14 +24,20 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
 
 ## 2. State at handover
 
-- **Branch:** `main` at `4fa1a66` plus uncommitted P0/P1 hardening changes. CI on `main` had been red since 2026-12-20 because `dtolnay/rust-toolchain@stable` resolved to Rust/Clippy **1.100.0** while local was 1.96.1; the fixes below pin and pass 1.100.0.
-- **Local gates re-run on pinned Rust 1.100.0 + Node 24.19.0 (2026-12-22):**
-  - Rust: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo test` **151/151**.
-  - Web: `npm run lint` clean, `npm test` **158/158**, `npm run build` clean.
-  - Python: full `python -m unittest discover -s tests -p "test_*.py" -v` **89 tests, OK (1 skipped: Windows-only Android E2E)** against live debug `clusterd`.
-  - Android: `:app:compileDebugKotlin :app:testDebugUnitTest` **349/349** (Robolectric); release APK/16KB CI step not run locally.
-  - Tauri: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo check` clean locally.
-- **P0/P1 fixes in working tree:** Rust 1.100 toolchain pin (`rust-toolchain.toml`, CI `@1.100.0`, `--locked`); Clippy fixes (`protocol.rs` `as_chunks`, boxed engine-control error); stale-plan telemetry invalidation + regression test; Python E2E drift fixes; Android `connectedDevice` FGS + `onTimeout`; Android backup/D2D excludes + Keystore AES-GCM secret/token protection; pairing per-IP rate limit + CSPRNG fail-closed; worker probe IP allowlist; removed `.py` llama verification bypass; token via URL fragment; Vite loopback/host hardening; Tauri async health/logging/single-instance/bundled-resource lookup; CI permissions + release-signed APK + Tauri bundle + checksums.
+- **Branch:** `main` at **`2428823`** (**4 commits ahead of `origin/main`**, working tree clean). All Phase 0–3 audit fixes, P0/P1 hardening, `RpcService.kt` 3-module extraction, and the 4-node hardware E2E verification are committed.
+- **Local gates verified (pinned Rust 1.100.0 + Node 24.19.0, 2026-12-22/23):**
+  - Rust (`silica-core`): `cargo fmt --check` clean, `cargo clippy --locked --all-targets -- -D warnings` clean, `cargo test --locked` **152/152** (parallel), release & debug builds green.
+  - Tauri (`src-tauri`): `cargo fmt` clean, `cargo clippy --locked --all-targets -- -D warnings` clean, `cargo test --locked` **2/2**.
+  - Web & CLI: `npm run lint` (`tsc --noEmit && tsc -p tsconfig.cli.json --noEmit`) clean, `npm run build:client` clean (`dist/` **893 KB**, −35%), `npm test` **156/156**.
+  - Python: `check_planner_parity.py` OK, `check_request_dto_parity.py` OK, full `python -m unittest discover -s tests -p "test_*.py" -v` **89 tests, OK (1 skipped: Windows-only Android host-compile E2E)**.
+  - Android: `:app:compileDebugKotlin` (**0 warnings**), `:app:externalNativeBuildDebug` (NDK 27, arm64-v8a), `:app:assembleDebug`, `:app:testDebugUnitTest` **351/351**.
+- **4-node live hardware E2E (2026-12-22/23, RTX 3050 PC + Unsloth `llama-server.exe` v1.1.1-dev build 13171 CUDA0 + 3 USB Android devices):**
+  - `RZCT810AMVV` (`SM-G990E`): `v11` OK (3.5 ms), `RPC0: 127.0.0.1:51056` (`7299 MiB`, `safeCapMb=2900`).
+  - `R9ZX80C2D0F` (`SM-X216B`): `v11` OK (17.6 ms), `RPC1: 127.0.0.1:51055` (`7400 MiB`, `safeCapMb=2737`).
+  - `ab52c291` (`Redmi Note 7 Pro`): `v11` OK (7.0 ms), `RPC2: 127.0.0.1:51057` (`3548 MiB`, `safeCapMb=1049`).
+  - Fault-injection suite: **5/5 PASS** (incl. Windows-reserved port avoidance `R9ZX80C2D0F -> 50066`).
+  - Distributed inference smoke (`qwen2.5-0.5b-instruct-q4_k_m.gguf`, `--manual-tensor-split "40,20,20,20"`): **48 tokens / 236 chars**, zero worker crashes, zero false-positive CUDA warnings.
+- **P0/P1 + Phase 0–3 audit fixes (committed `c5c1e5f`, `929957c`, `feffad6`, `2428823`):** Rust 1.100 pin (`rust-toolchain.toml`, CI `@1.100.0`, `--locked`); UTF-8 log-tail truncation; `binaryPath` allowlist; SSRF/URL guards & no `Authorization` forwarding to non-loopback; `adb shell` extra sanitization; snapshot-cache hysteresis; `min_layers_per_worker` ordering; loopback `Host` header check; fail-closed nonce; raw-byte SSE buffering; atomic JSON writes; single-flight `HW_PROBE_LOCK`; quant-aware MoE estimate; `record_worker_control_failure()` dedup; `worker.rs` stderr drain, fresh `safe_cap_mb`, and v11 experimental warning; dynamic `ggml-cuda.*` CUDA detection; Android Option B teardown session guard, encrypted pairing prefs, capped `DynamicLoadBalancer.evaluate()`, `waitFor()` before nulling child, `@Volatile` runtime fields, fixed 200-entry `eventLogs` ring buffer, port cap `63535`, ProGuard `onToken` keep, `shared_ptr` telemetry flag, UTF-8 JNI string conversion, zero Kotlin warnings, and `RpcService.kt` extraction (`5,592 → 4,269` lines into `WorkerLoadController.kt`, `ThermalScalingPolicy.kt`, `HardwareProbe.kt`); masked API token snippets; `bin/silica.ts` fixes + `tsconfig.cli.json`; Tauri health/log/tray/unit tests; fail-closed release signing + Rust cache + flag-off Android CI matrix; removed ~443 KB unused `public/` assets, `bun.lock`, `dto_parity_allowlist.json`, and `qrEncoder.ts`; split React vendor chunk; added `docs/TLS_AND_SCOPED_TOKENS.md`.
 - **Performance pass (committed `1d497e2`, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s now invalidated on plan-relevant telemetry changes), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
 - **Hardware validation (2026-12-20, 2-phone USB fleet + RTX 3050 master):** runbook §1–6
   executed. Supervisor flag-on: §6b manual reconnect (`Manual worker reconnect requested (supervisor)`
@@ -45,14 +51,16 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   supervisor level but not yet fleet-soaked. The supervisor `[supervisor]` logging, crash handoff,
   and 10-min LMK auto-clear **were** hardware-validated (2026-12-20/21 follow-ups). See §5.
 
-### Recent commits (newest first — local tree has uncommitted P0/P1 + Phase 0 hardening on top of `4fa1a66`)
+### Recent commits (newest first — 4 ahead of `origin/main`, tree clean)
 ```
+2428823 fix(e2e): detect dynamic ggml-cuda backend, skip WinNAT-reserved ADB ports, fix safeCapMb log
+feffad6 refactor(android,web,docs): extract 3 modules from RpcService.kt, drop dead qrEncoder, add TLS design doc
+929957c refactor(core,android): single-flight hw cache, quant-aware MoE, reload dedup, 0 warnings
+c5c1e5f fix: P0/P1 hardening, Phase 0-2 bug/security fixes, CI & bundle slim-down
+4fa1a66 docs: refresh HANDOVER for Option B share-lifecycle, new-UI logs, deferred P2/P3, fleet-soak gate
 0685eb3 fix(android): non-blocking share start (Option B) + complete new-UI logs screen
 7050a6c feat(android): wire share-lifecycle to supervisor + add logs view to new UI
 00b4342 feat(android): default SILICA_SUPERVISOR_RECONNECT on after hardware validation
-6164f5a docs: record hardware validation of the 10-minute LMK auto-clear
-1d497e2 perf: master snapshot cache, async history saves, adaptive ADB, bench methodology
-6757769 docs: add HANDOVER.md + AGENTS.md pointer
 ```
 Earlier baseline: `1292e35` (fleet runbook), `3261949`, `9887613`, `3e570cd` (supervisor seam),
 `06a1a4b`, `814e286`, `2933919` (AppState/planner), `2dbd52d`, `1545093`, `d4e19c8`.
@@ -230,18 +238,12 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
     Android suite 348/348 with the flag on.
 4. **Push commits / trigger CI** — Pending commit/push of current P0/P1 + Phase 0 working tree changes.
 
-### Deferred (P2/P3 — real but not blocking)
-- **`RpcService.kt` decomposition** — 5,487-line god object (`Service` + `ComponentCallbacks2` +
-  `WorkerController` + `WorkerRuntimeOps`). Extract `WorkerProcessSupervisor` / `TelemetryCollector` /
-  `MasterRegistrationClient` behind the existing `WorkerRuntimeOps` seam. Multi-week; own design doc.
-- **Planner `pool.rs` seam** — finish extracting the pruning loop from the ~620-line `planner.rs` root.
-- **Distributed-inference value prop** — Stage 5 showed multi-node ≠ throughput win for the tested
-  models; benchmark a model that doesn't fit master RAM to establish where sharding actually wins.
-- **CI flag-off matrix** — add a job testing `SILICA_SUPERVISOR_RECONNECT=false` (and
-  `SILICA_NEW_UI=false`) so rollback paths stay green.
-- **Build warnings** — `TRIM_MEMORY_RUNNING_CRITICAL` deprecation (`RpcService.kt:3088`, `:3704`),
-  redundant safe call (`:2288`).
-- **Docs quickstart** — one-page "next actionable steps" for new contributors.
+### Remaining / deferred (P2/P3)
+- **Further `RpcService.kt` decomposition** — reduced from `5,592 → 4,269` lines (`WorkerLoadController.kt`, `ThermalScalingPolicy.kt`, `HardwareProbe.kt` extracted); remaining candidates are `WorkerControlServer` and `MasterRegistrationClient`.
+- **TLS + per-device scoped tokens** — design doc ready at `docs/TLS_AND_SCOPED_TOKENS.md`.
+- **True per-phone NEON baseline & value-prop benchmarks** — re-capture NEON with `allocated_layers > 0` (now enforced by `capture_neon_baseline.py`), and benchmark a model exceeding master RAM + `ReplicaPool` multi-client throughput.
+- **Legacy Android UI retirement** — keep behind `-PsilicaNewUi=false` until diagnostics/role/calibration are ported into `newui/`.
+- **Push commits / trigger CI** — 4 commits ahead of `origin/main` (ready to push when desired).
 
 ### Known flake (fixed, watch for regression)
 - `SilicaViewModelAutoConnectTest > telemetry endpoint sync…` used to time out under full-suite
@@ -280,9 +282,7 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
   the coordinator `Mutex` across `startWorkerFor`, and `startShared`→`bind()` waits up to
   `WORKER_BIND_TIMEOUT_MS` (90 s); blocking there stalls every coordinator operation. A failed start
   reconciles via `markShareStartFailed` (same-master guarded).
-- **`eventLogs` ring-buffer quirk (pre-existing):** `RpcService.appendLog` caps at 200 for
-  `[rpc]`/`[supervisor]`/`[lmk-backoff]`/etc. lines but **50 otherwise** — so one ordinary log line
-  truncates the buffer to 50 and can discard the special-line history. Consider a per-category cap.
+- **Fixed `eventLogs` ring buffer:** `RpcService.appendLog` now uses a fixed 200-entry ring buffer and a `ThreadLocal<SimpleDateFormat>` (the old 50/200 truncation quirk is gone).
 
 ---
 
@@ -316,4 +316,4 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 4. ~~Fleet validation runbook §1–6~~ **Done (2026-12-20).** ~~Supervisor default-on~~ **Done.**
    ~~Share-lifecycle wiring~~ **Done (Option B).** ~~Push~~ **Done (tree clean).**
 
-*Working tree is dirty with uncommitted P0/P1 + Phase 0 hardening changes on top of `4fa1a66`; the Option B share-flow fleet soak (§5) remains open.*
+*Working tree is clean on `main` at `2428823` (4 commits ahead of `origin/main`). The 4-node hardware E2E passed end-to-end; next optional steps are Option B UI share-flow soak, TLS/scoped-tokens implementation (`docs/TLS_AND_SCOPED_TOKENS.md`), and testing `Qwen4-35B-A3B-UD-IQ4_XS` (30.5 GB split) across the 4-node fleet.*
