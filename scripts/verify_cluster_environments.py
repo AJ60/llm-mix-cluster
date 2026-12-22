@@ -3,8 +3,7 @@
 scripts/verify_cluster_environments.py
 Silica Cluster — Live Multi-VM / Isolated-Namespace End-to-End Verification Suite.
 
-Compatible with both the canonical Rust `clusterd` engine (`silica-core`) and the Node
-canonical Rust `clusterd`. Spawns real OS-isolated virtual nodes using Linux namespaces
+Targets the canonical Rust `clusterd` engine (`silica-core`). Spawns real OS-isolated virtual nodes using Linux namespaces
 (`unshare --uts --ipc --pid --fork`) or isolated subprocesses with distinct per-node virtual IPs
 (`127.0.10.2`..`127.0.10.5`, `127.0.10.9`), live TCP 32-byte keyed GGUF/RPC v11 handshakes,
 and a live OpenAI-compatible upstream VM server.

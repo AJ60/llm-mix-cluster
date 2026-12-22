@@ -2,10 +2,9 @@
 """UI <-> backend request payload parity guard for inspect and reload.
 
 `POST /api/models/inspect` and `POST /api/engine/reload` are the two request
-bodies the React UI builds itself and sends to *both* backends. silica-core
+bodies the React UI builds itself and sends to the Rust master (`clusterd`). silica-core
 deserialises them into `InspectRequest` / `ReloadModelRequest`, whose fields are
-optional and which ignore unknown keys; the Express bridge types them with
-`ModelInspectRequest` / `EngineReloadRequest`. A renamed or dropped key on any
+optional and which ignore unknown keys. A renamed or dropped key on any
 side therefore fails silently — the request still returns 200/400, one backend
 just stops honouring that knob (or the UI keeps sending a field nobody reads).
 

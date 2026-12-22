@@ -107,7 +107,7 @@ data class ChatCompletionMessage(
 
 /**
  * Live HTTP/SSE client communicating with any OpenAI-compatible LAN/USB Master
- * (`clusterd`, native `llama-server` on `:8080`, or companion Express bridge on `:3000`).
+ * (`clusterd` on `:3000` or native `llama-server` on `:8080`).
  */
 object SilicaMasterApiClient {
 

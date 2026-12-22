@@ -32,10 +32,10 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   - Python: `check_planner_parity.py` OK, `check_request_dto_parity.py` OK, full `python -m unittest discover -s tests -p "test_*.py" -v` **89 tests, OK (1 skipped: Windows-only Android host-compile E2E)**.
   - Android: `:app:compileDebugKotlin` (**0 warnings**), `:app:externalNativeBuildDebug` (NDK 27, arm64-v8a), `:app:assembleDebug`, `:app:testDebugUnitTest` **351/351**.
 - **4-node live hardware E2E (2026-12-22/23, RTX 3050 PC + Unsloth `llama-server.exe` v1.1.1-dev build 13171 CUDA0 + 3 USB Android devices):**
-  - `RZCT810AMVV` (`SM-G990E`): `v11` OK (3.5 ms), `RPC0: 127.0.0.1:51056` (`7299 MiB`, `safeCapMb=2900`).
-  - `R9ZX80C2D0F` (`SM-X216B`): `v11` OK (17.6 ms), `RPC1: 127.0.0.1:51055` (`7400 MiB`, `safeCapMb=2737`).
-  - `ab52c291` (`Redmi Note 7 Pro`): `v11` OK (7.0 ms), `RPC2: 127.0.0.1:51057` (`3548 MiB`, `safeCapMb=1049`).
-  - Fault-injection suite: **5/5 PASS** (incl. Windows-reserved port avoidance `R9ZX80C2D0F -> 50066`).
+  - `<PHONE_A>` (`SM-G990E`): `v11` OK (3.5 ms), `RPC0: 127.0.0.1:51056` (`7299 MiB`, `safeCapMb=2900`).
+  - `<TABLET_A>` (`SM-X216B`): `v11` OK (17.6 ms), `RPC1: 127.0.0.1:51055` (`7400 MiB`, `safeCapMb=2737`).
+  - `<PHONE_B>` (`Redmi Note 7 Pro`): `v11` OK (7.0 ms), `RPC2: 127.0.0.1:51057` (`3548 MiB`, `safeCapMb=1049`).
+  - Fault-injection suite: **5/5 PASS** (incl. Windows-reserved port avoidance `<TABLET_A> -> 50066`).
   - Distributed inference smoke (`qwen2.5-0.5b-instruct-q4_k_m.gguf`, `--manual-tensor-split "40,20,20,20"`): **48 tokens / 236 chars**, zero worker crashes, zero false-positive CUDA warnings.
 - **P0/P1 + Phase 0–3 audit fixes (committed `c5c1e5f`, `929957c`, `feffad6`, `2428823`):** Rust 1.100 pin (`rust-toolchain.toml`, CI `@1.100.0`, `--locked`); UTF-8 log-tail truncation; `binaryPath` allowlist; SSRF/URL guards & no `Authorization` forwarding to non-loopback; `adb shell` extra sanitization; snapshot-cache hysteresis; `min_layers_per_worker` ordering; loopback `Host` header check; fail-closed nonce; raw-byte SSE buffering; atomic JSON writes; single-flight `HW_PROBE_LOCK`; quant-aware MoE estimate; `record_worker_control_failure()` dedup; `worker.rs` stderr drain, fresh `safe_cap_mb`, and v11 experimental warning; dynamic `ggml-cuda.*` CUDA detection; Android Option B teardown session guard, encrypted pairing prefs, capped `DynamicLoadBalancer.evaluate()`, `waitFor()` before nulling child, `@Volatile` runtime fields, fixed 200-entry `eventLogs` ring buffer, port cap `63535`, ProGuard `onToken` keep, `shared_ptr` telemetry flag, UTF-8 JNI string conversion, zero Kotlin warnings, and `RpcService.kt` extraction (`5,592 → 4,269` lines into `WorkerLoadController.kt`, `ThermalScalingPolicy.kt`, `HardwareProbe.kt`); masked API token snippets; `bin/silica.ts` fixes + `tsconfig.cli.json`; Tauri health/log/tray/unit tests; fail-closed release signing + Rust cache + flag-off Android CI matrix; removed ~443 KB unused `public/` assets, `bun.lock`, `dto_parity_allowlist.json`, and `qrEncoder.ts`; split React vendor chunk; added `docs/TLS_AND_SCOPED_TOKENS.md`.
 - **Performance pass (committed `1d497e2`, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s now invalidated on plan-relevant telemetry changes), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
@@ -172,7 +172,7 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    a phone, confirm the worker registers and Home shows `Connected · Sharing`; optionally force a bind
    failure to watch `markShareStartFailed` drop to `Connected` (not sharing).
 2. **Phase 5 fleet validation — completed 2026-12-20 (historical record).** Runbook §1–6 executed
-   with two USB phones (`RZCT810AMVV` Samsung SM-G990E, `ab52c291` Redmi Note 7 Pro) + RTX 3050
+   with two USB phones (`<PHONE_A>` Samsung SM-G990E, `<PHONE_B>` Redmi Note 7 Pro) + RTX 3050
    master, with substituted local models. Results and artifacts:
    - **Gates:** all software gates green (see §2).
    - **Two-device verify / fleet deploy / calibration:** 5/5 fault-injection + inference smoke
