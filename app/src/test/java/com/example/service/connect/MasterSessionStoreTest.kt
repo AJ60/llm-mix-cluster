@@ -2,6 +2,7 @@ package com.example.service.connect
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.TestSecretProtector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -27,7 +28,7 @@ class MasterSessionStoreTest {
             .edit()
             .clear()
             .commit()
-        store = MasterSessionStore(context) { now }
+        store = MasterSessionStore(context, TestSecretProtector()) { now }
     }
 
     @Test
@@ -84,7 +85,8 @@ class MasterSessionStoreTest {
 
         val prefs = context.getSharedPreferences(MasterSessionStore.PREFS_NAME, Context.MODE_PRIVATE)
         assertEquals("192.168.1.9:3000", prefs.getString("paired_master", null))
-        assertEquals("tok-123", prefs.getString("paired_api_token", null))
+        assertEquals("test:tok-123", prefs.getString("paired_api_token", null))
+        assertFalse(prefs.getString("paired_api_token", null) == "tok-123")
         assertFalse(prefs.getBoolean("usb_loopback_only", true))
         assertEquals("LAN", prefs.getString("master_link_kind", null))
         assertEquals(FIXED_NOW, prefs.getLong("master_paired_at_ms", 0L))

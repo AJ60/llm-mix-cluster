@@ -451,9 +451,12 @@ async fn main() {
         bind_host,
         port
     );
-    axum::serve(listener, app)
-        .await
-        .expect("clusterd server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("clusterd server error");
 }
 
 #[cfg(test)]
@@ -522,6 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pairing_claim_returns_credentials_once_and_rejects_replay() {
         use axum::http::StatusCode;
         use http_body_util::BodyExt;
@@ -547,6 +551,8 @@ mod tests {
             port: 3000,
         };
 
+        let _rate_limit_guard = crate::routes::ops::lock_pairing_claim_tests();
+        crate::routes::ops::reset_pairing_claim_rate_limiter();
         let qr_resp = wifi_qr_handler(State(state.clone())).await.into_response();
         assert_eq!(qr_resp.status(), StatusCode::OK);
         let qr_bytes = qr_resp.into_body().collect().await.unwrap().to_bytes();
@@ -558,6 +564,7 @@ mod tests {
 
         let first = pairing_claim_handler(
             State(state.clone()),
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 41000))),
             Json(serde_json::json!({ "code": code })),
         )
         .await
@@ -569,9 +576,13 @@ mod tests {
         assert_eq!(first_json["clusterSecret"], test_secret);
         assert_eq!(first_json["singleUseConsumed"], true);
 
-        let replay = pairing_claim_handler(State(state), Json(serde_json::json!({ "code": code })))
-            .await
-            .into_response();
+        let replay = pairing_claim_handler(
+            State(state),
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 41000))),
+            Json(serde_json::json!({ "code": code })),
+        )
+        .await
+        .into_response();
         assert_eq!(replay.status(), StatusCode::GONE);
     }
 

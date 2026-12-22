@@ -117,17 +117,33 @@ def main():
                 os_type = str(node.get("osType") or node.get("os_type") or "").lower()
                 if os_type != "android":
                     continue
+                allocated_layers = int(node.get("allocated_layers") or node.get("allocatedLayers") or 0)
+                if allocated_layers <= 0:
+                    print(
+                        f"Skipping {node.get('label') or node.get('node_id')}: "
+                        "allocated_layers == 0 (run measured master CPU, not this phone)",
+                        file=sys.stderr,
+                    )
+                    continue
                 workers_out.append({
                     "node_id": node.get("node_id"),
                     "label": node.get("label"),
                     "tok_per_s": item.get("tokens_per_s"),
                     "prompt_per_s": item.get("prompt_per_s"),
                     "estimated_tok_per_s": node.get("estimatedTokPerSec") or node.get("estimated_tok_per_s"),
-                    "allocated_layers": node.get("allocated_layers"),
+                    "allocated_layers": allocated_layers,
                     "safe_ram_mb": node.get("safe_ram_mb"),
                     "allocated_mb": node.get("allocated_mb"),
                     "model": model.get("name") or pathlib.Path(model.get("path", "")).name,
                 })
+
+    if not workers_out:
+        print(
+            "ERROR: Refusing to write neon-baseline.json — no Android worker had allocated_layers > 0. "
+            "Force a single-phone allocation or run a standalone on-device benchmark.",
+            file=sys.stderr,
+        )
+        return 1
 
     baseline = {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),

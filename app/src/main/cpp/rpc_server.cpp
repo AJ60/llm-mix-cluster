@@ -27,6 +27,7 @@
 #include <thread>
 #include <vector>
 #include <map>
+#include <memory>
 #include <mutex>
 
 #if defined(__linux__) || defined(__ANDROID__)
@@ -2364,9 +2365,9 @@ int main(int argc, char** argv) {
     silica::apply_cpu_affinity_csv(cpu_affinity_csv);
     // Self-report PID & /proc/self/status VmRSS/VmSwap so Kotlin never calls API-33+ Process.pid().
     std::cout << "silica_child_pid=" << static_cast<long>(::getpid()) << std::endl;
-    std::atomic<bool> stop_proc_mem_telemetry{false};
-    std::thread([&stop_proc_mem_telemetry]() {
-        while (!stop_proc_mem_telemetry.load(std::memory_order_relaxed)) {
+    auto stop_proc_mem_telemetry = std::make_shared<std::atomic<bool>>(false);
+    std::thread([stop_proc_mem_telemetry]() {
+        while (!stop_proc_mem_telemetry->load(std::memory_order_relaxed)) {
             const silica::ProcSelfMemStatus mem = silica::read_proc_self_mem_status();
             std::cout << "silica_proc_mem vmrss_kb=" << mem.vm_rss_kb
                       << " vmswap_kb=" << mem.vm_swap_kb
@@ -2411,7 +2412,7 @@ int main(int argc, char** argv) {
 
     const int rc = silica::run_v10_rpc_server(host, port, secret, safe_cap_mb, cores, flags, status, debug_handshake);
 #if defined(__linux__) || defined(__ANDROID__)
-    stop_proc_mem_telemetry.store(true, std::memory_order_relaxed);
+    stop_proc_mem_telemetry->store(true, std::memory_order_relaxed);
 #endif
     return rc;
 }

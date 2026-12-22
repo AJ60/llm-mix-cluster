@@ -8,7 +8,7 @@ import {
   setApiToken,
 } from '../apiAuth.ts';
 
-function setupEnv(search = ''): Map<string, string> {
+function setupEnv(search = '', hash = ''): Map<string, string> {
   const store = new Map<string, string>();
   (globalThis as any).sessionStorage = {
     getItem(key: string) {
@@ -22,7 +22,7 @@ function setupEnv(search = ''): Map<string, string> {
     },
   };
   (globalThis as any).window = {
-    location: { pathname: '/app', search },
+    location: { pathname: '/app', search, hash },
     history: { replaceState() {} },
   };
   return store;
@@ -47,4 +47,15 @@ test('initApiTokenFromUrl stores token and strips it from the URL', () => {
   initApiTokenFromUrl();
   assert.equal(store.get('silica.api.token.v1'), 'secret');
   assert.equal(replaced, '/app?keep=1');
+});
+
+test('initApiTokenFromUrl prefers fragment token and strips it without touching query', () => {
+  const store = setupEnv('?keep=1', '#apiToken=frag-secret&tab=chat');
+  let replaced = '';
+  (globalThis as any).window.history.replaceState = (_state: unknown, _title: string, url: string) => {
+    replaced = url;
+  };
+  initApiTokenFromUrl();
+  assert.equal(store.get('silica.api.token.v1'), 'frag-secret');
+  assert.equal(replaced, '/app?keep=1#tab=chat');
 });

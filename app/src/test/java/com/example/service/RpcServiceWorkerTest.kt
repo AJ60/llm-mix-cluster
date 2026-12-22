@@ -1005,8 +1005,8 @@ class RpcServiceWorkerTest {
         assertEquals(ThermalScalingTier.BOOST_COOL, cool.tier)
         assertEquals(6, cool.targetThreads)
         assertEquals(4096, cool.contextWindowTokens)
-        // 8 GB-class device reserves the 900 MB tier floor: 5200 - 900 = 4300 MB.
-        assertEquals(4300L, cool.safeRamCapMb)
+        // 8 GB-class device capped by androidSpawnSafeCapMb (50% = 4096, 80% avail - 256 = 3904).
+        assertEquals(3904L, cool.safeRamCapMb)
         assertEquals(1.0f, cool.loadAllocationScale, 0.001f)
         assertEquals(-8, cool.threadNicePriority)
         assertTrue(cool.allowGpuOffload)
@@ -1179,6 +1179,7 @@ class RpcServiceWorkerTest {
         assertEquals(1, critRam.targetThreads)
         assertEquals(512, critRam.contextWindowTokens)
         assertEquals(0.0f, critRam.loadAllocationScale, 0.001f)
+        assertEquals(0L, critRam.safeRamCapMb)
 
         // 4. Reload cooldown prevents non-emergency flapping, while RpcInitializer applies dynamic context/threads
         val suppressedReload = DynamicLoadBalancer.evaluate(

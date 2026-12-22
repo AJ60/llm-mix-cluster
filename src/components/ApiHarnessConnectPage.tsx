@@ -6,6 +6,8 @@ import {
   Code2,
   Copy,
   Cpu,
+  Eye,
+  EyeOff,
   Loader2,
   Network,
   Play,
@@ -79,6 +81,7 @@ export const ApiHarnessConnectPage: React.FC<ApiHarnessConnectPageProps> = ({
   onAutoTune,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showApiToken, setShowApiToken] = useState(false);
   const [probeResult, setProbeResult] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const [networkAudit, setNetworkAudit] = useState<ClusterNetworkAuditReport | null>(null);
@@ -149,8 +152,11 @@ export const ApiHarnessConnectPage: React.FC<ApiHarnessConnectPageProps> = ({
       : `http://${liveHardware?.hostIp || '127.0.0.1'}:3000`;
   const v1Base = `${origin}/v1`;
   const apiToken = getApiToken();
+  const maskedApiKey = apiToken ? '<CLUSTER_API_TOKEN>' : 'silica-local';
   const apiKey = apiToken || 'silica-local';
   const authHeader = apiToken ? `-H "Authorization: Bearer ${apiToken}" \\\n  ` : '';
+  const maskToken = (text: string) =>
+    apiToken && !showApiToken ? text.split(apiToken).join(maskedApiKey) : text;
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -531,6 +537,23 @@ opencode --provider openai --model "${activeModel.id}"`,
       {/* ===================================================================== */}
       {/* 3. TURNKEY IDE & CLI CODING ASSISTANT CONFIGS                         */}
       {/* ===================================================================== */}
+      {apiToken && (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+          <span>
+            {showApiToken
+              ? 'Live API token is visible in snippets below. Hide before sharing your screen.'
+              : 'Live API token is masked in snippets below. Copy still inserts the real token.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowApiToken((v) => !v)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 bg-[var(--surface-1)] text-[var(--text-primary)] hover:bg-[var(--surface-2)] shrink-0"
+          >
+            {showApiToken ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+            <span>{showApiToken ? 'Hide token' : 'Reveal token'}</span>
+          </button>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
         {ideProfiles.map((s) => (
           <div
@@ -567,7 +590,7 @@ opencode --provider openai --model "${activeModel.id}"`,
               </button>
             </div>
             <pre className="flex-1 p-3 rounded-md border border-[var(--border-subtle)] bg-[#090D16] font-mono-num text-[11px] text-slate-300 overflow-x-auto leading-relaxed">
-              {s.code}
+              {maskToken(s.code)}
             </pre>
           </div>
         ))}

@@ -30,6 +30,7 @@ import androidx.core.app.NotificationCompat
 import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
+import com.example.data.AndroidKeystoreSecretProtector
 import com.example.data.SilicaPreferencesRepository
 import com.example.service.connect.AndroidMasterDiscovery
 import com.example.service.connect.ConnectFailure
@@ -75,6 +76,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -1367,20 +1369,31 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         fun currentPairedApiToken(): String? = activeService?.pairedApiToken
 
         /** Reads the paired token from disk so master calls work before [RpcService] starts. */
-        fun loadPairedApiToken(context: Context): String =
-            context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
+        fun loadPairedApiToken(context: Context): String {
+            val raw = context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
                 .getString("paired_api_token", null)
-                ?.takeIf { it.isNotBlank() }
-                .orEmpty()
+                ?: return ""
+            return runCatching { pairedTokenProtector.unprotect(raw) }
+                .getOrDefault("")
+                .trim()
+        }
 
         fun savePairedApiToken(context: Context, apiToken: String) {
             val token = apiToken.trim()
+            val stored = if (token.isEmpty()) "" else {
+                runCatching { pairedTokenProtector.protect(token) }.getOrNull() ?: run {
+                    appendLog("Failed to encrypt paired API token; keeping previous token")
+                    return
+                }
+            }
             context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
-                .putString("paired_api_token", token)
+                .putString("paired_api_token", stored)
                 .apply()
             activeService?.pairedApiToken = token.ifBlank { null }
             appendLog(if (token.isNotEmpty()) "Paired master API token updated" else "Paired master API token cleared")
         }
+
+        private val pairedTokenProtector = AndroidKeystoreSecretProtector()
 
         fun setRamBoostEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
@@ -1705,19 +1718,17 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
             )
         }
 
+        private const val EVENT_LOG_MAX_ENTRIES = 200
+        private val logTimestampFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
+            override fun initialValue() = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+        }
+
         private fun appendLog(message: String) {
             android.util.Log.i("SilicaRpcService", message)
-            val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                .format(java.util.Date())
+            val timestamp = logTimestampFormat.get()!!.format(java.util.Date())
             _telemetry.update { state ->
-                val maxLogs = if (message.contains("[rpc]", ignoreCase = true) ||
-                                     message.contains("[vulkan-guard]", ignoreCase = true) ||
-                                     message.contains("[oom-latch]", ignoreCase = true) ||
-                                     message.contains("[load-balancer]", ignoreCase = true) ||
-                                     message.contains("[mem-watchdog]", ignoreCase = true) ||
-                                     message.contains("[supervisor]", ignoreCase = true) ||
-                                     message.contains("[lmk-backoff]", ignoreCase = true)) 200 else 50
-                val updated = (listOf("[$timestamp] $message") + state.eventLogs).take(maxLogs)
+                val updated = (listOf("[$timestamp] $message") + state.eventLogs)
+                    .take(EVENT_LOG_MAX_ENTRIES)
                 state.copy(eventLogs = updated)
             }
         }
@@ -1729,12 +1740,12 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
 
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var monitorJob: Job? = null
-    private var pipelineInitJob: Job? = null
-    private var rpcServerJob: Job? = null
-    private var controlServerJob: Job? = null
-    private var heartbeatJob: Job? = null
-    private var cacheMaintenanceJob: Job? = null
+    @Volatile private var monitorJob: Job? = null
+    @Volatile private var pipelineInitJob: Job? = null
+    @Volatile private var rpcServerJob: Job? = null
+    @Volatile private var controlServerJob: Job? = null
+    @Volatile private var heartbeatJob: Job? = null
+    @Volatile private var cacheMaintenanceJob: Job? = null
     @Volatile private var cachedTensorStats: TensorCacheStats? = null
     @Volatile private var forceEmbeddedRpc: Boolean = false
     @Volatile private var rpcPortOverride: Int = 0
@@ -1777,12 +1788,12 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
 
     private fun effectiveControlPort(): Int =
         (effectiveRpcPort() + 2000).coerceAtMost(65535)
-    private var nativeProcess: Process? = null
+    @Volatile private var nativeProcess: Process? = null
     @Volatile private var nativeProcessPid: Int = 0
     @Volatile private var workerServingSinceMs: Long = 0L
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var controlServerSocket: ServerSocket? = null
-    private var lastPairedMasterHostPort: String? = null
+    @Volatile private var lastPairedMasterHostPort: String? = null
     private var peakPausedTempCelsius: Float = 0f
     private var cooldownStartedEpochMs: Long = 0L
     @Volatile private var lastRpcReloadEpochMs: Long = 0L
@@ -1894,17 +1905,31 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     private var hasExplicitSessionApiToken: Boolean = false
 
     private fun savePairingPrefs(masterHostPort: String?, apiToken: String?, usbOnly: Boolean) {
-        getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
+        val prefs = getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
+        val trimmedToken = apiToken?.trim().orEmpty()
+        val edit = prefs.edit()
             .putString("paired_master", masterHostPort ?: "")
-            .putString("paired_api_token", apiToken ?: "")
             .putBoolean("usb_loopback_only", usbOnly)
-            .apply()
+        if (trimmedToken.isEmpty()) {
+            edit.putString("paired_api_token", "")
+        } else {
+            val encrypted = runCatching { pairedTokenProtector.protect(trimmedToken) }.getOrNull()
+            if (encrypted != null) {
+                edit.putString("paired_api_token", encrypted)
+            } else {
+                appendLog("Failed to encrypt paired API token in savePairingPrefs; keeping previous stored token")
+            }
+        }
+        edit.apply()
     }
 
     private fun loadPairingPrefs() {
         val prefs = getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
         val savedMaster = prefs.getString("paired_master", null)?.takeIf { it.isNotBlank() }
-        val savedToken = prefs.getString("paired_api_token", null)?.takeIf { it.isNotBlank() }
+        val savedRawToken = prefs.getString("paired_api_token", null)?.takeIf { it.isNotBlank() }
+        val savedToken = savedRawToken?.let { raw ->
+            runCatching { pairedTokenProtector.unprotect(raw) }.getOrDefault("").trim().takeIf { it.isNotEmpty() }
+        }
         if (savedMaster != null && lastPairedMasterHostPort == null) {
             lastPairedMasterHostPort = savedMaster
         }
@@ -2511,9 +2536,12 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     }
 
     /**
-     * Multi-generation Foreground Service promotion:
-     * API 29-33 uses FOREGROUND_SERVICE_TYPE_DATA_SYNC, API 34+ uses DATA_SYNC safely declared
-     * in AndroidManifest.xml, and API 28 falls back to 2-arg startForeground().
+     * Multi-generation Foreground Service promotion.
+     *
+     * Uses `connectedDevice` (external-device network/USB interaction) rather than `dataSync`:
+     * apps targeting Android 15+ have their `dataSync` foreground services limited to 6 hours
+     * per 24 hours while in the background, which is unsuitable for a long-lived worker.
+     * API 29+ supports the typed call; API 28 falls back to the 2-arg startForeground().
      */
     private fun startForegroundSafely() {
         val notification = buildForegroundNotification(
@@ -2524,7 +2552,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
@@ -4661,8 +4689,10 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     }
 
     override suspend fun teardown(reason: String) {
-        // stopWorkerAndFreeRam is idempotent (jobs/sockets/processes are null-safe).
-        stopWorkerAndFreeRam(reason)
+        // Supervisor teardown runs during startShared() / manualReconnect() / crash recovery
+        // as well as stopShared(); keep activeWorkerSession intact here (stopWorker() callers
+        // manage coordinator state directly) and wait briefly for child exit so isAlive() is truthful.
+        stopWorkerAndFreeRam(reason = reason, notifyCoordinator = false, waitForExitMs = 1500L)
     }
 
     override suspend fun bind(): BindOutcome {
@@ -4701,7 +4731,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     override fun isAlive(): Boolean =
         nativeProcess?.isAlive == true || secondaryCpuProcess?.isAlive == true
 
-    fun stopWorkerAndFreeRam(reason: String = "Manual Stop") {
+    fun stopWorkerAndFreeRam(
+        reason: String = "Manual Stop",
+        notifyCoordinator: Boolean = true,
+        waitForExitMs: Long = 500L
+    ) {
         pipelineInitJob?.cancel()
         pipelineInitJob = null
         heartbeatJob?.cancel()
@@ -4716,11 +4750,31 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         serverSocket = null
         runCatching { controlServerSocket?.close() }
         controlServerSocket = null
-        runCatching { nativeProcess?.destroyForcibly() }
-        nativeProcess = null
+        val procToStop = nativeProcess
+        if (procToStop != null) {
+            runCatching { procToStop.destroyForcibly() }
+            val exited = if (waitForExitMs > 0L) {
+                runCatching { procToStop.waitFor(waitForExitMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            } else {
+                !procToStop.isAlive
+            }
+            if (exited || !procToStop.isAlive) {
+                nativeProcess = null
+            }
+        }
         workerServingSinceMs = 0L
-        runCatching { secondaryCpuProcess?.destroyForcibly() }
-        secondaryCpuProcess = null
+        val secondaryToStop = secondaryCpuProcess
+        if (secondaryToStop != null) {
+            runCatching { secondaryToStop.destroyForcibly() }
+            val exited = if (waitForExitMs > 0L) {
+                runCatching { secondaryToStop.waitFor(waitForExitMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            } else {
+                !secondaryToStop.isAlive
+            }
+            if (exited || !secondaryToStop.isAlive) {
+                secondaryCpuProcess = null
+            }
+        }
         secondaryCpuGgmlPort = 0
         secondaryCpuSafeCapMb = 0L
         WorkerLoadController.unload(reason = reason, nativeRpcReady = false)
@@ -4752,7 +4806,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
             )
         }
         appendLog("Worker stopped & RAM freed ($reason). Available RAM: ${freshMem.availableMb} MB")
-        masterCoordinator.noteWorkerRuntimeStopped()
+        if (notifyCoordinator) {
+            masterCoordinator.noteWorkerRuntimeStopped()
+        }
     }
 
     private fun createNotificationChannel() {
@@ -4835,6 +4891,19 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         super.onTaskRemoved(rootIntent)
+    }
+
+    /**
+     * Safety net for Android 15+ foreground-service timeout callbacks. The worker uses
+     * `connectedDevice`, which is not subject to the `dataSync` 6-hour quota, but if the
+     * platform ever delivers a timeout we must stop promptly to avoid an ANR.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        appendLog("Foreground service timeout (type=$fgsType); stopping worker gracefully")
+        stopWorkerAndFreeRam("Foreground service timeout")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+        super.onTimeout(startId, fgsType)
     }
 
     override fun onDestroy() {

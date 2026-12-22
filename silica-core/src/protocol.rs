@@ -216,7 +216,7 @@ impl Sha256Hasher {
                 self.buf_len = 0;
             }
         }
-        for block in data.chunks_exact(64) {
+        for block in data.as_chunks::<64>().0 {
             Self::compress_block(&mut self.h, block);
         }
         let rem = data.len() % 64;
@@ -327,13 +327,7 @@ pub struct LinkQuality {
 
 pub fn random_nonce() -> [u8; 8] {
     let mut nonce = [0u8; 8];
-    if getrandom::getrandom(&mut nonce).is_err() {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        nonce.copy_from_slice(&seed.to_le_bytes());
-    }
+    getrandom::getrandom(&mut nonce).expect("OS CSPRNG unavailable for protocol nonce");
     nonce
 }
 

@@ -26,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private const val PREFS_NAME = "silica_cluster_engine_prefs"
+private const val DEFAULT_CLUSTER_SECRET = "clusterd-default-hmac-key"
 private val prefsDataStoreLock = Any()
 private val prefsDataStoresByPath = ConcurrentHashMap<String, DataStore<Preferences>>()
 
@@ -72,7 +73,7 @@ data class SilicaEngineConfig(
     val kvCacheQuant: String = "Q8_0", // "F16" | "Q8_0" | "Q4_0"
     val usbBridgeOnly: Boolean = true,
     val masterBaseUrl: String = "http://127.0.0.1:3000",
-    val clusterSecret: String = "clusterd-default-hmac-key",
+    val clusterSecret: String = DEFAULT_CLUSTER_SECRET,
     val tensorCacheEnabled: Boolean = true,
     val tensorCacheCapMb: Int = 2048,
     val tensorCacheAutoEvictEnabled: Boolean = true,
@@ -90,7 +91,19 @@ data class SilicaEngineConfig(
     val newUiOverride: Boolean = false
 )
 
-class SilicaPreferencesRepository(private val context: Context) {
+class SilicaPreferencesRepository(
+    private val context: Context,
+    private val secretProtector: SecretProtector = AndroidKeystoreSecretProtector(),
+) {
+
+    private fun decryptStoredSecret(raw: String?): String {
+        if (raw.isNullOrEmpty()) return DEFAULT_CLUSTER_SECRET
+        val plain = runCatching { secretProtector.unprotect(raw) }.getOrDefault("")
+        return plain.ifEmpty { DEFAULT_CLUSTER_SECRET }
+    }
+
+    private fun encryptSecret(value: String): String? =
+        if (value.isEmpty()) "" else runCatching { secretProtector.protect(value) }.getOrNull()
 
     private object Keys {
         val NODE_ROLE = stringPreferencesKey("node_role")
@@ -137,7 +150,7 @@ class SilicaPreferencesRepository(private val context: Context) {
             kvCacheQuant = prefs[Keys.KV_CACHE_QUANT] ?: "Q8_0",
             usbBridgeOnly = prefs[Keys.USB_BRIDGE_ONLY] ?: true,
             masterBaseUrl = prefs[Keys.MASTER_BASE_URL] ?: "http://127.0.0.1:3000",
-            clusterSecret = prefs[Keys.CLUSTER_SECRET] ?: "clusterd-default-hmac-key",
+            clusterSecret = decryptStoredSecret(prefs[Keys.CLUSTER_SECRET]),
             tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
             tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
             tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
@@ -162,6 +175,7 @@ class SilicaPreferencesRepository(private val context: Context) {
             while (true) {
                 try {
                     prefsDataStore.edit { prefs ->
+                        val currentStoredSecret = prefs[Keys.CLUSTER_SECRET]
                         val current = SilicaEngineConfig(
                             nodeRole = prefs[Keys.NODE_ROLE] ?: "WORKER",
                             selectedModelId = prefs[Keys.SELECTED_MODEL_ID] ?: "small-1.5b",
@@ -175,7 +189,7 @@ class SilicaPreferencesRepository(private val context: Context) {
                             kvCacheQuant = prefs[Keys.KV_CACHE_QUANT] ?: "Q8_0",
                             usbBridgeOnly = prefs[Keys.USB_BRIDGE_ONLY] ?: true,
                             masterBaseUrl = prefs[Keys.MASTER_BASE_URL] ?: "http://127.0.0.1:3000",
-                            clusterSecret = prefs[Keys.CLUSTER_SECRET] ?: "clusterd-default-hmac-key",
+                            clusterSecret = decryptStoredSecret(currentStoredSecret),
                             tensorCacheEnabled = prefs[Keys.TENSOR_CACHE_ENABLED] ?: true,
                             tensorCacheCapMb = (prefs[Keys.TENSOR_CACHE_CAP_MB] ?: 2048).coerceIn(256, 8192),
                             tensorCacheAutoEvictEnabled = prefs[Keys.TENSOR_CACHE_AUTO_EVICT] ?: true,
@@ -204,7 +218,22 @@ class SilicaPreferencesRepository(private val context: Context) {
                         prefs[Keys.KV_CACHE_QUANT] = next.kvCacheQuant
                         prefs[Keys.USB_BRIDGE_ONLY] = next.usbBridgeOnly
                         prefs[Keys.MASTER_BASE_URL] = next.masterBaseUrl.trim().trimEnd('/')
-                        prefs[Keys.CLUSTER_SECRET] = next.clusterSecret
+                        // Write the secret only when it changes or needs migration from
+                        // legacy plaintext, so unrelated config writes never touch the
+                        // Keystore and a protector failure preserves the previous value.
+                        val secretNeedsWrite = next.clusterSecret != current.clusterSecret ||
+                            (currentStoredSecret != null &&
+                                currentStoredSecret.isNotEmpty() &&
+                                !currentStoredSecret.startsWith(SecretProtector.PREFIX) &&
+                                next.clusterSecret.isNotEmpty())
+                        if (next.clusterSecret.isEmpty()) {
+                            prefs.remove(Keys.CLUSTER_SECRET)
+                        } else if (secretNeedsWrite) {
+                            val protected = encryptSecret(next.clusterSecret)
+                            if (protected != null) {
+                                prefs[Keys.CLUSTER_SECRET] = protected
+                            }
+                        }
                         prefs[Keys.TENSOR_CACHE_ENABLED] = next.tensorCacheEnabled
                         prefs[Keys.TENSOR_CACHE_CAP_MB] = next.tensorCacheCapMb.coerceIn(256, 8192)
                         prefs[Keys.TENSOR_CACHE_AUTO_EVICT] = next.tensorCacheAutoEvictEnabled

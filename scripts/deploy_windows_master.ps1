@@ -130,7 +130,7 @@ try {
 
     Write-Host "`n[5/5] Starting Silica Cluster Master Coordinator..." -ForegroundColor Green
     if ($LanBind) {
-        Write-Host "  Web UI (LAN Auth): http://127.0.0.1:$Port/?apiToken=$($env:CLUSTER_API_TOKEN)" -ForegroundColor Cyan
+        Write-Host "  Web UI (LAN Auth): http://127.0.0.1:$Port/#apiToken=$($env:CLUSTER_API_TOKEN)" -ForegroundColor Cyan
     } else {
         Write-Host "  Web UI (Local)   : http://127.0.0.1:$Port" -ForegroundColor Cyan
     }

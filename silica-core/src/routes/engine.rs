@@ -107,7 +107,7 @@ pub async fn post_worker_control(
     endpoint: &str,
     payload: &serde_json::Value,
     timeout: Duration,
-) -> Result<planner::WorkerLoadState, (String, String, Option<planner::WorkerLoadState>)> {
+) -> Result<planner::WorkerLoadState, Box<(String, String, Option<planner::WorkerLoadState>)>> {
     let url = format!("http://{}:{}{}", ip, ctrl_port, endpoint);
     // ADB reverse/forward tunnels and the Android control listener can briefly disappear
     // during a reload. Retry transport failures instead of dropping the worker and falling
@@ -162,7 +162,7 @@ pub async fn post_worker_control(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{} returned HTTP {}", endpoint, status));
-        return Err((err_code, err_msg, load_state));
+        return Err(Box::new((err_code, err_msg, load_state)));
     }
     let load_state = load_state.map(|mut ls| {
         if endpoint == "/worker/load"
@@ -190,15 +190,15 @@ pub async fn post_worker_control(
                         verified_status
                     )
                 });
-            return Err(("VERIFY_FAILED".to_string(), err_msg, load_state));
+            return Err(Box::new(("VERIFY_FAILED".to_string(), err_msg, load_state)));
         }
     }
     load_state.ok_or_else(|| {
-        (
+        Box::new((
             "WORKER_INVALID_RESPONSE".to_string(),
             format!("{} omitted loadState", endpoint),
             None,
-        )
+        ))
     })
 }
 
@@ -391,7 +391,7 @@ pub async fn inspect_gguf_async(
         .map_err(|e| format!("GGUF inspect task failed: {}", e))?
 }
 
-async fn validate_load_config_for_card(
+pub(super) async fn validate_load_config_for_card(
     card: &GgufModelCard,
     cfg: &ModelLoadConfig,
 ) -> Result<(), String> {
@@ -675,7 +675,8 @@ pub async fn execute_transactional_reload(
                     .set_worker_load_state(&node.node_id, ls)
                     .await;
             }
-            Err((code, msg, maybe_ls)) => {
+            Err(err) => {
+                let (code, msg, maybe_ls) = *err;
                 let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
                     assignment_epoch: epoch,
                     model_fingerprint: plan.model_fingerprint.clone(),
@@ -725,7 +726,8 @@ pub async fn execute_transactional_reload(
                     .await;
                 invalidate_snapshot_cache(&state).await;
             }
-            Err((code, msg, maybe_ls)) => {
+            Err(err) => {
+                let (code, msg, maybe_ls) = *err;
                 let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
                     assignment_epoch: epoch,
                     model_fingerprint: plan.model_fingerprint.clone(),
@@ -788,7 +790,8 @@ pub async fn execute_transactional_reload(
                     .await;
                 invalidate_snapshot_cache(&state).await;
             }
-            Err((code, msg, maybe_ls)) => {
+            Err(err) => {
+                let (code, msg, maybe_ls) = *err;
                 let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
                     assignment_epoch: epoch,
                     model_fingerprint: plan.model_fingerprint.clone(),
@@ -1361,16 +1364,32 @@ pub async fn backends_script_handler(State(state): State<AppState>) -> impl Into
         .as_ref()
         .map(|p| p.cli_args.clone())
         .unwrap_or_default();
+    let escaped_cmd = args
+        .iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=')
+                })
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\"'\"'"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let script = format!(
         "#!/usr/bin/env bash\nset -euo pipefail\n# Silica Cluster tuned backend\n./llama-server {}\n",
-        args.join(" ")
+        escaped_cmd
     );
     Json(serde_json::json!({
         "os": "linux",
         "scriptFileName": "run-silica-linux.sh",
         "scriptContent": script,
         "cliFlags": args,
-        "launchCommand": format!("./llama-server {}", args.join(" ")),
+        "launchCommand": format!("./llama-server {}", escaped_cmd),
     }))
 }
 
@@ -1492,10 +1511,6 @@ pub fn urlencoding(value: &str) -> String {
 
 pub fn infer_params_from_name(name: &str) -> f64 {
     let lower = name.to_ascii_lowercase();
-    let digits: String = lower
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
     let b_pos = lower.find('b').unwrap_or(0);
     if b_pos > 0 {
         let prefix = &lower[..b_pos];
@@ -1509,7 +1524,6 @@ pub fn infer_params_from_name(name: &str) -> f64 {
             }
         }
     }
-    let _ = digits;
     7.0
 }
 
@@ -1725,17 +1739,71 @@ pub async fn get_replicas_handler(State(state): State<AppState>) -> impl IntoRes
     }))
 }
 
+fn validate_upstream_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid upstream URL '{}': {}", trimmed, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported URL scheme '{}' (must be http/https)",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Upstream URL must not embed credentials".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Upstream URL missing host".to_string())?
+        .to_ascii_lowercase();
+    if host == "169.254.169.254" || host == "metadata.google.internal" {
+        return Err("Refusing link-local metadata endpoint".to_string());
+    }
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+    {
+        let is_metadata = match ip {
+            std::net::IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
+            std::net::IpAddr::V6(_) => false,
+        };
+        if is_metadata {
+            return Err("Refusing link-local metadata IP".to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 pub async fn post_replicas_handler(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
-) -> impl IntoResponse {
+) -> Response {
     let mut list: Vec<(String, String, f64)> = Vec::new();
     if let Some(arr) = payload.get("replicas").and_then(|v| v.as_array()) {
         for (i, item) in arr.iter().enumerate() {
             if let Some(url) = item.as_str() {
-                list.push((url.to_string(), format!("replica-{}", i + 1), 10.0));
+                match validate_upstream_endpoint_url(url) {
+                    Ok(valid_url) => list.push((valid_url, format!("replica-{}", i + 1), 10.0)),
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "ok": false, "error": err })),
+                        )
+                            .into_response();
+                    }
+                }
             } else if let Some(obj) = item.as_object() {
                 if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+                    let valid_url = match validate_upstream_endpoint_url(url) {
+                        Ok(u) => u,
+                        Err(err) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({ "ok": false, "error": err })),
+                            )
+                                .into_response();
+                        }
+                    };
                     let node_id = obj
                         .get("nodeId")
                         .and_then(|v| v.as_str())
@@ -1745,7 +1813,7 @@ pub async fn post_replicas_handler(
                         .get("emaTokPerSec")
                         .and_then(|v| v.as_f64())
                         .unwrap_or(10.0);
-                    list.push((url.to_string(), node_id, tps));
+                    list.push((valid_url, node_id, tps));
                 }
             }
         }
@@ -1756,19 +1824,29 @@ pub async fn post_replicas_handler(
         "ok": true,
         "backends": state.routing.upstream_pool.snapshot_json().await
     }))
+    .into_response()
 }
 
 pub async fn failover_config_handler(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let url = payload
-        .get("failoverMasterUrl")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+) -> Response {
+    let url = match payload.get("failoverMasterUrl").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => match validate_upstream_endpoint_url(raw) {
+            Ok(u) => Some(u),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
     *state.routing.failover_url.write().await = url.clone();
     sync_upstream_pool_from_state(&state).await;
-    Json(serde_json::json!({ "ok": true, "failoverMasterUrl": url }))
+    Json(serde_json::json!({ "ok": true, "failoverMasterUrl": url })).into_response()
 }
 
 pub async fn engine_binaries_handler() -> impl IntoResponse {

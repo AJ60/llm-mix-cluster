@@ -272,6 +272,22 @@ fn same_load_state_plan(
     }
 }
 
+fn f64_delta_exceeds(a: f64, b: f64, tol: f64) -> bool {
+    if a.is_finite() && b.is_finite() {
+        (a - b).abs() >= tol
+    } else {
+        a.to_bits() != b.to_bits()
+    }
+}
+
+fn opt_f64_delta_exceeds(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => f64_delta_exceeds(x, y, tol),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 fn registration_changed_plan_inputs(prev: &LiveNodeInput, next: &LiveNodeInput) -> bool {
     prev.ip != next.ip
         || prev.rpc_port != next.rpc_port
@@ -282,6 +298,42 @@ fn registration_changed_plan_inputs(prev: &LiveNodeInput, next: &LiveNodeInput) 
         || prev.ggml_rpc_port != next.ggml_rpc_port
         || prev.control_port != next.control_port
         || prev.negotiated_protocol != next.negotiated_protocol
+        || f64_delta_exceeds(prev.total_ram_mb, next.total_ram_mb, 1.0)
+        || f64_delta_exceeds(prev.available_ram_mb, next.available_ram_mb, 64.0)
+        || f64_delta_exceeds(prev.vram_total_mb, next.vram_total_mb, 1.0)
+        || f64_delta_exceeds(prev.vram_free_mb, next.vram_free_mb, 64.0)
+        || f64_delta_exceeds(prev.mem_bw_gbps, next.mem_bw_gbps, 0.5)
+        || prev.big_cores != next.big_cores
+        || f64_delta_exceeds(prev.rtt_p95_ms, next.rtt_p95_ms, 3.0)
+        || f64_delta_exceeds(prev.bandwidth_mbps, next.bandwidth_mbps, 10.0)
+        || f64_delta_exceeds(prev.pkt_loss_pct, next.pkt_loss_pct, 0.5)
+        || f64_delta_exceeds(prev.temp_c, next.temp_c, 2.0)
+        || f64_delta_exceeds(prev.thermal_headroom, next.thermal_headroom, 0.1)
+        || f64_delta_exceeds(prev.cpu_usage_pct, next.cpu_usage_pct, 15.0)
+        || f64_delta_exceeds(prev.gpu_usage_pct, next.gpu_usage_pct, 15.0)
+        || f64_delta_exceeds(prev.storage_total_mb, next.storage_total_mb, 256.0)
+        || f64_delta_exceeds(prev.storage_free_mb, next.storage_free_mb, 256.0)
+        || opt_f64_delta_exceeds(prev.disk_read_seq_mbps, next.disk_read_seq_mbps, 25.0)
+        || opt_f64_delta_exceeds(prev.disk_read_rnd_mbps, next.disk_read_rnd_mbps, 25.0)
+        || f64_delta_exceeds(prev.compute_tflops, next.compute_tflops, 0.5)
+        || prev.local_gpus != next.local_gpus
+        || prev.hardware_warnings != next.hardware_warnings
+        || f64_delta_exceeds(prev.swap_total_mb, next.swap_total_mb, 128.0)
+        || f64_delta_exceeds(prev.swap_free_mb, next.swap_free_mb, 128.0)
+        || f64_delta_exceeds(prev.ram_boost_bonus_mb, next.ram_boost_bonus_mb, 64.0)
+        || prev.ram_boost_enabled != next.ram_boost_enabled
+        || prev.ram_boost_tier != next.ram_boost_tier
+        || prev.secondary_cpu_rpc_port != next.secondary_cpu_rpc_port
+        || f64_delta_exceeds(
+            prev.secondary_cpu_safe_cap_mb,
+            next.secondary_cpu_safe_cap_mb,
+            64.0,
+        )
+        || prev.bandwidth_measured != next.bandwidth_measured
+        || prev.safe_ram_percent_override != next.safe_ram_percent_override
+        || f64_delta_exceeds(prev.worker_vm_swap_mb, next.worker_vm_swap_mb, 16.0)
+        || prev.recent_lmk_kill != next.recent_lmk_kill
+        || f64_delta_exceeds(prev.reported_safe_cap_mb, next.reported_safe_cap_mb, 64.0)
         || !same_load_state_plan(prev.load_state.as_ref(), next.load_state.as_ref())
 }
 
@@ -543,6 +595,15 @@ pub async fn tuning_auto_apply_handler(
                 obj.insert("reloaded".to_string(), serde_json::json!(code.is_success()));
             }
             return (code, Json(body));
+        }
+    }
+
+    if let Some(card) = state.models.active_card.read().await.clone() {
+        if let Err(err) = crate::routes::engine::validate_load_config_for_card(&card, &cfg).await {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "reloaded": false, "error": err })),
+            );
         }
     }
 
@@ -818,4 +879,76 @@ pub async fn webgpu_worker_result_handler(
     };
     let resolved = state.webgpu_queue.complete(task_id, result).await;
     Json(serde_json::json!({ "ok": true, "resolved": resolved })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::LinkTransport;
+
+    fn worker_input(temp_c: f64) -> LiveNodeInput {
+        LiveNodeInput {
+            node_id: "worker-1".to_string(),
+            label: "Worker 1".to_string(),
+            is_master: false,
+            os: NodeOs::Android,
+            ip: "127.0.0.1".to_string(),
+            rpc_port: 50055,
+            transport: LinkTransport::UsbC,
+            total_ram_mb: 8192.0,
+            available_ram_mb: 4096.0,
+            vram_total_mb: 0.0,
+            vram_free_mb: 0.0,
+            mem_bw_gbps: 50.0,
+            big_cores: 4,
+            rtt_p95_ms: 5.0,
+            bandwidth_mbps: 400.0,
+            pkt_loss_pct: 0.0,
+            temp_c,
+            thermal_headroom: 0.2,
+            cpu_usage_pct: 10.0,
+            gpu_usage_pct: 0.0,
+            storage_total_mb: 128_000.0,
+            storage_free_mb: 64_000.0,
+            disk_read_seq_mbps: Some(800.0),
+            disk_read_rnd_mbps: Some(400.0),
+            compute_tflops: 1.5,
+            handshake_verified: true,
+            native_rpc_ready: true,
+            ggml_rpc_port: Some(51055),
+            heartbeat_age_s: 0,
+            local_gpus: Vec::new(),
+            hardware_warnings: Vec::new(),
+            swap_total_mb: 0.0,
+            swap_free_mb: 0.0,
+            ram_boost_bonus_mb: 0.0,
+            ram_boost_enabled: false,
+            ram_boost_tier: None,
+            secondary_cpu_rpc_port: None,
+            secondary_cpu_safe_cap_mb: 0.0,
+            negotiated_protocol: Some("v11".to_string()),
+            bandwidth_measured: true,
+            control_port: Some(52055),
+            load_state: None,
+            safe_ram_percent_override: None,
+            worker_vm_swap_mb: 0.0,
+            recent_lmk_kill: false,
+            reported_safe_cap_mb: 2048.0,
+        }
+    }
+
+    #[test]
+    fn registration_telemetry_change_invalidates_cached_snapshot() {
+        let cool = worker_input(36.0);
+        let hot = worker_input(49.5);
+        assert!(registration_changed_plan_inputs(&cool, &hot));
+        assert!(!registration_changed_plan_inputs(&cool, &cool.clone()));
+        // Minor heartbeat jitter must NOT defeat the 10s snapshot cache.
+        let mut jitter = cool.clone();
+        jitter.temp_c += 0.4;
+        jitter.cpu_usage_pct += 4.0;
+        jitter.available_ram_mb -= 16.0;
+        jitter.rtt_p95_ms += 0.8;
+        assert!(!registration_changed_plan_inputs(&cool, &jitter));
+    }
 }

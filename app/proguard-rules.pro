@@ -26,6 +26,12 @@
     native <methods>;
 }
 
+# Keep JNI callback interface looked up by name (GetMethodID "onToken") in standalone_jni.cpp
+-keep interface com.example.ui.silica.NativeStreamCallback { *; }
+-keep class * implements com.example.ui.silica.NativeStreamCallback {
+    public boolean onToken(java.lang.String);
+}
+
 # Keep Compose runtime entry points
 -keep class androidx.compose.runtime.** { *; }
 -dontwarn androidx.compose.**

@@ -23,6 +23,24 @@ pub const WORKER_TTL_SECS: u64 = 75;
 pub const WORKER_RECONNECTING_SECS: u64 = 25;
 pub const BANDWIDTH_PROBE_INTERVAL_SECS: u64 = 300;
 
+/// True for loopback, RFC1918 private, CGNAT (100.64/10), and link-local
+/// addresses that the master is willing to probe during worker registration.
+pub fn is_probe_safe_worker_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdbTunnelMapping {
@@ -182,6 +200,18 @@ impl WorkerRegistry {
             .ip
             .parse()
             .map_err(|_| format!("Invalid worker IP address: {}", req.ip))?;
+        // Worker registration probes `req.ip` (handshake, bandwidth, link quality).
+        // Restrict the probe target to local/private/link-local addresses by default so
+        // an authenticated client cannot turn the master into a probe for arbitrary hosts.
+        // Set SILICA_ALLOW_PUBLIC_WORKER_PROBE=1 to opt into public worker IPs.
+        let allow_public_probe =
+            std::env::var("SILICA_ALLOW_PUBLIC_WORKER_PROBE").as_deref() == Ok("1");
+        if !allow_public_probe && !is_probe_safe_worker_ip(ip) {
+            return Err(format!(
+                "Refusing to probe non-local worker IP {}; use a private/loopback/link-local address or set SILICA_ALLOW_PUBLIC_WORKER_PROBE=1",
+                ip
+            ));
+        }
         let sock_addr = SocketAddr::new(ip, port);
         enforce_non_loopback_secret_policy(sock_addr, &self.cluster_secret)?;
 
@@ -1102,6 +1132,14 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
 }
 
 /// Launches (or restarts) the Android worker activity bound to `control_port` in native RPC mode.
+fn is_safe_adb_extra_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b':' | b'=' | b'/')
+        })
+}
+
 pub fn launch_adb_worker(serial: &str, control_port: u16) {
     let cluster_secret = std::env::var("CLUSTER_SECRET").unwrap_or_default();
     let package = detect_cluster_package(serial);
@@ -1124,17 +1162,33 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
         "extra_native_rpc".to_string(),
         "true".to_string(),
     ];
+    // `adb shell` joins arguments into a remote /system/bin/sh string on Android.
+    // Refuse shell metacharacters instead of allowing remote command injection.
     if !is_default_cluster_secret(&cluster_secret) {
-        start_args.push("--es".to_string());
-        start_args.push("extra_cluster_secret".to_string());
-        start_args.push(cluster_secret);
+        if is_safe_adb_extra_value(&cluster_secret) {
+            start_args.push("--es".to_string());
+            start_args.push("extra_cluster_secret".to_string());
+            start_args.push(cluster_secret);
+        } else {
+            tracing::warn!(
+                serial,
+                "Skipping extra_cluster_secret in adb shell launch: value contains unsafe characters; pair via QR/code instead"
+            );
+        }
     }
     if let Ok(api_token) = std::env::var("CLUSTER_API_TOKEN") {
         let trimmed = api_token.trim();
         if !trimmed.is_empty() {
-            start_args.push("--es".to_string());
-            start_args.push("extra_api_token".to_string());
-            start_args.push(trimmed.to_string());
+            if is_safe_adb_extra_value(trimmed) {
+                start_args.push("--es".to_string());
+                start_args.push("extra_api_token".to_string());
+                start_args.push(trimmed.to_string());
+            } else {
+                tracing::warn!(
+                    serial,
+                    "Skipping extra_api_token in adb shell launch: value contains unsafe characters; pair via QR/code instead"
+                );
+            }
         }
     }
     let _ = Command::new("adb").args(&start_args).output();

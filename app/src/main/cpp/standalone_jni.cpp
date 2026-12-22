@@ -145,6 +145,35 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeLoadModel(
     return JNI_TRUE;
 }
 
+static jstring new_java_string_utf8(JNIEnv* env, const std::string& utf8) {
+    if (utf8.empty()) {
+        return env->NewStringUTF("");
+    }
+    const jsize len = static_cast<jsize>(utf8.size());
+    jbyteArray bytes = env->NewByteArray(len);
+    if (bytes == nullptr) {
+        return env->NewStringUTF("");
+    }
+    env->SetByteArrayRegion(bytes, 0, len, reinterpret_cast<const jbyte*>(utf8.data()));
+    jclass str_cls = env->FindClass("java/lang/String");
+    jmethodID ctor = str_cls != nullptr
+        ? env->GetMethodID(str_cls, "<init>", "([BLjava/lang/String;)V")
+        : nullptr;
+    jstring charset = env->NewStringUTF("UTF-8");
+    jstring result = nullptr;
+    if (str_cls != nullptr && ctor != nullptr && charset != nullptr) {
+        result = static_cast<jstring>(env->NewObject(str_cls, ctor, bytes, charset));
+    }
+    if (charset != nullptr) env->DeleteLocalRef(charset);
+    if (str_cls != nullptr) env->DeleteLocalRef(str_cls);
+    env->DeleteLocalRef(bytes);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return env->NewStringUTF("");
+    }
+    return result != nullptr ? result : env->NewStringUTF("");
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
     JNIEnv* env,
@@ -169,8 +198,8 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
         }
     }
 
-    g_cancel_requested.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_llama_mutex);
+    g_cancel_requested.store(false, std::memory_order_release);
     if (g_model == nullptr || g_ctx == nullptr) {
         return env->NewStringUTF("");
     }
@@ -237,6 +266,7 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
         llama_batch_ext_clear(batch);
         const size_t chunk_end = std::min(prompt_tokens.size(), cursor + static_cast<size_t>(n_batch_max));
         int32_t last_idx = -1;
+        const size_t kv_len_before_chunk = g_kv_tokens.size();
         for (size_t i = cursor; i < chunk_end; ++i) {
             const int32_t idx = llama_batch_ext_add_token(batch, 0, prompt_tokens[i]);
             if (idx >= 0) {
@@ -248,6 +278,7 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
             llama_batch_ext_set_output_logits(batch, last_idx, true);
         }
         if (llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            g_kv_tokens.resize(kv_len_before_chunk);
             llama_batch_ext_free(batch);
             return env->NewStringUTF("");
         }
@@ -279,7 +310,7 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
             std::string piece(piece_buf, static_cast<size_t>(std::min<int32_t>(piece_len, sizeof(piece_buf))));
             generated.append(piece);
             if (callback != nullptr && on_token_method != nullptr) {
-                jstring jPiece = env->NewStringUTF(piece.c_str());
+                jstring jPiece = new_java_string_utf8(env, piece);
                 jboolean keep_going = env->CallBooleanMethod(callback, on_token_method, jPiece);
                 env->DeleteLocalRef(jPiece);
                 if (env->ExceptionCheck()) {
@@ -305,7 +336,7 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
 
     llama_sampler_free(smpl);
     llama_batch_ext_free(batch);
-    return env->NewStringUTF(generated.c_str());
+    return new_java_string_utf8(env, generated);
 }
 
 extern "C" JNIEXPORT void JNICALL

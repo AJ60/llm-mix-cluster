@@ -527,16 +527,7 @@ fn apply_unload(state: &mut WorkerLoadState, native_ready: bool, reason: Option<
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::auth::constant_time_eq(a, b)
 }
 
 async fn worker_control_auth(
@@ -1087,6 +1078,30 @@ async fn worker_replica_load_handler(
         }
     };
 
+    // Drain child stderr on a background thread so verbose GPU/Vulkan logs never
+    // fill the OS pipe buffer (~64 KB) and deadlock the child before health ready.
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail_ref = stderr_tail.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let mut guard = tail_ref.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push_str(&line);
+                guard.push('\n');
+                if guard.len() > 8192 {
+                    let mut start = guard.len() - 8192;
+                    while start < guard.len() && !guard.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    let tail = guard.split_off(start);
+                    *guard = tail;
+                }
+            }
+        });
+    }
+
     let probe_host = normalize_rpc_probe_addr(&state.bind_host, replica_port);
     let health_url = format!("http://{}/health", probe_host);
     let deadline_secs = std::env::var("SILICA_REPLICA_READY_TIMEOUT_SECS")
@@ -1100,11 +1115,10 @@ async fn worker_replica_load_handler(
 
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(exit_status)) = child.try_wait() {
-            let mut stderr_buf = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                use std::io::Read;
-                let _ = stderr.read_to_string(&mut stderr_buf);
-            }
+            let stderr_buf = stderr_tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             exited_early = Some(format!(
                 "Replica process exited early ({}): {}",
                 exit_status,
@@ -1584,7 +1598,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     pkt_loss_pct: None,
                     worker_kind: None,
                     rtt_ms: None,
-                    safe_cap_mb: Some(safe_cap_mb as f64),
+                    safe_cap_mb: Some(fresh_cap),
                     safe_ram_percent_override: match worker_os {
                         NodeOs::Android => Some(SAFE_RAM_PERCENT_DEFAULT),
                         _ => None,

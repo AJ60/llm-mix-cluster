@@ -373,13 +373,18 @@ object DynamicLoadBalancer {
         }
         boundedRamPct = clampSafeRamPercent(boundedRamPct)
 
-        val maxPhysicalCapMb = max(256L, safeTotalRamMb - osReserveMb)
-        val scaledAvailMb = if (finalLoadScale <= 0.0f) {
-            256L
+        val maxPhysicalCapMb = androidSpawnSafeCapMb(
+            totalRamMb = safeTotalRamMb,
+            availableRamMb = safeAvailRamMb,
+            requestedMb = safeTotalRamMb,
+            safeRamPercent = boundedRamPct
+        )
+        val finalSafeCapMb = if (finalLoadScale <= 0.0f || maxPhysicalCapMb <= 0L) {
+            0L
         } else {
-            max(256L, (availHeadroomMb * finalLoadScale).toLong())
+            val scaledAvailMb = max(256L, (availHeadroomMb * finalLoadScale).toLong())
+            min(maxPhysicalCapMb, min(scaledAvailMb, availHeadroomMb)).coerceAtLeast(256L)
         }
-        val finalSafeCapMb = min(maxPhysicalCapMb, min(scaledAvailMb, availHeadroomMb)).coerceAtLeast(256L)
 
         val thermalPressureScore = max(
             ((effectiveHeatC - 30.0f) / 22.0f).coerceIn(0.0f, 1.0f),

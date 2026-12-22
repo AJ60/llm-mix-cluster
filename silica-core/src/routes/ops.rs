@@ -4,7 +4,13 @@ use crate::history::{ClusterHistoryStore, RunObservation};
 use crate::settings_store;
 use crate::state::*;
 use crate::tools;
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use std::net::{IpAddr, SocketAddr};
 
 pub async fn version_handler() -> impl IntoResponse {
     Json(serde_json::json!({
@@ -308,11 +314,22 @@ pub const MAX_ACTIVE_PAIRING_CODES: usize = 64;
 /// minimum for a loopback/LAN master).
 pub const PAIRING_CLAIM_RATE_LIMIT_PER_MIN: u32 = 30;
 
+/// Per-source pairing-claim rate limit: claims per 60-second window.
+/// Note: behind `adb reverse` all USB peers appear as loopback, so the
+/// per-IP bucket is intentionally generous while the global window remains
+/// the hard backstop.
+pub const PAIRING_CLAIM_RATE_LIMIT_PER_IP_PER_MIN: u32 = 10;
+
 static PAIRING_CLAIM_WINDOW: std::sync::OnceLock<std::sync::Mutex<(u64, u32)>> =
     std::sync::OnceLock::new();
 
+static PAIRING_CLAIM_WINDOWS_BY_IP: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<IpAddr, (u64, u32)>>,
+> = std::sync::OnceLock::new();
+
 /// Returns true when the current 60s window is exhausted. Consumes one slot
 /// when allowed. Window state is process-global (single-master design).
+#[cfg(test)]
 pub fn pairing_claim_rate_limited() -> bool {
     let window =
         PAIRING_CLAIM_WINDOW.get_or_init(|| std::sync::Mutex::new((chrono_like_now() / 60, 0u32)));
@@ -329,13 +346,58 @@ pub fn pairing_claim_rate_limited() -> bool {
     false
 }
 
-/// Test-only: reset the pairing-claim rate limiter window.
+/// Consumes one per-IP slot and one global slot. Returns true when either the
+/// per-IP bucket or the global backstop is exhausted for the current window.
+pub fn pairing_claim_rate_limited_for(ip: IpAddr) -> bool {
+    let current_minute = chrono_like_now() / 60;
+    let window = PAIRING_CLAIM_WINDOW.get_or_init(|| std::sync::Mutex::new((current_minute, 0u32)));
+    // Lock order is always global -> per-IP so the two buckets are updated
+    // atomically and concurrent callers cannot overshoot the global backstop.
+    let mut global = window.lock().unwrap_or_else(|e| e.into_inner());
+    if global.0 != current_minute {
+        *global = (current_minute, 0);
+    }
+    if global.1 >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN {
+        return true;
+    }
+    let per_ip = PAIRING_CLAIM_WINDOWS_BY_IP
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = per_ip.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, (minute, _)| *minute == current_minute);
+    }
+    let entry = map.entry(ip).or_insert((current_minute, 0));
+    if entry.0 != current_minute {
+        *entry = (current_minute, 0);
+    }
+    if entry.1 >= PAIRING_CLAIM_RATE_LIMIT_PER_IP_PER_MIN {
+        return true;
+    }
+    entry.1 += 1;
+    global.1 += 1;
+    false
+}
+
+#[cfg(test)]
+pub fn lock_pairing_claim_tests() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test-only: reset the pairing-claim rate limiter windows.
 #[cfg(test)]
 pub fn reset_pairing_claim_rate_limiter() {
     if let Some(window) = PAIRING_CLAIM_WINDOW.get() {
         let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 = chrono_like_now() / 60;
         guard.1 = 0;
+    }
+    if let Some(by_ip) = PAIRING_CLAIM_WINDOWS_BY_IP.get() {
+        let mut map = by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        map.clear();
     }
 }
 
@@ -366,7 +428,16 @@ pub async fn wifi_status_handler() -> impl IntoResponse {
 
 pub async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse {
     let now = chrono_like_now();
-    let code = generate_ephemeral_pairing_code();
+    let code = match generate_ephemeral_pairing_code() {
+        Ok(code) => code,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
     let expires_at = now.saturating_add(PAIRING_CODE_TTL_SECS);
     let host = pairing_host_for_state(&state);
     let endpoint = format!("{}:{}", host, state.port);
@@ -442,16 +513,17 @@ pub async fn wifi_qr_handler(State(state): State<AppState>) -> impl IntoResponse
         "endpoint": endpoint,
         "authHashHex": "ephemeral-code"
     });
-    Json(serde_json::json!({ "ok": true, "qr": qr_obj }))
+    Json(serde_json::json!({ "ok": true, "qr": qr_obj })).into_response()
 }
 
 pub async fn pairing_claim_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     // Blunt brute-force / hammering of the public claim endpoint. Consumed even
     // for malformed requests so garbage codes cannot reset the window.
-    if pairing_claim_rate_limited() {
+    if pairing_claim_rate_limited_for(peer.ip()) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -555,20 +627,26 @@ pub async fn upstream_test_handler(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let local_upstream = url.starts_with("http://127.0.0.1:8080")
-        || url.starts_with("http://localhost:8080")
-        || url.starts_with("http://127.0.0.1:11434")
-        || url.starts_with("http://localhost:11434");
-    let valid = if local_upstream {
-        match reqwest::Url::parse(url) {
-            Ok(u) => u,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
-                )
-            }
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
         }
+    };
+    let is_http = matches!(parsed.scheme(), "http" | "https");
+    let no_userinfo = parsed.username().is_empty() && parsed.password().is_none();
+    let local_upstream = is_http
+        && no_userinfo
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+        && matches!(parsed.port_or_known_default(), Some(8080 | 11434));
+    let valid = if local_upstream {
+        parsed
     } else {
         match tools::validate_public_http_url(url) {
             Ok(u) => u,
@@ -608,6 +686,7 @@ mod tests {
 
     #[test]
     fn pairing_claim_rate_limiter_eventually_blocks_and_reset_reopens() {
+        let _guard = lock_pairing_claim_tests();
         // Consume the window; tolerate a 60s boundary rollover mid-loop by
         // capping at 2x the limit and asserting the eventual block.
         reset_pairing_claim_rate_limiter();
@@ -633,5 +712,23 @@ mod tests {
             !pairing_claim_rate_limited(),
             "reset must reopen the window"
         );
+    }
+
+    #[test]
+    fn pairing_claim_per_ip_bucket_isolated_until_global_backstop() {
+        let _guard = lock_pairing_claim_tests();
+        reset_pairing_claim_rate_limiter();
+        let a: std::net::IpAddr = "10.0.0.10".parse().unwrap();
+        let b: std::net::IpAddr = "10.0.0.11".parse().unwrap();
+        for _ in 0..PAIRING_CLAIM_RATE_LIMIT_PER_IP_PER_MIN {
+            assert!(!pairing_claim_rate_limited_for(a));
+        }
+        assert!(
+            pairing_claim_rate_limited_for(a),
+            "single source must hit its per-IP bucket"
+        );
+        // A different source is unaffected by the first source's bucket.
+        assert!(!pairing_claim_rate_limited_for(b));
+        reset_pairing_claim_rate_limiter();
     }
 }

@@ -2,6 +2,8 @@ package com.example.service.connect
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.data.AndroidKeystoreSecretProtector
+import com.example.data.SecretProtector
 
 /**
  * How the phone reaches its paired Master. Derived from the address for legacy
@@ -50,6 +52,7 @@ data class MasterPreferences(
  */
 class MasterSessionStore(
     context: Context,
+    private val secretProtector: SecretProtector = AndroidKeystoreSecretProtector(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val prefs: SharedPreferences =
@@ -61,6 +64,10 @@ class MasterSessionStore(
             ?.takeIf { it.isNotEmpty() }
             ?: return null
         val token = prefs.getString(KEY_PAIRED_API_TOKEN, null)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { stored ->
+                runCatching { secretProtector.unprotect(stored) }.getOrDefault("")
+            }
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
         val explicitKind = prefs.getString(KEY_LINK_KIND, null)
@@ -87,9 +94,10 @@ class MasterSessionStore(
             ?: existing?.takeIf { it.masterHostPort == host }?.lastVerifiedEpochMs
             ?: 0L
         prefs.edit()
-            // Legacy keys kept canonical for old readers.
+            // Legacy keys kept canonical for old readers. The API token is
+            // encrypted at rest with the Keystore-backed protector.
             .putString(KEY_PAIRED_MASTER, host)
-            .putString(KEY_PAIRED_API_TOKEN, token ?: "")
+            .putString(KEY_PAIRED_API_TOKEN, token?.let { secretProtector.protect(it) } ?: "")
             .putBoolean(KEY_USB_LOOPBACK_ONLY, session.linkKind == MasterLinkKind.USB_LOOPBACK)
             // Additive keys.
             .putString(KEY_LINK_KIND, session.linkKind.name)

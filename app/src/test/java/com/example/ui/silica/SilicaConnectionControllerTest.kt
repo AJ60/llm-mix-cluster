@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.BuildConfig
 import com.example.data.SilicaEngineConfig
+import com.example.data.TestSecretProtector
 import com.example.service.connect.ConnectRequest
 import com.example.service.connect.DiscoveryPolicy
 import com.example.service.connect.EndpointProbe
@@ -57,7 +58,7 @@ class SilicaConnectionControllerTest {
             .edit()
             .clear()
             .commit()
-        val store = MasterSessionStore(context) { FIXED_NOW }
+        val store = MasterSessionStore(context, TestSecretProtector()) { FIXED_NOW }
         var secret = MasterSessionStore.DEFAULT_CLUSTER_SECRET
         coordinator = MasterConnectionCoordinator(
             store = store,

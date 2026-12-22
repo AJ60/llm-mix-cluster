@@ -155,7 +155,7 @@ CLUSTER_API_TOKEN="<TOKEN>" CLUSTER_SECRET="<SECRET>" \
 
 4. **Pair via Wi-Fi / QR Code / Wi-Fi Direct:**
    - Start Master with `--bind 0.0.0.0`, `CLUSTER_API_TOKEN`, and `CLUSTER_SECRET`.
-   - Open `http://127.0.0.1:3000/?apiToken=<TOKEN>` -> **Connect** tab -> scan the `clusterd://pair?...` QR code inside the Android companion app (`CameraQrScannerDialog`).
+   - Open `http://127.0.0.1:3000/#apiToken=<TOKEN>` -> **Connect** tab -> scan the `clusterd://pair?...` QR code inside the Android companion app (`CameraQrScannerDialog`).
 
 ### Method B: Non-Root Termux Worker
 
@@ -191,4 +191,4 @@ Set `BIND_HOST=0.0.0.0` only when connecting over trusted LAN networks; default 
 - Never expose `--bind 0.0.0.0` without setting **both** `CLUSTER_API_TOKEN` and `CLUSTER_SECRET`.
 - Android embedded HTTP control (`+2000`) refuses unauthenticated non-loopback requests (`401 Unauthorized`).
 - Native `librpc_server_exec.so` supports peer IP allowlisting (`-A <MASTER_IP>`) and defaults to `127.0.0.1` unless explicitly configured.
-- All UI requests carry `Authorization: Bearer <token>` stored via `?apiToken=<token>` into `sessionStorage`.
+- All UI requests carry `Authorization: Bearer <token>` stored via `#apiToken=<token>` (preferred; never sent in the HTTP request line) into `sessionStorage`; legacy `?apiToken=<token>` links are still accepted and stripped immediately.

@@ -2,7 +2,7 @@
 name = "silica-core"
 version = "1.0.0"
 edition = "2021"
-description = "Silica Cluster pure-Rust symmetric Master/Worker coordinator and stock llama.cpp v1.0.0 engine supervisor"
+description = "Silica Cluster pure-Rust symmetric Master/Worker coordinator and stock llama.cpp v1.1.1 engine supervisor"
 license = "MIT"
 
 [[bin]]

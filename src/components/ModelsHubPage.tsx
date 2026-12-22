@@ -67,6 +67,8 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
               ? `Found ${data.models.length} GGUF model(s) in ${data.directory}`
               : `No .gguf files found in ${data.directory}. Pick a file directly or enter a full path below.`,
         });
+      } else {
+        setStatusMsg({ ok: false, text: `Scan failed (HTTP ${res.status}). Check directory path and permissions.` });
       }
     } catch {
       setStatusMsg({ ok: false, text: 'Unable to scan local directory.' });
@@ -562,7 +564,7 @@ export const ModelsHubPage: React.FC<ModelsHubPageProps> = ({
                   </p>
                 </div>
                 <a
-                  href={item.hfUrl}
+                  href={/^https?:\/\//i.test(item.hfUrl) ? item.hfUrl : 'https://huggingface.co'}
                   target="_blank"
                   rel="noreferrer"
                   className="w-full py-2 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"

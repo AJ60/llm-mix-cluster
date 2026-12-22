@@ -588,7 +588,16 @@ pub async fn save_cluster_state(state: &AppState) {
     };
     if let Ok(json) = serde_json::to_string_pretty(&persisted) {
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::write(cluster_state_path(), json);
+            let path = cluster_state_path();
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         })
         .await;
     }
@@ -1179,8 +1188,8 @@ pub fn plan_to_ui(
         "cliArgs": plan.cli_args,
         "recommendedUbatchSize": plan.cli_args.windows(2).find(|pair| pair[0] == "-ub").and_then(|pair| pair[1].parse::<u32>().ok()).unwrap_or(256),
         "planExplanation": format!(
-            "Selected {:.0} of {:.0} MB safe pool for {:.0} MB model (coverage {:.0}%); effective context {} tokens; fit verdict {}; overflow {:.0} MB; degraded fallback: {}; master-only coverage {:.0}% (solo fit: {}).",
-            plan.total_safe_pool_mb,
+            "Using {:.0} of {:.0} MB safe pool for {:.0} MB model (coverage {:.0}%); effective context {} tokens; fit verdict {}; overflow {:.0} MB; degraded fallback: {}; master-only coverage {:.0}% (solo fit: {}).",
+            plan.nodes.iter().map(|n| n.alloc_mb).sum::<f64>(),
             plan.total_safe_pool_mb,
             plan.total_model_need_mb,
             coverage,

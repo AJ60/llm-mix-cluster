@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify two Android workers simultaneously against a live Rust clusterd master."""
+"""Verify up to N Android workers against a live Rust clusterd master."""
 
 import argparse
 import json
@@ -524,12 +524,22 @@ def run_fault_tests(
     )
 
 
-def ensure_model_loaded(base_url: str, model_path: str, api_token: str | None = None) -> None:
+def ensure_model_loaded(
+    base_url: str,
+    model_path: str,
+    api_token: str | None = None,
+    execution_topology: str = "auto",
+    manual_tensor_split: str = "",
+) -> None:
     """Reload and start llama-server on the master so /v1/chat/completions is live."""
+    tuning_config: dict[str, object] = {"executionTopology": execution_topology}
+    if manual_tensor_split.strip():
+        tuning_config["manualTensorSplit"] = manual_tensor_split.strip()
+    payload = {"modelPath": model_path, "tuningConfig": tuning_config}
     status, body = api_json(
         f"{base_url}/api/engine/reload?wait=true",
         method="POST",
-        payload={"modelPath": model_path},
+        payload=payload,
         api_token=api_token,
         timeout=180.0,
     )
@@ -613,6 +623,8 @@ def run_inference_smoke(
     prompt: str,
     max_tokens: int,
     api_token: str | None = None,
+    execution_topology: str = "auto",
+    manual_tensor_split: str = "",
 ) -> None:
     print("\nRunning two-Android inference smoke test (star topology)...")
     if not model_path or not pathlib.Path(model_path).is_file():
@@ -621,7 +633,13 @@ def run_inference_smoke(
             "Pass --model <path> or set SILICA_TEST_MODEL."
         )
     print(f"  activating model: {model_path}")
-    ensure_model_loaded(base_url, model_path, api_token=api_token)
+    ensure_model_loaded(
+        base_url,
+        model_path,
+        api_token=api_token,
+        execution_topology=execution_topology,
+        manual_tensor_split=manual_tensor_split,
+    )
 
     # Baseline: workers present and alive before inference
     before_pids = {s: worker_pids(s) for s in serials}
@@ -677,15 +695,18 @@ def main() -> int:
     parser.add_argument("--model", default=None, help="path to a GGUF model to activate for inference")
     parser.add_argument("--prompt", default="Say hello in one short sentence.", help="prompt for inference smoke test")
     parser.add_argument("--max-tokens", type=int, default=32, help="max tokens for inference smoke test")
+    parser.add_argument("--max-devices", type=int, default=3, help="maximum number of Android devices to provision (default: 3)")
+    parser.add_argument("--execution-topology", default="auto", choices=["auto", "solo_master", "sharded_rpc_layer", "replica_pool"], help="execution topology used for the inference smoke reload (default: auto)")
+    parser.add_argument("--manual-tensor-split", default="", help="optional CSV weights to force layer distribution across nodes (e.g. '50,16.7,16.7,16.6')")
     args = parser.parse_args()
     port_base = args.port_base
     api_token = os.environ.get("CLUSTER_API_TOKEN")
 
     serials = devices()
     if len(serials) < 2:
-        print(f"Need two attached devices, found {serials}", file=sys.stderr)
+        print(f"Need at least two attached devices, found {serials}", file=sys.stderr)
         return 1
-    serials = serials[:2]
+    serials = serials[: args.max_devices]
 
     master_proc = None
     if not pathlib.Path(args.apk).exists():
@@ -791,6 +812,8 @@ def main() -> int:
                 args.prompt,
                 args.max_tokens,
                 api_token=api_token,
+                execution_topology=args.execution_topology,
+                manual_tensor_split=args.manual_tensor_split,
             )
         return 0
     finally:

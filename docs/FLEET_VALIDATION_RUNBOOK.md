@@ -75,7 +75,7 @@ CLUSTER_SECRET=<strong> CLUSTER_API_TOKEN=<token> \
 
 ```bash
 # USB tunnels for 2 phones (host ports 50055/50056 + ggml 51055/51056 + control 52055/52056):
-python scripts/setup_android.ps1            # Windows (USB tunnels)
+.\scripts\setup_android.ps1            # Windows (USB tunnels)
 # or for 3+ phones:
 ./scripts/deploy_android_fleet.ps1 -MasterPort 3000          # triple ports 50055+i/51055+i/52055+i
 
@@ -94,16 +94,21 @@ curl -s -X POST http://127.0.0.1:3000/api/cluster/calibrate \
 
 ---
 
-## 4. Two-node fault-injection + inference smoke
+## 4. N-node fault-injection + inference smoke
 
 ```bash
 python scripts/verify_two_android_nodes.py --install \
+  --max-devices 3 --native-rpc \
+  --execution-topology sharded_rpc_layer \
+  --manual-tensor-split "50,16.7,16.7,16.6" \
+  --fault-tests --inference-smoke \
   --model /path/to/model.gguf --prompt "Reply with exactly one word." --max-tokens 48
 ```
 
-**Pass criteria:** 5/5 fault-injection checks; both workers register as `verifiedWorkers`;
-a streaming completion returns tokens (the reference run produced `48 tokens`). A transient
-`probe retry` line is benign.
+**Pass criteria:** 5/5 fault-injection checks; all workers register as `verifiedWorkers`;
+every worker reaches `ready/verified` with `residentLayersVerified: true`;
+a streaming completion returns tokens from the distributed master (reference run: 3 phones,
+12 master / 4-4-4 worker layers). A transient `probe retry` line is benign.
 
 ---
 
@@ -127,8 +132,9 @@ measured `tok/s` against the reference profiles in BENCHMARKS_AND_TESTS.md secti
 ## 6. Phase 3 supervisor-flag validation (NEW — requires this runbook)
 
 The `WorkerRuntimeSupervisor` reconnect engine is gated behind
-`SILICA_SUPERVISOR_RECONNECT` (**default off**). CI cannot exercise it (no real crashes,
-LMK, or thermal events). Validate it on the fleet **before** any default-on decision.
+`SILICA_SUPERVISOR_RECONNECT` (**default ON** since hardware validation; roll back with
+`-PsilicaSupervisorReconnect=false`). CI cannot exercise it (no real crashes,
+LMK, or thermal events). Re-validate it on the fleet after reconnect changes.
 
 ### 6a. Build + install the supervisor-enabled APK
 ```bash

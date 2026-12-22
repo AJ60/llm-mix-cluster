@@ -213,7 +213,10 @@ impl EngineSupervisor {
                     guard.push('\n');
                 }
                 if guard.len() > 16384 {
-                    let start = guard.len() - 16384;
+                    let mut start = guard.len() - 16384;
+                    while start < guard.len() && !guard.is_char_boundary(start) {
+                        start += 1;
+                    }
                     let remainder = guard.split_off(start);
                     *guard = remainder;
                 }
@@ -1217,11 +1220,41 @@ pub fn parse_llama_server_build_number(version_output: &str) -> Option<u64> {
     None
 }
 
-pub fn verify_llama_server_version(binary: &str) -> Result<(), String> {
-    if std::env::var("SILICA_ALLOW_UNVERIFIED_LLAMA").as_deref() == Ok("1") {
-        return Ok(());
+pub fn is_allowed_llama_binary(binary: &str) -> bool {
+    if std::env::var("SILICA_ALLOW_CUSTOM_LLAMA_BIN").as_deref() == Ok("1") {
+        return true;
     }
-    if binary.ends_with(".py") {
+    let candidate = std::path::Path::new(binary);
+    let candidate_canon = std::fs::canonicalize(candidate).ok();
+    let allowed = [
+        std::env::var("SILICA_LLAMA_SERVER_BINARY").ok(),
+        Some(crate::hardware::resolve_llama_server_binary(None, None)),
+    ];
+    for entry in allowed.into_iter().flatten() {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if binary == trimmed {
+            return true;
+        }
+        if let (Some(c), Ok(a)) = (&candidate_canon, std::fs::canonicalize(trimmed)) {
+            if c == &a {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn verify_llama_server_version(binary: &str) -> Result<(), String> {
+    if !is_allowed_llama_binary(binary) {
+        return Err(format!(
+            "Refusing untrusted llama-server binary path '{}' (set SILICA_ALLOW_CUSTOM_LLAMA_BIN=1 to override)",
+            binary
+        ));
+    }
+    if std::env::var("SILICA_ALLOW_UNVERIFIED_LLAMA").as_deref() == Ok("1") {
         return Ok(());
     }
     let out = Command::new(binary)

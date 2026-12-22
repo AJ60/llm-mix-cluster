@@ -224,7 +224,7 @@ pub fn probe_unix_hardware() -> HostHardwareSnapshot {
         .unwrap_or(0.0);
     let available_ram_mb = run_trimmed("sysctl", &["-n", "hw.usermem"])
         .and_then(|s| s.parse::<u64>().ok())
-        .map(|b| (b as f64 / (1024.0 * 1024.0)).min(total_ram_mb.max(f64::MAX)))
+        .map(|b| (b as f64 / (1024.0 * 1024.0)).min(total_ram_mb.max(0.0)))
         .unwrap_or_else(|| (total_ram_mb * 0.5).max(0.0));
     let hostname = run_trimmed("hostname", &[])
         .or_else(|| std::env::var("HOSTNAME").ok())

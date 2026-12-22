@@ -3,7 +3,11 @@
   <head>
     <script>
       try {
-        if (localStorage.getItem('silica.theme.v1') !== 'light') document.documentElement.classList.add('dark');
+        var raw = localStorage.getItem('silica.settings.v1');
+        var mode = raw ? (JSON.parse(raw).themeMode || 'system') : null;
+        if (!mode) mode = localStorage.getItem('silica.theme.v1') || 'dark';
+        var isLight = mode === 'light' || (mode === 'system' && window.matchMedia && !window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (!isLight) document.documentElement.classList.add('dark');
       } catch { document.documentElement.classList.add('dark'); }
     </script>
     <meta charset="UTF-8" />

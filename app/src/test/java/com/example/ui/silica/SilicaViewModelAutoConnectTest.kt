@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.ClusterLabDatabase
 import com.example.data.SilicaPreferencesRepository
 import com.example.data.SilicaRepository
+import com.example.data.TestSecretProtector
 import com.example.service.RpcService
 import com.example.service.connect.MasterLinkKind
 import com.example.service.connect.MasterSession
@@ -50,7 +51,7 @@ class SilicaViewModelAutoConnectTest {
         val repository = SilicaRepository(
             database.silicaChatDao(),
             database.savedPeerDao(),
-            SilicaPreferencesRepository(app)
+            SilicaPreferencesRepository(app, TestSecretProtector())
         )
         viewModel = SilicaViewModel(app, repository)
     }
@@ -73,7 +74,7 @@ class SilicaViewModelAutoConnectTest {
 
     @Test
     fun `remembered master connects automatically on open without user initiation`() {
-        MasterSessionStore(app).saveSession(
+        MasterSessionStore(app, TestSecretProtector()).saveSession(
             MasterSession(masterHostPort = "192.168.1.20:3000", linkKind = MasterLinkKind.LAN)
         )
         viewModel.onUiVisible()
@@ -86,7 +87,7 @@ class SilicaViewModelAutoConnectTest {
 
     @Test
     fun `disabled auto connect preference suppresses open connect`() {
-        val store = MasterSessionStore(app)
+        val store = MasterSessionStore(app, TestSecretProtector())
         store.saveSession(
             MasterSession(masterHostPort = "192.168.1.20:3000", linkKind = MasterLinkKind.LAN)
         )
@@ -99,9 +100,9 @@ class SilicaViewModelAutoConnectTest {
     @Test
     fun `telemetry endpoint sync does not overwrite the stored cluster secret`() = runBlocking {
         val storedSecret = "lan-secret-preserved-2026-test"
-        val prefs = SilicaPreferencesRepository(app)
+        val prefs = SilicaPreferencesRepository(app, TestSecretProtector())
         prefs.updateConfig { it.copy(clusterSecret = storedSecret) }
-        MasterSessionStore(app).saveSession(
+        MasterSessionStore(app, TestSecretProtector()).saveSession(
             MasterSession(
                 masterHostPort = "192.168.1.20:3000",
                 linkKind = MasterLinkKind.LAN,
@@ -117,7 +118,7 @@ class SilicaViewModelAutoConnectTest {
             SilicaRepository(
                 database.silicaChatDao(),
                 database.savedPeerDao(),
-                SilicaPreferencesRepository(app)
+                SilicaPreferencesRepository(app, TestSecretProtector())
             )
         )
 

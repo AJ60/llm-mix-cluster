@@ -15,7 +15,6 @@ import {
   checkLayerRangeCached,
   clearTensorCache,
   getTensorCacheStats,
-  hasLayerCached,
 } from '../src/domain/tensorCache';
 
 const USAGE = `
@@ -26,10 +25,9 @@ const USAGE = `
 Usage: silica <command> [options]
 
 Commands:
-  serve [model-path]   Start Silica Master gateway & web visualizer
+  serve                Start Silica Master gateway & web visualizer
                        Flags: --port <port> (default: 3000)
                               --cluster-key <secret>
-                              --model <path-or-preset>
 
   run                  Start lightweight worker node daemon
                        Flags: --master <ip:port> (default: http://127.0.0.1:3000)
@@ -83,7 +81,8 @@ function parseArgs(args: string[]): Record<string, string | boolean> {
 async function handleServe(args: string[]) {
   const flags = parseArgs(args);
   const port = String(flags.port || '3000');
-  const secret = String(flags['cluster-key'] || 'clusterd-default-hmac-key');
+  const secret = String(flags['cluster-key'] || process.env.CLUSTER_SECRET || 'clusterd-default-hmac-key');
+  const isCustomSecret = secret !== 'clusterd-default-hmac-key';
   const binaryCandidates = [
     path.resolve(__dirname, '..', 'silica-core', 'target', 'release', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
     path.resolve(__dirname, '..', 'silica-core', 'target', 'debug', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
@@ -95,7 +94,7 @@ async function handleServe(args: string[]) {
   }
 
   console.log(`[*] Starting Silica Cluster Master (Rust) on port ${port}...`);
-  console.log(`[*] Cluster Auth Key: ${secret.slice(0, 8)}... (keyed token)`);
+  console.log(`[*] Cluster Auth Key: ${isCustomSecret ? 'custom (configured)' : 'default (loopback dev only)'}`);
   console.log(`[*] Web GUI & API: http://localhost:${port}`);
 
   const child = spawn(binaryPath, ['--bind', '127.0.0.1', '--port', port], {
@@ -111,12 +110,29 @@ async function handleServe(args: string[]) {
   });
 }
 
+function resolveBinaryOnPath(names: string[]): string | null {
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';')
+    : [''];
+  for (const name of names) {
+    if (fs.existsSync(name)) return path.resolve(name);
+    for (const dir of pathDirs) {
+      for (const ext of exts) {
+        const candidate = path.join(dir, process.platform === 'win32' && !name.toLowerCase().endsWith(ext.toLowerCase()) ? `${name}${ext}` : name);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+
 async function handleRun(args: string[]) {
   const flags = parseArgs(args);
   const master = String(flags.master || 'http://127.0.0.1:3000');
   const port = Number(flags.port || 50055);
   const name = String(flags.name || `Node-${process.platform}-${process.pid}`);
-  const secret = String(flags['cluster-key'] || 'clusterd-default-hmac-key');
+  const secret = String(flags['cluster-key'] || process.env.CLUSTER_SECRET || 'clusterd-default-hmac-key');
 
   const lanMode = Boolean(flags.lan);
   const bindHost = lanMode ? '0.0.0.0' : '127.0.0.1';
@@ -131,19 +147,7 @@ async function handleRun(args: string[]) {
   console.log(`[*] RPC Listener     : ${bindHost}:${port} (-c persistent tensor cache enabled)`);
   console.log(`========================================================================`);
 
-  // Detect local ggml-rpc-server binary
-  const candidates = [
-    'ggml-rpc-server',
-    'rpc-server',
-  ];
-
-  let foundBin: string | null = null;
-  for (const c of candidates) {
-    if (fs.existsSync(c)) {
-      foundBin = c;
-      break;
-    }
-  }
+  const foundBin = resolveBinaryOnPath(['ggml-rpc-server', 'rpc-server']);
 
   const cacheStats = getTensorCacheStats();
   console.log(`[Cache] Persistent tensor cache: ${cacheStats.dir}`);
@@ -160,12 +164,6 @@ async function handleRun(args: string[]) {
     console.log(`[!] Native ggml-rpc-server not found on PATH — running in standby registration mode.`);
   }
 
-  const platformLabel =
-    process.platform === 'win32'
-      ? 'Windows'
-      : process.platform === 'darwin'
-        ? 'macOS'
-        : 'Linux';
   const osType =
     process.platform === 'win32'
       ? 'windows'
@@ -173,26 +171,22 @@ async function handleRun(args: string[]) {
         ? 'macos'
         : 'linux';
 
-  // Register with Master
+  // Register with Master (matches silica-core WorkerRegisterRequest camelCase DTO)
   const registerPayload = {
-    id: `worker-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    nodeId: `worker-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
     label: name,
-    platform: platformLabel,
     osType,
     ip: '127.0.0.1',
     rpcPort: port,
     linkType: 'Local',
     totalRamMb: Math.round(os.totalmem() / (1024 * 1024)),
     availableRamMb: Math.round(os.freemem() / (1024 * 1024)),
-    vramMb: 0,
+    vramTotalMb: 0,
+    vramFreeMb: 0,
     computeTflops: 2.5,
     memBwGbps: 38,
     bigCores: Math.max(2, Math.floor(os.cpus().length / 2)),
     tempC: 35,
-    cachedBytes: cacheStats.totalBytes,
-    cachedShards: cacheStats.layerCount,
-    cacheHits: cacheStats.hitCount,
-    cacheStatus: cacheStats.statusLabel,
   };
 
   try {
@@ -204,6 +198,8 @@ async function handleRun(args: string[]) {
     });
     if (res.ok) {
       console.log(`[OK] Registered successfully with Master at ${master}`);
+    } else {
+      console.error(`[!] Registration failed: HTTP ${res.status} ${await res.text()}`);
     }
   } catch (err) {
     console.log(`[!] Note: Master at ${master} not yet reachable; worker listening on port ${port}.`);

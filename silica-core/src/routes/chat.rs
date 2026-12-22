@@ -209,9 +209,20 @@ pub fn build_upstream_request(
     if let Some(secs) = timeout_secs {
         builder = builder.timeout(Duration::from_secs(secs));
     }
-    if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        if let Ok(value) = auth.to_str() {
-            builder = builder.header(header::AUTHORIZATION, value.to_string());
+    // Only forward the caller's Authorization header to loopback upstreams so the
+    // master CLUSTER_API_TOKEN can never be exfiltrated to external/failover hosts.
+    let upstream_is_loopback = reqwest::Url::parse(upstream)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false);
+    if upstream_is_loopback {
+        if let Some(auth) = headers.get(header::AUTHORIZATION) {
+            if let Ok(value) = auth.to_str() {
+                builder = builder.header(header::AUTHORIZATION, value.to_string());
+            }
         }
     }
     builder
@@ -583,7 +594,7 @@ pub async fn chat_completions_handler(
         let mut observed_tps: Option<f64> = None;
         let mut observed_prompt_tps: Option<f64> = None;
         let mut observed_ttft_ms: Option<f64> = None;
-        let mut sse_line_buf = String::new();
+        let mut sse_line_buf: Vec<u8> = Vec::new();
         let mut aborted = false;
         let mut saw_done = false;
         loop {
@@ -626,15 +637,17 @@ pub async fn chat_completions_handler(
             match next_item {
                 Some(Ok(chunk)) => {
                     last_upstream_activity = tokio::time::Instant::now();
-                    if chunk.windows(6).any(|w| w == b"[DONE]") {
-                        saw_done = true;
-                    }
-                    sse_line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                    while let Some(nl) = sse_line_buf.find('\n') {
-                        let line = sse_line_buf[..nl].trim().to_string();
-                        sse_line_buf.drain(..=nl);
+                    // Buffer raw bytes until newline so multi-byte UTF-8 characters and
+                    // `[DONE]` markers split across TCP chunks are never corrupted/missed.
+                    sse_line_buf.extend_from_slice(&chunk);
+                    while let Some(nl) = sse_line_buf.iter().position(|&b| b == b'\n') {
+                        let raw_line: Vec<u8> = sse_line_buf.drain(..=nl).collect();
+                        let line_str = String::from_utf8_lossy(&raw_line);
+                        let line = line_str.trim();
                         if let Some(raw_json) = line.strip_prefix("data:").map(str::trim) {
-                            if raw_json != "[DONE]" && !raw_json.is_empty() {
+                            if raw_json == "[DONE]" {
+                                saw_done = true;
+                            } else if !raw_json.is_empty() {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) {
                                     if first_token_ms.is_none()
                                         && v.get("choices")
@@ -690,6 +703,10 @@ pub async fn chat_completions_handler(
                                 }
                             }
                         }
+                    }
+                    // Reset only after complete line handling above.
+                    if let Some(last) = sse_line_buf.last() {
+                        let _ = last;
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;

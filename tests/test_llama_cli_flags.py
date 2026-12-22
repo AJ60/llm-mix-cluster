@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify allowlisted llama.cpp CLI flags in silica-core/src/planner.rs against `llama-server --help`."""
+"""Verify allowlisted llama.cpp CLI flags in silica-core/src/planner/flags.rs against `llama-server --help`."""
 
 import pathlib
 import re
@@ -8,7 +8,7 @@ import subprocess
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PLANNER_RS = ROOT / "silica-core" / "src" / "planner.rs"
+PLANNER_FLAGS_RS = ROOT / "silica-core" / "src" / "planner" / "flags.rs"
 
 
 def extract_allowlisted_flags(source: str) -> list[str]:
@@ -18,11 +18,16 @@ def extract_allowlisted_flags(source: str) -> list[str]:
         re.S,
     )
     if not m:
-        raise RuntimeError("Could not locate allowlist in planner.rs")
+        raise RuntimeError("Could not locate allowlist in planner/flags.rs")
     return re.findall(r'"(-[^"]+)"', m.group(1))
 
 
 class LlamaCliFlagsTest(unittest.TestCase):
+    def test_allowlist_source_is_parseable_without_llama_server(self):
+        flags = extract_allowlisted_flags(PLANNER_FLAGS_RS.read_text(encoding="utf-8"))
+        self.assertTrue(flags, "allowlist must not be empty")
+        self.assertIn("--rpc", flags)
+
     def test_allowlisted_flags_supported_by_installed_llama_server(self):
         llama_bin = shutil.which("llama-server")
         if not llama_bin:
@@ -35,7 +40,7 @@ class LlamaCliFlagsTest(unittest.TestCase):
             check=False,
         )
         help_text = proc.stdout + "\n" + proc.stderr
-        flags = extract_allowlisted_flags(PLANNER_RS.read_text(encoding="utf-8"))
+        flags = extract_allowlisted_flags(PLANNER_FLAGS_RS.read_text(encoding="utf-8"))
         self.assertTrue(flags, "allowlist must not be empty")
         missing = [
             f

@@ -52,4 +52,19 @@ class SilicaPreferencesRepositoryTest {
         repository.updateConfig { it.copy(newUiOverride = false) }
         assertEquals(false, repository.configFlow.first().newUiOverride)
     }
+
+    @Test
+    fun `cluster secret round trips through the secret protector`() = runBlocking {
+        val repository = SilicaPreferencesRepository(
+            ApplicationProvider.getApplicationContext<Context>(),
+            TestSecretProtector(),
+        )
+        val secret = "unit-test-secret-123"
+        repository.updateConfig { it.copy(clusterSecret = secret) }
+        assertEquals(secret, repository.configFlow.first().clusterSecret)
+
+        // Updating an unrelated field must preserve the stored secret.
+        repository.updateConfig { it.copy(temperature = 0.3f) }
+        assertEquals(secret, repository.configFlow.first().clusterSecret)
+    }
 }

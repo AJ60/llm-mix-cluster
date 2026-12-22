@@ -48,18 +48,30 @@ pub fn save_settings(value: &serde_json::Value) -> Result<(), String> {
     if !value.is_object() {
         return Err("settings must be a JSON object".to_string());
     }
+    static SAVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _guard = SAVE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     let serialized =
         serde_json::to_string_pretty(value).map_err(|e| format!("serialize failed: {e}"))?;
     fs::write(&tmp, serialized).map_err(|e| format!("write failed: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(&path);
+    if let Err(err) = fs::rename(&tmp, &path) {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("rename failed: {e} (initial: {err})")
+        })?;
     }
-    fs::rename(&tmp, &path).map_err(|e| format!("rename failed: {e}"))?;
     Ok(())
 }
 

@@ -705,7 +705,7 @@ export const StarClusterDashboard: React.FC<StarClusterDashboardProps> = ({
                 <div className="font-mono-num font-semibold text-[var(--text-primary)] flex items-center gap-2">
                   <span className="text-emerald-500">●</span>
                   <span>
-                    Persistent Multi-VM Process Supervisor ({vmLabProcesses.length} Isolated VMs · TCP GGUF_PROBE_V10 + BWPR)
+                    Persistent Multi-VM Process Supervisor ({vmLabProcesses.length} Isolated VMs · TCP GGUF_PROBE_V11 + BWPR)
                   </span>
                 </div>
                 {lastVmVerificationReport && (

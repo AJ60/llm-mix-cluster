@@ -5,8 +5,8 @@
   "identifier": "ai.silica.cluster",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npm run build:client"
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeDevCommand": "npm run dev:client"
   },
   "app": {
     "windows": [
@@ -18,7 +18,8 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:3000 http://localhost:3000 ws://127.0.0.1:3000 ws://localhost:3000; frame-src 'none'; object-src 'none'; base-uri 'self'",
+      "devCsp": "default-src 'self' http://127.0.0.1:1420; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://127.0.0.1:1420; style-src 'self' 'unsafe-inline' http://127.0.0.1:1420; img-src 'self' data: blob: http://127.0.0.1:1420; font-src 'self' data:; connect-src 'self' http://127.0.0.1:1420 ws://127.0.0.1:1420 http://127.0.0.1:3000 http://localhost:3000; frame-src 'none'; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

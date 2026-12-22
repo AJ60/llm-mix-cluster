@@ -74,7 +74,7 @@ Below are sanitized behavior profiles across representative device classes (phys
 
 1. **Multi-ISA ARMv8.2/v8.6 Dispatch vs ARMv8.0 Baseline & SVE2 Trap:**
    - Compiling `GGML_BACKEND_DL=ON` + `GGML_CPU_ALL_VARIANTS=ON` with explicit preference order (`armv8.6_1` -> `armv8.2_2` -> `armv8.2_1` -> `armv8.0_1`) eliminates silent baseline fallback while intentionally excluding `armv9.0_1` SVE2 libraries (avoiding 128-bit vector-length prefill regressions observed upstream in `llama.cpp`).
-   - Reference ARMv8.2 Android devices dynamically load `libggml-cpu-android_armv8.2_2.so` and register clean ggml-rpc `CPU` buffers over USB-C ADB (`v11.0.0`, measured 3B quantized NEON baseline `8.18 tok/s` with `cpu-q8-4k` on a representative ARMv8.2 octa-core handset).
+   - Reference ARMv8.2 Android devices dynamically load `libggml-cpu-android_armv8.2_2.so` and register clean ggml-rpc `CPU` buffers over USB-C ADB (`v11.0.0`). *(Note: earlier `neon-baseline.json` runs reported 7.64–8.18 tok/s with `allocated_layers: 0` on the phones — those measured the desktop master CPU, not Android NEON. Re-capture after forcing phone layers or running standalone on-device.)*
 2. **Strata VRAM Tiering + NVMe Lazy Engram Offload:**
    - On sparse MoE / large conditional-embedding models (~20–35B total parameters, ~3B active parameters), pinning attention, KV cache, and shared projections inside Master VRAM while streaming cold routed experts and `engram/` companion weights via `mmap` lets low-VRAM hosts (e.g., 4–8 GB VRAM desktop GPUs) run large sparse models smoothly without thrashing PCIe or over-committing slow USB RPC hops in `Auto` mode.
 3. **Sequential Pipeline vs Parallel `ReplicaPool`:**

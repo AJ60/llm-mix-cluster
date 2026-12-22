@@ -236,6 +236,9 @@ pub(super) fn compute_worker_targets(
     // only — the DP solver below still enforces hard safe-cap invariants, so a
     // worker that cannot fit the minimum simply receives fewer layers).
     // Applied only when the master has enough layers to donate without starving.
+    // Compute master's tentative allocation before checking whether it can donate
+    // layers to bring under-allocated workers up to `min_layers_per_worker`.
+    targets[0] = total_layers.saturating_sub(worker_target_sum).max(1);
     let min_layers = cfg.min_layers_per_worker.unwrap_or(2);
     if cfg.execution_topology == ExecutionTopology::ShardedRpcLayer
         || cfg.execution_topology == ExecutionTopology::Auto
@@ -246,16 +249,16 @@ pub(super) fn compute_worker_targets(
             .filter(|&&t| t > 0 && t < min_layers)
             .map(|&t| min_layers - t)
             .sum();
-        if targets[0] >= min_needed {
+        if min_needed > 0 && targets[0] > min_needed {
             for t in targets.iter_mut().skip(1) {
                 if *t > 0 && *t < min_layers {
                     *t = min_layers;
                 }
             }
             worker_target_sum = targets.iter().skip(1).sum();
+            targets[0] = total_layers.saturating_sub(worker_target_sum).max(1);
         }
     }
-    targets[0] = total_layers.saturating_sub(worker_target_sum).max(1);
     // `master_local_gpus` stays internal: the caller's tier-metrics section
     // re-derives it from `evaluated` (as it always did). `has_discrete_gpu` is
     // exported because the auto-prune gate runs before that re-derivation.

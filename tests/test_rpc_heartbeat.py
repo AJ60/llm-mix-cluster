@@ -31,7 +31,7 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
     def tearDownClass(cls):
         cls.harness.stop()
 
-    def test_01_master_health_and_rpc_v9_beacon(self):
+    def test_01_master_health_and_rpc_v11_beacon(self):
         st, health = http_json(self.harness.master_url, "/health")
         self.assertEqual(st, 200)
         self.assertEqual(health.get("status"), "ok")
@@ -40,7 +40,7 @@ class TestRpcHeartbeatAndDiscovery(unittest.TestCase):
         st, beacon = http_json(self.harness.master_url, "/api/cluster/beacon")
         self.assertEqual(st, 200)
         self.assertIn(beacon.get("service"), ("Silica-Cluster-Master", "Silica Cluster"))
-        self.assertIn(beacon.get("protocolVersion"), (9, 10))
+        self.assertEqual(beacon.get("protocolVersion"), 11)
         self.assertEqual(beacon.get("handshakeVersion"), 11)
         self.assertEqual(beacon.get("rpcPort", beacon.get("rpcPortBase")), 50052)
 

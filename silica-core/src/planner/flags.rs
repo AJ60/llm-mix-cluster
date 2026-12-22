@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-/// Strict stock `llama.cpp v1.0.0` CLI flag allowlist validator.
+/// Strict stock `llama.cpp v1.1.1` CLI flag allowlist validator.
 pub fn validate_stock_llama_cpp_flags(args: &[String]) -> Result<(), String> {
     let allowed: HashSet<&'static str> = [
         "-m",

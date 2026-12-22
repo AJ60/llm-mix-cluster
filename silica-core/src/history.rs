@@ -98,7 +98,21 @@ impl ClusterHistoryStore {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Serialize cluster_history.json failed: {}", e))?;
-        fs::write(path, json).map_err(|e| format!("Write cluster_history.json failed: {}", e))
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, json).map_err(|e| format!("Write cluster_history.json failed: {}", e))?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp, path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!(
+                    "Rename cluster_history.json failed: {} (initial: {})",
+                    e, err
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub fn record_run(&mut self, obs: RunObservation) -> LearnedProfile {

@@ -2,6 +2,7 @@ package com.example.service.connect
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.TestSecretProtector
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -50,7 +51,7 @@ class MasterConnectionCoordinatorTest {
             .edit()
             .clear()
             .commit()
-        store = MasterSessionStore(context) { now }
+        store = MasterSessionStore(context, TestSecretProtector()) { now }
         discovery = FakeDiscovery()
         probe = FakeProbe()
         worker = FakeWorker()

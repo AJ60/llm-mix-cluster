@@ -27,14 +27,25 @@ export function getApiToken(): string {
 export function initApiTokenFromUrl(): void {
   if (typeof window === 'undefined') return;
   try {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('apiToken');
-    if (token) {
-      setApiToken(token);
-      params.delete('apiToken');
-      const query = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
-    }
+    // Preferred: fragment (`#apiToken=...`) never leaves the browser in the
+    // HTTP request line, access logs, or Referer headers. Query param remains
+    // accepted for older links and is stripped immediately.
+    const hash = window.location.hash.startsWith('#')
+      ? new URLSearchParams(window.location.hash.slice(1))
+      : new URLSearchParams();
+    const query = new URLSearchParams(window.location.search);
+    const token = hash.get('apiToken') || query.get('apiToken');
+    if (!token) return;
+    setApiToken(token);
+    hash.delete('apiToken');
+    query.delete('apiToken');
+    const hashStr = hash.toString();
+    const queryStr = query.toString();
+    window.history.replaceState(
+      {},
+      '',
+      `${window.location.pathname}${queryStr ? `?${queryStr}` : ''}${hashStr ? `#${hashStr}` : ''}`,
+    );
   } catch {
     // ignore
   }

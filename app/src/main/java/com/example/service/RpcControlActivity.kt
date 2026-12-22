@@ -35,7 +35,8 @@ class RpcControlActivity : Activity() {
         }
 
         internal fun isValidRpcPort(port: Int): Boolean {
-            return port == 0 || port in 1024..65535
+            // Leave headroom for ggml-RPC (+1000) and HTTP control (+2000) ports.
+            return port == 0 || port in 1024..63535
         }
 
         internal fun isValidQrUri(raw: String): Boolean {

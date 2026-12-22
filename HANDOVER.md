@@ -24,14 +24,15 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
 
 ## 2. State at handover
 
-- **Branch:** `main`, tracking `origin/main` — **fully pushed, working tree clean** (0 ahead).
-  All performance, share-lifecycle (Option B), and new-UI-logs work is committed and on the remote.
-- **All gates green** (re-run after the Option B share-lifecycle + new-UI logs work, 2026-12-22):
-  - Rust: `cargo test` **149/149**, `clippy -D warnings` clean, `cargo fmt` clean, `cargo audit` clean (198 deps).
-  - Web: `npm test` **157/157**.
-  - Python: **29/29** (`test_protocol_vectors`, `test_loopback_proxy_bypass`, `test_benchmark_helpers`) + `check_planner_parity.py` (10 vectors) + `check_request_dto_parity.py` (4 documented diffs) + `check_android_register_parity.py`.
-  - Android: `:app:testDebugUnitTest` **348/348**, `:app:compileDebugKotlin` clean.
-- **Performance pass (committed `1d497e2`, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s unless plan inputs changed), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
+- **Branch:** `main` at `4fa1a66` plus uncommitted P0/P1 hardening changes. CI on `main` had been red since 2026-12-20 because `dtolnay/rust-toolchain@stable` resolved to Rust/Clippy **1.100.0** while local was 1.96.1; the fixes below pin and pass 1.100.0.
+- **Local gates re-run on pinned Rust 1.100.0 + Node 24.19.0 (2026-12-22):**
+  - Rust: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo test` **151/151**.
+  - Web: `npm run lint` clean, `npm test` **158/158**, `npm run build` clean.
+  - Python: full `python -m unittest discover -s tests -p "test_*.py" -v` **89 tests, OK (1 skipped: Windows-only Android E2E)** against live debug `clusterd`.
+  - Android: `:app:compileDebugKotlin :app:testDebugUnitTest` **349/349** (Robolectric); release APK/16KB CI step not run locally.
+  - Tauri: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo check` clean locally.
+- **P0/P1 fixes in working tree:** Rust 1.100 toolchain pin (`rust-toolchain.toml`, CI `@1.100.0`, `--locked`); Clippy fixes (`protocol.rs` `as_chunks`, boxed engine-control error); stale-plan telemetry invalidation + regression test; Python E2E drift fixes; Android `connectedDevice` FGS + `onTimeout`; Android backup/D2D excludes + Keystore AES-GCM secret/token protection; pairing per-IP rate limit + CSPRNG fail-closed; worker probe IP allowlist; removed `.py` llama verification bypass; token via URL fragment; Vite loopback/host hardening; Tauri async health/logging/single-instance/bundled-resource lookup; CI permissions + release-signed APK + Tauri bundle + checksums.
+- **Performance pass (committed `1d497e2`, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s now invalidated on plan-relevant telemetry changes), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
 - **Hardware validation (2026-12-20, 2-phone USB fleet + RTX 3050 master):** runbook §1–6
   executed. Supervisor flag-on: §6b manual reconnect (`Manual worker reconnect requested (supervisor)`
   → teardown → respawn → register) and §6c SIGABRT crash handoff (exactly one handoff; supervisor
@@ -44,7 +45,7 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   supervisor level but not yet fleet-soaked. The supervisor `[supervisor]` logging, crash handoff,
   and 10-min LMK auto-clear **were** hardware-validated (2026-12-20/21 follow-ups). See §5.
 
-### Recent commits (newest first — all pushed, tree clean)
+### Recent commits (newest first — local tree has uncommitted P0/P1 + Phase 0 hardening on top of `4fa1a66`)
 ```
 0685eb3 fix(android): non-blocking share start (Option B) + complete new-UI logs screen
 7050a6c feat(android): wire share-lifecycle to supervisor + add logs view to new UI
@@ -172,8 +173,7 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
      5.8–18.4 ms, BW 114–143 Mbps, 0% loss (`reports/calibrate.json`).
    - **Preflight `--strict`:** all checks pass except RTT p95 ≤10 ms (10.6–15.2 ms measured;
      `reports/preflight-strict.log`). Beacon check fixed for protocol v11.
-   - **NEON baseline:** 7.64 tok/s (`reports/neon-baseline.json`; backup in
-     `reports/neon-baseline.prev.json`); script relative-path/`source_report` fixes applied.
+   - **NEON baseline (invalid — retracted 2026-12-22):** `reports/neon-baseline.json` (7.64 tok/s) and `.prev.json` (8.18 tok/s) had `allocated_layers: 0` on both phones — they recorded the desktop master CPU speed, not Android ARM NEON. `scripts/capture_neon_baseline.py` now refuses to emit baselines when `allocated_layers == 0`.
    - **Stage 5 scaling (`reports/stage5.json`, `reports/stage5-summary.md`,
      `reports/stage5-run.log`):** completed with local substitutes (Nanbeige4.3-3B-AD-IQ3_XXS,
      Qwen4-35B-A3B-UD-IQ4_XS split, qwen2.5-0.5b); no validation failures. Summary header still
@@ -228,7 +228,7 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
    hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).
     Android suite 348/348 with the flag on.
-4. **Push commits / trigger CI** — **Done** — all commits pushed, tree clean (0 ahead).
+4. **Push commits / trigger CI** — Pending commit/push of current P0/P1 + Phase 0 working tree changes.
 
 ### Deferred (P2/P3 — real but not blocking)
 - **`RpcService.kt` decomposition** — 5,487-line god object (`Service` + `ComponentCallbacks2` +
@@ -316,6 +316,4 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 4. ~~Fleet validation runbook §1–6~~ **Done (2026-12-20).** ~~Supervisor default-on~~ **Done.**
    ~~Share-lifecycle wiring~~ **Done (Option B).** ~~Push~~ **Done (tree clean).**
 
-*Everything is committed and pushed and the tree is clean at this handover (last code commit
-`0685eb3`; this refresh is a docs-only commit on top). The only open gate is the Option B
-share-flow fleet soak (§5).*
+*Working tree is dirty with uncommitted P0/P1 + Phase 0 hardening changes on top of `4fa1a66`; the Option B share-flow fleet soak (§5) remains open.*

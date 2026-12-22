@@ -600,40 +600,52 @@ export function App() {
   useEffect(() => {
     let disposed = false;
     let timerId: number | null = null;
+    let generation = 0;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
 
     const scheduleNext = () => {
       if (disposed) return;
+      clearTimer();
       const backoffMultiplier = Math.min(4, Math.pow(2, pollFailureCountRef.current));
       const delayMs = 15000 * backoffMultiplier;
       timerId = window.setTimeout(async () => {
+        timerId = null;
         if (disposed) return;
         if (document.visibilityState === 'visible') {
           await refreshState();
         }
-        scheduleNext();
+        if (!disposed) scheduleNext();
       }, delayMs);
     };
 
-    void refreshState({ force: true, includeModels: true }).finally(() => {
-      scheduleNext();
-    });
+    const runRefresh = (options?: { force?: boolean; includeModels?: boolean }) => {
+      const myGeneration = ++generation;
+      void refreshState(options).finally(() => {
+        if (disposed || myGeneration !== generation) return;
+        scheduleNext();
+      });
+    };
+
+    runRefresh({ force: true, includeModels: true });
 
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
-        if (timerId !== null) {
-          window.clearTimeout(timerId);
-          timerId = null;
-        }
-        void refreshState().finally(() => {
-          scheduleNext();
-        });
+        clearTimer();
+        runRefresh();
       }
     };
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
       disposed = true;
-      if (timerId !== null) window.clearTimeout(timerId);
+      generation++;
+      clearTimer();
       refreshAbortRef.current?.abort();
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
@@ -774,7 +786,7 @@ export function App() {
       }
       if (isRustProductionRuntime && !model.isLocal && !model.localPath) {
         const message =
-          'This preset has no local GGUF file; the Rust clusterd backend requires a server-side model file. Pick a local model or use the Express bridge.';
+          'This preset has no local GGUF file; clusterd requires a server-side model file. Pick or enter a local GGUF path.';
         toast('error', message);
         return { ok: false, message };
       }
@@ -873,7 +885,7 @@ export function App() {
       mmprojPath: activeModel.mmprojPath ?? '',
     });
     markConfigDirty(true);
-  }, [activeModel, markConfigDirty]);
+  }, [activeModel, markConfigDirty, settings.engine.defaultGpuAssist]);
 
   const handleUpstreamConnected = useCallback(
     async (url: string) => {
@@ -978,7 +990,7 @@ export function App() {
                 onClick={() => selectPrimaryNav(item.id)}
                 aria-current={active ? 'page' : undefined}
                 title={railCollapsed ? item.label : undefined}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
                   active
                     ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-emerald-500/25 shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] border border-transparent'
