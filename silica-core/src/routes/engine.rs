@@ -1345,7 +1345,39 @@ pub async fn engine_stop_handler(State(state): State<AppState>) -> impl IntoResp
     }
 }
 
-pub async fn backends_script_handler(State(state): State<AppState>) -> impl IntoResponse {
+fn quote_posix_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=,@+".contains(c))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn quote_powershell_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:\\=,@+".contains(c))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "''"))
+    }
+}
+
+pub async fn backends_script_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let os = params
+        .get("os")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::env::consts::OS.to_string());
     let cfg = state.models.load_config.read().await.clone();
     let card = state.models.active_card.read().await.clone();
     let plan = match card.as_ref() {
@@ -1361,16 +1393,43 @@ pub async fn backends_script_handler(State(state): State<AppState>) -> impl Into
         .as_ref()
         .map(|p| p.cli_args.clone())
         .unwrap_or_default();
-    let script = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\n# Silica Cluster tuned backend\n./llama-server {}\n",
-        args.join(" ")
-    );
+
+    let (script_os, file_name, launch_command, script) = if os == "windows" {
+        let escaped: Vec<String> = args.iter().map(|a| quote_powershell_arg(a)).collect();
+        let cmd = if escaped.is_empty() {
+            "llama-server.exe".to_string()
+        } else {
+            format!("llama-server.exe {}", escaped.join(" "))
+        };
+        let body = format!(
+            "$ErrorActionPreference = 'Stop'\n# Silica Cluster tuned backend (Windows)\n& {}\n",
+            cmd
+        );
+        ("windows", "run-silica-win.ps1", cmd, body)
+    } else {
+        let label = if os == "macos" || os == "darwin" {
+            "macos"
+        } else {
+            "linux"
+        };
+        let escaped: Vec<String> = args.iter().map(|a| quote_posix_arg(a)).collect();
+        let cmd = if escaped.is_empty() {
+            "llama-server".to_string()
+        } else {
+            format!("llama-server {}", escaped.join(" "))
+        };
+        let body = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\n# Silica Cluster tuned backend ({})\nexec {}\n",
+            label, cmd
+        );
+        (label, "run-silica-linux.sh", cmd, body)
+    };
     Json(serde_json::json!({
-        "os": "linux",
-        "scriptFileName": "run-silica-linux.sh",
+        "os": script_os,
+        "scriptFileName": file_name,
         "scriptContent": script,
         "cliFlags": args,
-        "launchCommand": format!("./llama-server {}", args.join(" ")),
+        "launchCommand": launch_command,
     }))
 }
 

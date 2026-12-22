@@ -31,7 +31,7 @@ use axum::{
 };
 use chat_sessions::ChatSessionStore;
 use discovery::{
-    discover_master_udp, ensure_adb_connect, ensure_adb_tunnels_only, launch_adb_worker,
+    discover_master_udp, ensure_adb_connect_on_port, ensure_adb_tunnels_only, launch_adb_worker,
     list_adb_serials, spawn_udp_discovery_responder, AdbTunnelMapping, WorkerRegistry,
 };
 use engine::EngineSupervisor;
@@ -93,6 +93,16 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3000);
+    let mut rpc_port: u16 = std::env::var("SILICA_RPC_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(50052);
+    let mut rpc_binary: String = std::env::var("SILICA_RPC_BINARY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rpc-server".to_string());
 
     let mut i = 1;
     while i < args.len() {
@@ -113,6 +123,21 @@ async fn main() {
                     port = p;
                 }
             }
+            "--rpc-port" if i + 1 < args.len() => {
+                i += 1;
+                if let Ok(p) = args[i].parse::<u16>() {
+                    if p > 0 {
+                        rpc_port = p;
+                    }
+                }
+            }
+            "--rpc-binary" if i + 1 < args.len() => {
+                i += 1;
+                let trimmed = args[i].trim();
+                if !trimmed.is_empty() {
+                    rpc_binary = trimmed.to_string();
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -126,7 +151,11 @@ async fn main() {
                 mport
             );
             mode = "worker".to_string();
-            master_override = Some(format!("{}:{}", ip, mport));
+            master_override = Some(if ip.contains(':') && !ip.starts_with('[') {
+                format!("[{}]:{}", ip, mport)
+            } else {
+                format!("{}:{}", ip, mport)
+            });
         } else {
             tracing::info!("--auto found no Master on LAN -> promoting this host to Master");
             mode = "master".to_string();
@@ -137,8 +166,8 @@ async fn main() {
         if let Err(e) = worker::run_worker_mode(worker::WorkerCliOptions {
             master_override,
             bind_host,
-            rpc_port: 50052,
-            rpc_binary: "rpc-server".to_string(),
+            rpc_port,
+            rpc_binary,
         })
         .await
         {
@@ -232,7 +261,7 @@ async fn main() {
     {
         let connect_state = state.clone();
         tokio::spawn(async move {
-            let tunnels = tokio::task::spawn_blocking(ensure_adb_connect)
+            let tunnels = tokio::task::spawn_blocking(move || ensure_adb_connect_on_port(port))
                 .await
                 .unwrap_or_default();
             connect_state.caches.set_adb_tunnels(tunnels).await;
@@ -446,14 +475,47 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), port))
         .await
         .expect("Failed to bind clusterd HTTP listener");
+    let display_host = if bind_host.contains(':') && !bind_host.starts_with('[') {
+        format!("[{}]", bind_host)
+    } else {
+        bind_host.clone()
+    };
     tracing::info!(
         "Silica Cluster pure-Rust Master running on http://{}:{}",
-        bind_host,
+        display_host,
         port
     );
+    let shutdown_state = state.clone();
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("clusterd server error");
+    tracing::info!("Shutdown signal received — stopping supervised llama-server cleanly");
+    let _ = shutdown_state.engine.stop().await;
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                let _ = stream.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("Cannot install SIGTERM handler: {}", e);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[cfg(test)]

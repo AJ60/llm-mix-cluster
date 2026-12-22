@@ -42,8 +42,12 @@ try {
         }
     }
 
-    if ($LlamaServerPath -and (Test-Path $LlamaServerPath)) {
-        $env:SILICA_LLAMA_SERVER_BINARY = (Resolve-Path $LlamaServerPath).Path
+    if ($LlamaServerPath) {
+        if (Test-Path $LlamaServerPath) {
+            $env:SILICA_LLAMA_SERVER_BINARY = (Resolve-Path $LlamaServerPath).Path
+        } else {
+            Write-Warning "  [Engine] -LlamaServerPath '$LlamaServerPath' does not exist; falling back to PATH/env discovery."
+        }
     } elseif (-not $env:SILICA_LLAMA_SERVER_BINARY) {
         $foundLlama = Get-Command llama-server -ErrorAction SilentlyContinue
         if ($foundLlama) {
@@ -90,9 +94,17 @@ try {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
+        netsh advfirewall firewall delete rule name="SilicaCluster-TCP" 2>&1 | Out-Null
+        netsh advfirewall firewall delete rule name="SilicaCluster-UDP" 2>&1 | Out-Null
         netsh advfirewall firewall add rule name="SilicaCluster-TCP" dir=in action=allow protocol=TCP localport="$Port,8080,50052-50069,51055-51064,52055-52064" 2>&1 | Out-Null
+        $tcpRc = $LASTEXITCODE
         netsh advfirewall firewall add rule name="SilicaCluster-UDP" dir=in action=allow protocol=UDP localport="50050" 2>&1 | Out-Null
-        Write-Host "  [OK] Firewall rules configured for TCP $Port,8080,50052-50069,51055-51064,52055-52064 & UDP 50050." -ForegroundColor Green
+        $udpRc = $LASTEXITCODE
+        if ($tcpRc -eq 0 -and $udpRc -eq 0) {
+            Write-Host "  [OK] Firewall rules configured for TCP $Port,8080,50052-50069,51055-51064,52055-52064 & UDP 50050." -ForegroundColor Green
+        } else {
+            Write-Warning "  Could not update Windows Firewall (run PowerShell as Administrator for LAN workers)."
+        }
     } catch {
         Write-Warning "  Could not update Windows Firewall (run PowerShell as Administrator for LAN workers)."
     } finally {
@@ -105,7 +117,8 @@ try {
         $BindHost = "0.0.0.0"
         if (-not $env:CLUSTER_API_TOKEN) {
             $bytes = New-Object byte[] 24
-            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
             $env:CLUSTER_API_TOKEN = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
             Write-Host "  [Auth] Generated CLUSTER_API_TOKEN for LAN bind: $($env:CLUSTER_API_TOKEN)" -ForegroundColor Cyan
         }
@@ -113,7 +126,8 @@ try {
     if (-not $env:CLUSTER_SECRET -or $env:CLUSTER_SECRET -eq "clusterd-default-hmac-key") {
         if ($LanBind) {
             $sbytes = New-Object byte[] 24
-            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($sbytes)
+            $srng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $srng.GetBytes($sbytes) } finally { $srng.Dispose() }
             $env:CLUSTER_SECRET = ($sbytes | ForEach-Object { $_.ToString("x2") }) -join ""
             Write-Host "  [Auth] Generated CLUSTER_SECRET for LAN bind: $($env:CLUSTER_SECRET)" -ForegroundColor Cyan
         } elseif (-not $env:CLUSTER_SECRET) {

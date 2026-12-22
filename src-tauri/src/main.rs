@@ -69,13 +69,19 @@ fn main() {
         .unwrap_or(3000);
 
     let bin = find_clusterd();
-    let spawned = Command::new(&bin)
-        .arg("--port")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--port")
         .arg(port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let spawned = cmd.spawn();
 
     let mut child = match spawned {
         Ok(c) => {

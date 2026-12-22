@@ -1,11 +1,22 @@
 package com.example.ui.silica
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -46,7 +57,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -252,6 +268,14 @@ fun SilicaClusterScreen(
             }
         }
 
+        // 2a. Real-Time Network Latency & Throughput Telemetry Monitor
+        item {
+            SilicaNetworkTelemetryMonitor(
+                peers = uiState.peers,
+                engineRunning = uiState.clusterSnapshot?.engineRunning == true || uiState.isStreamingChat
+            )
+        }
+
         // 2b. Live Model Sharding & Layer Cache Breakdown
         item {
             SilicaLayerShardingCard(
@@ -261,6 +285,14 @@ fun SilicaClusterScreen(
                 isStreamingChat = uiState.isStreamingChat,
                 liveStreamingTokPerSec = uiState.liveStreamingTokPerSec,
                 masterReachable = uiState.masterHealth.reachable
+            )
+        }
+
+        // 2c. Real-Time Hardware Load Heatmap for Active Worker Nodes
+        item {
+            SilicaHardwareLoadHeatmap(
+                peers = uiState.peers,
+                engineRunning = uiState.clusterSnapshot?.engineRunning == true || uiState.isStreamingChat
             )
         }
 
@@ -487,11 +519,40 @@ private fun ClusterPeerCard(
     }
     val shardFraction = (peer.allocatedLayers.toFloat() / totalPoolLayers.coerceAtLeast(1).toFloat())
         .coerceIn(0f, 1f)
+    val animatedShardFraction by animateFloatAsState(
+        targetValue = if (peer.isOnline && peer.allocatedLayers > 0) shardFraction.coerceAtLeast(0.08f) else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "peer_shard_fraction_${peer.id}"
+    )
+    val animatedMb by animateIntAsState(
+        targetValue = peer.allocatedMb.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+        animationSpec = tween(durationMillis = 420),
+        label = "peer_allocated_mb_${peer.id}"
+    )
+    var lastLayers by remember(peer.id) { mutableIntStateOf(peer.allocatedLayers) }
+    var shifting by remember(peer.id) { mutableStateOf(false) }
+    LaunchedEffect(peer.allocatedLayers) {
+        if (peer.allocatedLayers != lastLayers) {
+            lastLayers = peer.allocatedLayers
+            shifting = true
+            kotlinx.coroutines.delay(900L)
+            shifting = false
+        }
+    }
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            shifting -> accent
+            peer.isOnline -> accent.copy(alpha = 0.4f)
+            else -> cs.outlineVariant
+        },
+        animationSpec = tween(durationMillis = 280),
+        label = "peer_border_${peer.id}"
+    )
 
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = cs.surfaceContainer,
-        border = BorderStroke(1.dp, if (peer.isOnline) accent.copy(alpha = 0.4f) else cs.outlineVariant),
+        border = BorderStroke(if (shifting) 1.5.dp else 1.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("peer_card_${peer.id}")
@@ -573,13 +634,22 @@ private fun ClusterPeerCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                AnimatedContent(
+                    targetState = "${peer.backendDriver} • ${peer.layerRangeLabel}",
+                    transitionSpec = {
+                        (slideInVertically { it / 2 } + fadeIn(tween(200))) togetherWith
+                            (slideOutVertically { -it / 2 } + fadeOut(tween(160)))
+                    },
+                    label = "peer_range_${peer.id}"
+                ) { rangeText ->
+                    Text(
+                        text = rangeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant
+                    )
+                }
                 Text(
-                    text = "${peer.backendDriver} • ${peer.layerRangeLabel}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant
-                )
-                Text(
-                    text = "${peer.allocatedMb} MB" + if (peer.estimatedTokPerSec > 0f) {
+                    text = "$animatedMb MB" + if (peer.estimatedTokPerSec > 0f) {
                         " • ~${"%.1f".format(peer.estimatedTokPerSec)} tok/s"
                     } else "",
                     style = MaterialTheme.typography.labelSmall,
@@ -588,7 +658,7 @@ private fun ClusterPeerCard(
             }
 
             LinearProgressIndicator(
-                progress = { if (peer.isOnline) shardFraction.coerceAtLeast(0.08f) else 0f },
+                progress = { animatedShardFraction },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(5.dp)

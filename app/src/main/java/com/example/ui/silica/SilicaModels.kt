@@ -164,7 +164,20 @@ data class ClusterPeerUi(
     val isOnline: Boolean,
     val isLocalDevice: Boolean = false,
     val isMaster: Boolean = false,
-    val isManualSavedPeer: Boolean = false
+    val isManualSavedPeer: Boolean = false,
+    val cpuUsagePct: Float? = null,
+    val gpuUsagePct: Float? = null,
+    val ramUsagePct: Float? = null,
+    val shardLoadPct: Float? = null,
+    val tempC: Float? = null,
+    val thermalStatus: String = "",
+    val bandwidthMbps: Double = 0.0,
+    val pktLossPct: Double = 0.0,
+    val linkType: String = "",
+    val bandwidthMeasured: Boolean = false,
+    val heartbeatAgeS: Long = 0L,
+    val connectionStatus: String = "",
+    val nativeRpcReady: Boolean? = null
 )
 
 data class SilicaUiState(

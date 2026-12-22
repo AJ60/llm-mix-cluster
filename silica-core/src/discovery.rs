@@ -801,10 +801,16 @@ where
         .collect()
 }
 
+fn adb_command() -> Command {
+    let mut cmd = Command::new("adb");
+    crate::hardware::apply_no_window(&mut cmd);
+    cmd
+}
+
 /// Lists attached ADB serials in `adb devices` order (only fully `device` rows),
 /// deduplicating simultaneous USB + Wireless ADB entries for the same device.
 pub fn list_adb_serials() -> Vec<String> {
-    let Ok(out) = Command::new("adb").args(["devices", "-l"]).output() else {
+    let Ok(out) = adb_command().args(["devices", "-l"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -822,7 +828,7 @@ pub fn list_adb_serials() -> Vec<String> {
         })
         .collect();
     deduplicate_adb_targets(raw_targets, |target| {
-        Command::new("adb")
+        adb_command()
             .args(["-s", target, "shell", "getprop", "ro.serialno"])
             .output()
             .ok()
@@ -901,7 +907,7 @@ pub fn pick_free_adb_triple(
 }
 
 fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
-    let out = Command::new("adb")
+    let out = adb_command()
         .args(["-s", serial, "shell", "dumpsys", "package", package])
         .output()
         .ok()?;
@@ -923,7 +929,7 @@ fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
 }
 
 fn query_device_busy_ports(serial: &str, app_uid: Option<u32>) -> std::collections::HashSet<u16> {
-    let Ok(out) = Command::new("adb")
+    let Ok(out) = adb_command()
         .args(["-s", serial, "shell", "cat /proc/net/tcp /proc/net/tcp6"])
         .output()
     else {
@@ -995,7 +1001,7 @@ fn adb_forward_present(existing: &str, serial: &str, port: u16) -> bool {
 
 fn ensure_forward(existing: &str, serial: &str, port: u16) {
     if !adb_forward_present(existing, serial, port) {
-        let _ = Command::new("adb")
+        let _ = adb_command()
             .args([
                 "-s",
                 serial,
@@ -1008,7 +1014,7 @@ fn ensure_forward(existing: &str, serial: &str, port: u16) {
 }
 
 fn detect_cluster_package(serial: &str) -> String {
-    if let Ok(out) = Command::new("adb")
+    if let Ok(out) = adb_command()
         .args(["-s", serial, "shell", "pm", "list", "packages"])
         .output()
     {
@@ -1028,10 +1034,10 @@ fn detect_cluster_package(serial: &str) -> String {
 /// and trusting the list leaves the app unable to reach the master while the entry
 /// still "looks present".
 fn ensure_adb_reverse(serial: &str, master_port: u16) {
-    let _ = Command::new("adb")
+    let _ = adb_command()
         .args(["-s", serial, "reverse", "--remove", "tcp:3000"])
         .output();
-    let _ = Command::new("adb")
+    let _ = adb_command()
         .args([
             "-s",
             serial,
@@ -1051,7 +1057,7 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         return Vec::new();
     }
     let base_port = adb_base_port();
-    let existing = Command::new("adb")
+    let existing = adb_command()
         .args(["forward", "--list"])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1101,7 +1107,7 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
     let cluster_secret = std::env::var("CLUSTER_SECRET").unwrap_or_default();
     let package = detect_cluster_package(serial);
     let component = format!("{}/{}", package, RPC_CONTROL_ACTIVITY);
-    let _ = Command::new("adb")
+    let _ = adb_command()
         .args(["-s", serial, "shell", "am", "force-stop", &package])
         .output();
     let mut start_args = vec![
@@ -1132,7 +1138,7 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
             start_args.push(trimmed.to_string());
         }
     }
-    let _ = Command::new("adb").args(&start_args).output();
+    let _ = adb_command().args(&start_args).output();
 }
 
 pub fn ensure_adb_connect_on_port(master_port: u16) -> Vec<AdbTunnelMapping> {

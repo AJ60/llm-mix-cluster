@@ -1,34 +1,44 @@
 package com.example.ui.silica
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.ShowChart
-import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.Icon
@@ -37,20 +47,162 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.MasterClusterSnapshot
 import com.example.service.ComputeBackend
 import com.example.service.DeviceTelemetryState
+import com.example.ui.theme.ClusterColors
+import com.example.ui.theme.SilicaAmber
+import com.example.ui.theme.SilicaCyan
+import com.example.ui.theme.SilicaEmerald
+import com.example.ui.theme.SilicaEmeraldBright
+import kotlinx.coroutines.delay
+
+internal data class TensorSplitSegment(
+    val id: String,
+    val label: String,
+    val rangeLabel: String,
+    val layers: Int,
+    val allocatedMb: Long,
+    val fraction: Float,
+    val color: Color,
+    val isMaster: Boolean
+)
+
+/**
+ * Builds an ordered list of contiguous tensor-split segments across all active nodes in the
+ * snapshot (falling back to Master + Local Phone when no multi-node snapshot is connected).
+ */
+internal fun computeTensorSplitSegments(
+    clusterSnapshot: MasterClusterSnapshot?,
+    telemetry: DeviceTelemetryState,
+    masterReachable: Boolean
+): Pair<Int, List<TensorSplitSegment>> {
+    val nodes = clusterSnapshot?.nodes.orEmpty()
+    val localWorkerId = telemetry.workerId.orEmpty()
+
+    if (nodes.isNotEmpty()) {
+        val sorted = nodes.sortedWith(
+            compareByDescending<com.example.data.RemoteClusterNodeInfo> { it.isMaster }
+                .thenBy { it.layerStart }
+        )
+        val rawLayersSum = sorted.sumOf { it.allocatedLayers.coerceAtLeast(0) }
+        val totalLayers = rawLayersSum.coerceAtLeast(28)
+        val denom = rawLayersSum.coerceAtLeast(1).toFloat()
+
+        var workerColorIdx = 0
+        val segments = sorted.mapNotNull { node ->
+            val layers = if (!node.isMaster && node.id == localWorkerId && node.allocatedLayers <= 0) {
+                telemetry.activeLayersAssigned.coerceAtLeast(0)
+            } else {
+                node.allocatedLayers.coerceAtLeast(0)
+            }
+            if (layers <= 0) return@mapNotNull null
+
+            val isLocalPhone = !node.isMaster && localWorkerId.isNotBlank() && node.id == localWorkerId
+            val color = when {
+                node.isMaster -> SilicaCyan
+                isLocalPhone -> SilicaEmerald
+                else -> {
+                    val palette = listOf(SilicaAmber, ClusterColors[4], ClusterColors[6], ClusterColors[9])
+                    palette[workerColorIdx++ % palette.size]
+                }
+            }
+            val range = if (node.allocatedLayers > 0) {
+                "L${node.layerStart}–L${node.layerEnd}"
+            } else if (telemetry.assignedLayerStart >= 0 && telemetry.assignedLayerEnd >= telemetry.assignedLayerStart) {
+                "L${telemetry.assignedLayerStart}–L${telemetry.assignedLayerEnd}"
+            } else {
+                "L0–L${layers - 1}"
+            }
+            val label = when {
+                node.isMaster -> "Master"
+                isLocalPhone -> "Phone"
+                else -> node.label.substringBefore(" ").take(10)
+            }
+            TensorSplitSegment(
+                id = node.id,
+                label = label,
+                rangeLabel = range,
+                layers = layers,
+                allocatedMb = node.allocatedMb.coerceAtLeast(0L),
+                fraction = (layers.toFloat() / denom).coerceIn(0f, 1f),
+                color = color,
+                isMaster = node.isMaster
+            )
+        }
+        if (segments.isNotEmpty()) {
+            return totalLayers to segments
+        }
+    }
+
+    val masterLayers = if (masterReachable) 25 else 0
+    val phoneLayers = telemetry.activeLayersAssigned.coerceAtLeast(0)
+    val totalLayers = (masterLayers + phoneLayers).coerceAtLeast(28)
+    val activeSum = (masterLayers + phoneLayers).coerceAtLeast(1).toFloat()
+
+    val fallbackSegments = buildList {
+        if (masterLayers > 0) {
+            add(
+                TensorSplitSegment(
+                    id = "master_fallback",
+                    label = "Master",
+                    rangeLabel = "L0–L${masterLayers - 1}",
+                    layers = masterLayers,
+                    allocatedMb = 0L,
+                    fraction = (masterLayers.toFloat() / activeSum).coerceIn(0f, 1f),
+                    color = SilicaCyan,
+                    isMaster = true
+                )
+            )
+        }
+        if (phoneLayers > 0) {
+            val start = if (telemetry.assignedLayerStart >= 0) telemetry.assignedLayerStart else masterLayers
+            val end = if (telemetry.assignedLayerEnd >= start) telemetry.assignedLayerEnd else start + phoneLayers - 1
+            val phoneMb = telemetry.assignedRamMb.takeIf { it > 0L } ?: phoneLayers * 180L
+            add(
+                TensorSplitSegment(
+                    id = "phone_fallback",
+                    label = "Phone",
+                    rangeLabel = "L$start–L$end",
+                    layers = phoneLayers,
+                    allocatedMb = phoneMb,
+                    fraction = (phoneLayers.toFloat() / activeSum).coerceIn(0f, 1f),
+                    color = SilicaEmerald,
+                    isMaster = false
+                )
+            )
+        }
+    }
+    return totalLayers to fallbackSegments
+}
+
+internal fun splitSignatureFor(segments: List<TensorSplitSegment>): String =
+    segments.joinToString("|") { "${it.id}:${it.rangeLabel}:${it.layers}" }
 
 @Composable
 fun SilicaLayerShardingCard(
@@ -64,7 +216,10 @@ fun SilicaLayerShardingCard(
 ) {
     val cs = MaterialTheme.colorScheme
 
-    // Determine nodes and layer splits
+    val (totalLayers, segments) = remember(clusterSnapshot, telemetry.workerId, telemetry.activeLayersAssigned, telemetry.assignedLayerStart, telemetry.assignedLayerEnd, telemetry.assignedRamMb, masterReachable) {
+        computeTensorSplitSegments(clusterSnapshot, telemetry, masterReachable)
+    }
+
     val nodes = clusterSnapshot?.nodes.orEmpty()
     val masterNode = nodes.firstOrNull { it.isMaster }
     val localWorkerId = telemetry.workerId.orEmpty()
@@ -90,11 +245,53 @@ fun SilicaLayerShardingCard(
         "Standby"
     }
 
-    val totalLayers = (masterLayers + phoneLayers).coerceAtLeast(28)
-    val masterRatio = (masterLayers.toFloat() / totalLayers.toFloat()).coerceIn(0.05f, 0.95f)
-    val phoneRatio = if (phoneLayers > 0) (phoneLayers.toFloat() / totalLayers.toFloat()).coerceIn(0.05f, 0.95f) else 0f
-    val masterSharePct = (masterRatio * 100).toInt()
-    val phoneSharePct = (phoneRatio * 100).toInt()
+    val rawMasterSharePct = ((masterLayers.toFloat() / totalLayers.coerceAtLeast(1).toFloat()) * 100f).toInt()
+    val rawPhoneSharePct = ((phoneLayers.toFloat() / totalLayers.coerceAtLeast(1).toFloat()) * 100f).toInt()
+
+    // Smooth numeric transitions when the auto-balancer recalculates layer weights
+    val animatedMasterLayers by animateIntAsState(
+        targetValue = masterLayers,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "master_layers_count"
+    )
+    val animatedPhoneLayers by animateIntAsState(
+        targetValue = phoneLayers,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "phone_layers_count"
+    )
+    val animatedMasterSharePct by animateIntAsState(
+        targetValue = rawMasterSharePct,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "master_share_pct"
+    )
+    val animatedPhoneSharePct by animateIntAsState(
+        targetValue = rawPhoneSharePct,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "phone_share_pct"
+    )
+
+    // Detect split-boundary recalculations to trigger highlight glow + rebalancing badge
+    val splitSignature = remember(segments) { splitSignatureFor(segments) }
+    var lastSplitSignature by remember { mutableStateOf(splitSignature) }
+    var isRebalancing by remember { mutableStateOf(false) }
+    val boundaryFlash = remember { Animatable(0f) }
+
+    LaunchedEffect(splitSignature) {
+        if (splitSignature != lastSplitSignature) {
+            val hadPrevious = lastSplitSignature.isNotEmpty()
+            lastSplitSignature = splitSignature
+            if (hadPrevious) {
+                isRebalancing = true
+                boundaryFlash.snapTo(1f)
+                boundaryFlash.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 950, easing = FastOutSlowInEasing)
+                )
+                delay(650L)
+                isRebalancing = false
+            }
+        }
+    }
 
     // Cached RAM vs Safe Cap (honest 0 MB when 0L assigned)
     val phoneCachedMb = phoneNode?.allocatedMb?.takeIf { it > 0L }
@@ -102,6 +299,27 @@ fun SilicaLayerShardingCard(
         ?: if (phoneLayers > 0) phoneLayers * 180L else 0L
     val phoneSafeCapMb = telemetry.safeCapMb.coerceAtLeast(800L)
     val cacheRatio = if (phoneCachedMb > 0L) (phoneCachedMb.toFloat() / phoneSafeCapMb.toFloat()).coerceIn(0.02f, 1f) else 0f
+    val animatedCacheRatio by animateFloatAsState(
+        targetValue = cacheRatio,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "ram_cache_ratio"
+    )
+    val animatedPhoneCachedMb by animateIntAsState(
+        targetValue = phoneCachedMb.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "phone_cached_mb"
+    )
+    val animatedHostMb by animateIntAsState(
+        targetValue = (masterNode?.allocatedMb ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "host_allocated_mb"
+    )
+
+    val animatedBorderColor by animateColorAsState(
+        targetValue = if (isRebalancing) SilicaCyan.copy(alpha = 0.75f) else cs.outlineVariant,
+        animationSpec = tween(durationMillis = 320),
+        label = "sharding_card_border"
+    )
 
     val pulseAlpha = if (isStreamingChat) {
         val pulse = rememberInfiniteTransition(label = "compute_pulse")
@@ -122,14 +340,16 @@ fun SilicaLayerShardingCard(
     Surface(
         shape = MaterialTheme.shapes.large,
         color = cs.surfaceContainer,
-        border = BorderStroke(1.dp, cs.outlineVariant),
-        modifier = modifier.fillMaxWidth()
+        border = BorderStroke(if (isRebalancing) 1.5.dp else 1.dp, animatedBorderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("layer_sharding_card")
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header: Model Name & Live Workload Status
+            // Header: Model Name & Live Workload / Rebalancing Status
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -170,36 +390,70 @@ fun SilicaLayerShardingCard(
                     }
                 }
 
-                // Compute Working Status Pill
-                val isWorking = isStreamingChat
-                val statusBg = if (isWorking) Color(0xFF0284C7).copy(alpha = 0.2f) else cs.primary.copy(alpha = 0.15f)
-                val statusText = if (isWorking) Color(0xFF38BDF8) else cs.primary
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(statusBg)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Box(
+                    AnimatedVisibility(
+                        visible = isRebalancing,
+                        enter = fadeIn(tween(180)) + expandHorizontally(),
+                        exit = fadeOut(tween(300)) + shrinkHorizontally()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(SilicaAmber.copy(alpha = 0.2f))
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                                .testTag("rebalancing_badge"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Sync,
+                                contentDescription = stringResource(R.string.cluster_split_rebalancing),
+                                tint = SilicaAmber,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.cluster_split_rebalancing),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SilicaAmber,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.sp
+                            )
+                        }
+                    }
+
+                    val isWorking = isStreamingChat
+                    val statusBg = if (isWorking) SilicaCyan.copy(alpha = 0.2f) else cs.primary.copy(alpha = 0.15f)
+                    val statusText = if (isWorking) SilicaCyan else cs.primary
+                    Row(
                         modifier = Modifier
-                            .size(7.dp)
-                            .alpha(if (isWorking) pulseAlpha else 1f)
-                            .clip(CircleShape)
-                            .background(statusText)
-                    )
-                    Text(
-                        text = if (isWorking) "COMPUTING" else "STANDBY",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusText,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp
-                    )
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(statusBg)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .alpha(if (isWorking) pulseAlpha else 1f)
+                                .clip(CircleShape)
+                                .background(statusText)
+                        )
+                        Text(
+                            text = if (isWorking) "COMPUTING" else "STANDBY",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+                    }
                 }
             }
 
-            // 1. Multi-Segment Contiguous Layer Progress Bar with Node Labels
+            // 1. Multi-Segment Smoothly Animated Tensor Split Bar with Node Labels
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -211,54 +465,84 @@ fun SilicaLayerShardingCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF0284C7)))
-                        Text(
-                            text = "Master: $masterRange (${masterLayers}L · $masterSharePct%)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF38BDF8),
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(SilicaCyan))
+                        AnimatedContent(
+                            targetState = "Master: $masterRange (${animatedMasterLayers}L · $animatedMasterSharePct%)",
+                            transitionSpec = {
+                                (slideInVertically { it / 2 } + fadeIn(tween(220))) togetherWith
+                                    (slideOutVertically { -it / 2 } + fadeOut(tween(180)))
+                            },
+                            label = "master_range_anim"
+                        ) { label ->
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SilicaCyan,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF10B981)))
-                        Text(
-                            text = "Phone: $phoneRange (${phoneLayers}L · $phoneSharePct%)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF34D399),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(SilicaEmerald))
+                        AnimatedContent(
+                            targetState = "Phone: $phoneRange (${animatedPhoneLayers}L · $animatedPhoneSharePct%)",
+                            transitionSpec = {
+                                (slideInVertically { it / 2 } + fadeIn(tween(220))) togetherWith
+                                    (slideOutVertically { -it / 2 } + fadeOut(tween(180)))
+                            },
+                            label = "phone_range_anim"
+                        ) { label ->
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SilicaEmeraldBright,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
-                // Dual-Segment Contiguous Progress Bar
-                Row(
+                // Spring-animated contiguous tensor split bar (supports 1..N nodes cleanly)
+                AnimatedTensorSplitBar(
+                    segments = segments,
+                    boundaryFlash = boundaryFlash.value,
+                    trackColor = cs.surfaceContainerHigh,
+                    dividerColor = cs.surface,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(12.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(cs.surfaceContainerHigh)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(masterRatio.coerceAtLeast(0.05f))
-                            .fillMaxHeight()
-                            .background(Color(0xFF0284C7))
-                    )
-                    if (phoneRatio > 0f) {
-                        Spacer(modifier = Modifier.width(2.dp).fillMaxHeight().background(cs.surface))
-                        Box(
-                            modifier = Modifier
-                                .weight(phoneRatio)
-                                .fillMaxHeight()
-                                .background(Color(0xFF10B981))
-                        )
+                        .height(14.dp)
+                        .testTag("tensor_split_bar")
+                )
+
+                // Extra worker legend strip when 3+ nodes share the model
+                if (segments.size > 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        segments.drop(2).take(3).forEach { seg ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(seg.color))
+                                Text(
+                                    text = "${seg.label}: ${seg.rangeLabel} (${seg.layers}L)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onSurfaceVariant,
+                                    fontSize = 10.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -268,8 +552,9 @@ fun SilicaLayerShardingCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Host: ${(masterNode?.allocatedMb ?: 0L)} MB",
+                        text = "Host: $animatedHostMb MB",
                         style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
                         color = cs.onSurfaceVariant,
                         fontSize = 10.sp,
                         maxLines = 1,
@@ -277,9 +562,10 @@ fun SilicaLayerShardingCard(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "Worker: $phoneCachedMb MB ($phoneRange)",
+                        text = "Worker: $animatedPhoneCachedMb MB ($phoneRange)",
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF34D399),
+                        fontFamily = FontFamily.Monospace,
+                        color = SilicaEmeraldBright,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -303,7 +589,7 @@ fun SilicaLayerShardingCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "RAM Residency (${phoneLayers}L Active)",
+                        text = "RAM Residency (${animatedPhoneLayers}L Active)",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                         fontSize = 11.sp,
@@ -312,20 +598,22 @@ fun SilicaLayerShardingCard(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "$phoneCachedMb / $phoneSafeCapMb MB (${(cacheRatio * 100).toInt()}%)",
+                        text = "$animatedPhoneCachedMb / $phoneSafeCapMb MB (${(animatedCacheRatio * 100).toInt()}%)",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (cacheRatio < 0.7f) Color(0xFF34D399) else cs.tertiary,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (animatedCacheRatio < 0.7f) SilicaEmeraldBright else cs.tertiary,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
                 }
                 LinearProgressIndicator(
-                    progress = { cacheRatio },
+                    progress = { animatedCacheRatio },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = Color(0xFF10B981),
+                        .clip(RoundedCornerShape(3.dp))
+                        .testTag("ram_residency_bar"),
+                    color = SilicaEmerald,
                     trackColor = cs.surfaceContainerHighest
                 )
                 Row(
@@ -358,8 +646,7 @@ fun SilicaLayerShardingCard(
             // 3. Real-time Node Activity & Compute Workload Graph
             ComputeActivityGraph(
                 isStreaming = isStreamingChat,
-                tokPerSec = liveStreamingTokPerSec,
-                phoneSharePct = phoneSharePct
+                tokPerSec = liveStreamingTokPerSec
             )
 
             // 4. Telemetry Tiles: Live Speed, Link Transport & Worker Workload
@@ -377,7 +664,7 @@ fun SilicaLayerShardingCard(
                         else -> "ARM NEON"
                     },
                     icon = Icons.Outlined.Speed,
-                    tint = Color(0xFF34D399),
+                    tint = SilicaEmeraldBright,
                     modifier = Modifier.weight(1f)
                 )
                 LayerStatTile(
@@ -385,13 +672,13 @@ fun SilicaLayerShardingCard(
                     value = if (isUsbLink) "USB Tunnel" else "Wi-Fi LAN",
                     sub = if (masterReachable) "Synced" else "Local Only",
                     icon = Icons.Outlined.Hub,
-                    tint = Color(0xFF38BDF8),
+                    tint = SilicaCyan,
                     modifier = Modifier.weight(1f)
                 )
                 LayerStatTile(
                     title = "WORKLOAD",
-                    value = "${phoneLayers}L Sharded",
-                    sub = "$phoneCachedMb MB active",
+                    value = "${animatedPhoneLayers}L Sharded",
+                    sub = "$animatedPhoneCachedMb MB active",
                     icon = Icons.Outlined.Memory,
                     tint = cs.primary,
                     modifier = Modifier.weight(1f)
@@ -401,11 +688,98 @@ fun SilicaLayerShardingCard(
     }
 }
 
+/**
+ * Custom Canvas contiguous split bar that animates each node's fractional width with spring physics
+ * and illuminates recalculated tensor split boundaries on rebalance.
+ */
+@Composable
+private fun AnimatedTensorSplitBar(
+    segments: List<TensorSplitSegment>,
+    boundaryFlash: Float,
+    trackColor: Color,
+    dividerColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val barDesc = stringResource(R.string.cluster_split_bar_desc)
+    val animSpec = spring<Float>(
+        dampingRatio = Spring.DampingRatioLowBouncy,
+        stiffness = Spring.StiffnessMediumLow
+    )
+    // Track normalized cumulative fractions across recompositions without crashing on 0f weights
+    val animatedFractions = segments.map { seg ->
+        val animated by animateFloatAsState(
+            targetValue = seg.fraction.coerceIn(0f, 1f),
+            animationSpec = animSpec,
+            label = "split_frac_${seg.id}"
+        )
+        animated
+    }
+
+    Canvas(
+        modifier = modifier
+            .clip(RoundedCornerShape(7.dp))
+            .semantics { contentDescription = barDesc }
+    ) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+
+        // Background track
+        drawRoundRect(
+            color = trackColor,
+            topLeft = Offset.Zero,
+            size = Size(w, h),
+            cornerRadius = CornerRadius(h * 0.5f, h * 0.5f)
+        )
+
+        if (segments.isEmpty()) return@Canvas
+
+        val totalAnim = animatedFractions.sum().coerceAtLeast(0.0001f)
+        val gapPx = 2.dp.toPx()
+        var cursorX = 0f
+
+        segments.forEachIndexed { idx, seg ->
+            val segW = if (idx == segments.lastIndex) {
+                (w - cursorX).coerceAtLeast(0f)
+            } else {
+                ((animatedFractions[idx] / totalAnim) * w).coerceAtLeast(0f)
+            }
+            if (segW > 0.5f) {
+                val drawW = (segW - if (idx < segments.lastIndex) gapPx else 0f).coerceAtLeast(0f)
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(seg.color, seg.color.copy(alpha = 0.82f))
+                    ),
+                    topLeft = Offset(cursorX, 0f),
+                    size = Size(drawW, h)
+                )
+
+                // Draw crisp glowing boundary indicator when split recalculates
+                if (idx < segments.lastIndex) {
+                    val seamX = (cursorX + drawW + gapPx * 0.5f).coerceIn(0f, w)
+                    drawRect(
+                        color = dividerColor,
+                        topLeft = Offset(cursorX + drawW, 0f),
+                        size = Size(gapPx, h)
+                    )
+                    if (boundaryFlash > 0.02f) {
+                        drawRect(
+                            color = Color.White.copy(alpha = 0.55f * boundaryFlash),
+                            topLeft = Offset((seamX - 3.dp.toPx()).coerceAtLeast(0f), 0f),
+                            size = Size(6.dp.toPx(), h)
+                        )
+                    }
+                }
+            }
+            cursorX += segW
+        }
+    }
+}
+
 @Composable
 private fun ComputeActivityGraph(
     isStreaming: Boolean,
-    tokPerSec: Float,
-    phoneSharePct: Int
+    tokPerSec: Float
 ) {
     val cs = MaterialTheme.colorScheme
     val waveOffset = if (isStreaming) {
@@ -446,7 +820,7 @@ private fun ComputeActivityGraph(
                     Icon(
                         imageVector = Icons.Outlined.ShowChart,
                         contentDescription = null,
-                        tint = if (isStreaming) Color(0xFF38BDF8) else cs.onSurfaceVariant,
+                        tint = if (isStreaming) SilicaCyan else cs.onSurfaceVariant,
                         modifier = Modifier.size(13.dp)
                     )
                     Text(
@@ -459,7 +833,7 @@ private fun ComputeActivityGraph(
                 Text(
                     text = if (isStreaming) "${"%.1f".format(tokPerSec)} tok/s · Active Step" else "Standby · Ready for inference",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (isStreaming) Color(0xFF38BDF8) else cs.onSurfaceVariant,
+                    color = if (isStreaming) SilicaCyan else cs.onSurfaceVariant,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 10.sp
                 )
@@ -482,7 +856,7 @@ private fun ComputeActivityGraph(
                         0.12f
                     }
                     val barColor = if (isStreaming) {
-                        if (i >= barCount - 3) Color(0xFF10B981) else Color(0xFF0284C7)
+                        if (i >= barCount - 3) SilicaEmerald else SilicaCyan
                     } else {
                         cs.outlineVariant
                     }

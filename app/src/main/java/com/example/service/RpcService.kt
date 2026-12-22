@@ -1850,13 +1850,10 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         if (!storedId.isNullOrBlank()) {
             return storedId to (prefs.getString("identity_source", "persisted") ?: "persisted")
         }
-        val serial = runCatching { Build.getSerial() }.getOrNull()
-            ?.takeIf { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
         val androidId = runCatching {
             Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
         }.getOrNull()?.takeIf { it.isNotBlank() }
         val (raw, source) = when {
-            serial != null -> serial to "build_serial"
             androidId != null -> androidId to "android_id"
             else -> java.util.UUID.randomUUID().toString() to "persisted_uuid"
         }

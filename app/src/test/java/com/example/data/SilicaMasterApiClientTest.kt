@@ -191,6 +191,50 @@ class SilicaMasterApiClientTest {
         assertEquals(null, SilicaMasterApiClient.interpretClusterStateResponse(500, "{}", null))
     }
 
+    @Test
+    fun `parseClusterSnapshot falls back to plan nodes telemetry when connectedWorkers has zeroes or false`() {
+        val body = """
+            {
+              "connectedWorkers": [
+                {
+                  "nodeId": "phone-1",
+                  "label": "Pixel",
+                  "rttMs": 0.0,
+                  "pktLossPct": 0.0,
+                  "bandwidthMbps": 0.0,
+                  "bandwidthMeasured": false,
+                  "heartbeatAgeS": 0
+                }
+              ],
+              "plan": {
+                "nodes": [
+                  {
+                    "nodeId": "phone-1",
+                    "label": "Pixel",
+                    "role": "Worker",
+                    "linkType": "USB",
+                    "rttMs": 2.4,
+                    "pktLossPct": 0.25,
+                    "bandwidthMbps": 412.0,
+                    "bandwidthMeasured": true,
+                    "rpcNativeReady": true,
+                    "heartbeatAgeS": 4
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val snap = SilicaMasterApiClient.interpretClusterStateResponse(200, body, null)?.snapshot
+        assertTrue(snap != null)
+        val node = snap!!.nodes.single()
+        assertEquals(2.4, node.rttMs, 0.001)
+        assertEquals(0.25, node.pktLossPct, 0.001)
+        assertEquals(412.0, node.bandwidthMbps, 0.001)
+        assertTrue(node.bandwidthMeasured)
+        assertEquals(4L, node.heartbeatAgeS)
+    }
+
     private class FakeGet(private val responder: (String, String?) -> RawHttpResponse?) : RawHttpGet {
         // probeHostHealth fires /health + /v1/models concurrently on Dispatchers.IO, so the
         // call log must be thread-safe (production uses a stateless HttpURLConnection fetcher).
