@@ -2310,9 +2310,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
             }
             ACTION_AUTO_DETECT_MASTER -> {
                 startForegroundSafely()
-                val forceWifi = intent?.let {
-                    if (it.hasExtra(EXTRA_USB_ONLY)) !it.getBooleanExtra(EXTRA_USB_ONLY, true) else false
-                } ?: false
+                val forceWifi = if (intent.hasExtra(EXTRA_USB_ONLY)) {
+                    !intent.getBooleanExtra(EXTRA_USB_ONLY, true)
+                } else {
+                    false
+                }
                 autoDetectMasterNode(forceWifi = forceWifi)
                 return START_STICKY
             }
@@ -3113,6 +3115,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                             spawnSafeRamPct
                         )
                         if ((loadDecision.tier == ThermalScalingTier.SHED_LAYERS_CRITICAL || spawnSafeCapMb <= 0L) && pendingImmediateFallbackPlan == null && !forceEmbeddedRpc) {
+                            @Suppress("DEPRECATION")
                             val ramTriggeredShed = spawnSafeCapMb <= 0L || liveMem.availableMb < 400L || currentSnap.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
                             val pauseState = if (ramTriggeredShed) WorkerRunState.SHEDDING_MEMORY else WorkerRunState.THROTTLED_THERMAL
                             cooldownStartedEpochMs = System.currentTimeMillis()
@@ -3729,6 +3732,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                     (memoryTripwire || !hasResidentWorkerShard())
                 ) {
                     if (memoryTripwire || decision.tier == ThermalScalingTier.SHED_LAYERS_CRITICAL) {
+                        @Suppress("DEPRECATION")
                         val ramTriggeredShed = memoryTripwire || mem.availableMb < DynamicLoadBalancer.RAM_CRITICAL_TIER_MB || current.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
                         nextState = if (ramTriggeredShed) WorkerRunState.SHEDDING_MEMORY else WorkerRunState.THROTTLED_THERMAL
                         nextThermalThrottleThreads = 1
@@ -3970,6 +3974,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
             )
             _telemetry.update { it.copy(isLowMemory = low) }
         }
+        @Suppress("DEPRECATION")
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         ) {

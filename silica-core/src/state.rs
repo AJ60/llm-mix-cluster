@@ -610,10 +610,22 @@ pub async fn cached_hardware(state: &AppState) -> hardware::HostHardwareSnapshot
             return snapshot.clone();
         }
     }
+    // Single-flight lock prevents thundering-herd probes (powershell/nvidia-smi) on TTL expiry.
+    static HW_PROBE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _probe_guard = HW_PROBE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let recheck = std::time::Instant::now();
+    if let Some((timestamp, snapshot)) = state.caches.hw.read().await.as_ref() {
+        if recheck.duration_since(*timestamp) < HARDWARE_CACHE_TTL {
+            return snapshot.clone();
+        }
+    }
     let snapshot = tokio::task::spawn_blocking(probe_real_host_hardware)
         .await
         .unwrap_or_else(|_| probe_real_host_hardware());
-    *state.caches.hw.write().await = Some((now, snapshot.clone()));
+    *state.caches.hw.write().await = Some((std::time::Instant::now(), snapshot.clone()));
     snapshot
 }
 

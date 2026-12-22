@@ -100,6 +100,54 @@ pub async fn inspect_gguf_handler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn record_worker_control_failure(
+    state: &AppState,
+    node: &LiveNodeInput,
+    epoch: u64,
+    plan: &planner::ClusterPlanOutput,
+    card: &GgufModelCard,
+    layer_start: i32,
+    layer_end: i32,
+    assigned_layers: u32,
+    stage_label: &str,
+    err: Box<(String, String, Option<planner::WorkerLoadState>)>,
+    invalidate_cache: bool,
+) -> (String, String) {
+    let (code, msg, maybe_ls) = *err;
+    let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
+        assignment_epoch: epoch,
+        model_fingerprint: plan.model_fingerprint.clone(),
+        engine_fingerprint: plan.engine_fingerprint.clone(),
+        model_id: card.basename.clone(),
+        phase: planner::WorkerLoadPhase::Failed,
+        layer_start,
+        layer_end,
+        assigned_layers,
+        resident_shard_mb: 0.0,
+        disk_cache_mb: 0.0,
+        resident_layers_verified: false,
+        native_rpc_ready: node.native_rpc_ready,
+        verification_status: Some("failed".to_string()),
+        compute_latency_ms: None,
+        compute_checksum: None,
+        error_code: Some(code),
+        error_detail: Some(msg.clone()),
+        updated_at_ms: 0,
+    });
+    state
+        .registry
+        .set_worker_load_state(&node.node_id, fail_ls)
+        .await;
+    if invalidate_cache {
+        invalidate_snapshot_cache(state).await;
+    }
+    (
+        node.node_id.clone(),
+        format!("Worker {} {} failed: {}", node.node_id, stage_label, msg),
+    )
+}
+
 pub async fn post_worker_control(
     state: &AppState,
     ip: &str,
@@ -676,35 +724,22 @@ pub async fn execute_transactional_reload(
                     .await;
             }
             Err(err) => {
-                let (code, msg, maybe_ls) = *err;
-                let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
-                    assignment_epoch: epoch,
-                    model_fingerprint: plan.model_fingerprint.clone(),
-                    engine_fingerprint: plan.engine_fingerprint.clone(),
-                    model_id: card.basename.clone(),
-                    phase: planner::WorkerLoadPhase::Failed,
-                    layer_start,
-                    layer_end,
-                    assigned_layers: alloc.layer_count,
-                    resident_shard_mb: 0.0,
-                    disk_cache_mb: 0.0,
-                    resident_layers_verified: false,
-                    native_rpc_ready: node.native_rpc_ready,
-                    verification_status: Some("failed".to_string()),
-                    compute_latency_ms: None,
-                    compute_checksum: None,
-                    error_code: Some(code.clone()),
-                    error_detail: Some(msg.clone()),
-                    updated_at_ms: 0,
-                });
-                state
-                    .registry
-                    .set_worker_load_state(&node.node_id, fail_ls)
-                    .await;
-                worker_failure = Some((
-                    node.node_id.clone(),
-                    format!("Worker {} prepare failed: {}", node.node_id, msg),
-                ));
+                worker_failure = Some(
+                    record_worker_control_failure(
+                        &state,
+                        node,
+                        epoch,
+                        &plan,
+                        &card,
+                        layer_start,
+                        layer_end,
+                        alloc.layer_count,
+                        "prepare",
+                        err,
+                        false,
+                    )
+                    .await,
+                );
                 break;
             }
         }
@@ -727,36 +762,22 @@ pub async fn execute_transactional_reload(
                 invalidate_snapshot_cache(&state).await;
             }
             Err(err) => {
-                let (code, msg, maybe_ls) = *err;
-                let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
-                    assignment_epoch: epoch,
-                    model_fingerprint: plan.model_fingerprint.clone(),
-                    engine_fingerprint: plan.engine_fingerprint.clone(),
-                    model_id: card.basename.clone(),
-                    phase: planner::WorkerLoadPhase::Failed,
-                    layer_start,
-                    layer_end,
-                    assigned_layers: alloc.layer_count,
-                    resident_shard_mb: 0.0,
-                    disk_cache_mb: 0.0,
-                    resident_layers_verified: false,
-                    native_rpc_ready: node.native_rpc_ready,
-                    verification_status: Some("failed".to_string()),
-                    compute_latency_ms: None,
-                    compute_checksum: None,
-                    error_code: Some(code.clone()),
-                    error_detail: Some(msg.clone()),
-                    updated_at_ms: 0,
-                });
-                state
-                    .registry
-                    .set_worker_load_state(&node.node_id, fail_ls)
-                    .await;
-                invalidate_snapshot_cache(&state).await;
-                worker_failure = Some((
-                    node.node_id.clone(),
-                    format!("Worker {} load failed: {}", node.node_id, msg),
-                ));
+                worker_failure = Some(
+                    record_worker_control_failure(
+                        &state,
+                        node,
+                        epoch,
+                        &plan,
+                        &card,
+                        layer_start,
+                        layer_end,
+                        alloc.layer_count,
+                        "load",
+                        err,
+                        true,
+                    )
+                    .await,
+                );
                 break;
             }
         }
@@ -791,36 +812,22 @@ pub async fn execute_transactional_reload(
                 invalidate_snapshot_cache(&state).await;
             }
             Err(err) => {
-                let (code, msg, maybe_ls) = *err;
-                let fail_ls = maybe_ls.unwrap_or_else(|| planner::WorkerLoadState {
-                    assignment_epoch: epoch,
-                    model_fingerprint: plan.model_fingerprint.clone(),
-                    engine_fingerprint: plan.engine_fingerprint.clone(),
-                    model_id: card.basename.clone(),
-                    phase: planner::WorkerLoadPhase::Failed,
-                    layer_start,
-                    layer_end,
-                    assigned_layers: alloc.layer_count,
-                    resident_shard_mb: 0.0,
-                    disk_cache_mb: 0.0,
-                    resident_layers_verified: false,
-                    native_rpc_ready: node.native_rpc_ready,
-                    verification_status: Some("failed".to_string()),
-                    compute_latency_ms: None,
-                    compute_checksum: None,
-                    error_code: Some(code.clone()),
-                    error_detail: Some(msg.clone()),
-                    updated_at_ms: 0,
-                });
-                state
-                    .registry
-                    .set_worker_load_state(&node.node_id, fail_ls)
-                    .await;
-                invalidate_snapshot_cache(&state).await;
-                worker_failure = Some((
-                    node.node_id.clone(),
-                    format!("Worker {} compute verify failed: {}", node.node_id, msg),
-                ));
+                worker_failure = Some(
+                    record_worker_control_failure(
+                        &state,
+                        node,
+                        epoch,
+                        &plan,
+                        &card,
+                        layer_start,
+                        layer_end,
+                        alloc.layer_count,
+                        "compute verify",
+                        err,
+                        true,
+                    )
+                    .await,
+                );
                 break;
             }
         }

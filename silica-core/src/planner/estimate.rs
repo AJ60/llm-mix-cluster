@@ -80,7 +80,17 @@ pub(super) fn estimate_and_auto_prune(
         });
     let estimate_pipeline = |allocs: &[PlannedNodeAllocation]| -> (f64, Vec<f64>) {
         let model_gb = if card.arch_mode == ModelArchMode::MoE && card.active_params_b > 0.0 {
-            (card.active_params_b * 0.55).max(0.5)
+            let gb_per_b = if card.estimated_params_b > 0.0 && card.file_size_mb > 0.0 {
+                let active_file_mb = if lazy_engram_streamed && !card.lazy_engram_external {
+                    (card.file_size_mb - card.lazy_engram_mb).max(400.0)
+                } else {
+                    card.file_size_mb
+                };
+                ((active_file_mb / 1024.0) / card.estimated_params_b).clamp(0.25, 2.1)
+            } else {
+                0.55
+            };
+            (card.active_params_b * gb_per_b).max(0.5)
         } else {
             let active_mb = if lazy_engram_streamed && !card.lazy_engram_external {
                 (card.file_size_mb - card.lazy_engram_mb).max(400.0)

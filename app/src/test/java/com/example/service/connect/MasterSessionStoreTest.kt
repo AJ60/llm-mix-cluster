@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.TestSecretProtector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -210,6 +211,32 @@ class MasterSessionStoreTest {
         assertTrue(MasterSessionStore.isLoopbackHostPort("[::1]:3000"))
         assertFalse(MasterSessionStore.isLoopbackHostPort("192.168.1.10:3000"))
         assertFalse(MasterSessionStore.isLoopbackHostPort("10.0.2.2:3000"))
+    }
+
+    @Test
+    fun `api token is stored encrypted and round-trips through loadSession`() {
+        val secretToken = "silica-test-bearer-token-xyz"
+        store.saveSession(
+            MasterSession(
+                masterHostPort = "192.168.1.40:3000",
+                linkKind = MasterLinkKind.LAN,
+                apiToken = secretToken,
+            )
+        )
+        val prefs = context.getSharedPreferences(MasterSessionStore.PREFS_NAME, Context.MODE_PRIVATE)
+        val rawStored = prefs.getString(MasterSessionStore.KEY_PAIRED_API_TOKEN, null)
+        assertNotNull(rawStored)
+        assertTrue("raw preference must be protected (not raw plaintext)", rawStored != secretToken && rawStored!!.startsWith("test:"))
+        assertEquals(secretToken, store.loadSession()?.apiToken)
+    }
+
+    @Test
+    fun `rpc port validation leaves room for ggml and http control offsets`() {
+        assertTrue(com.example.service.RpcControlActivity.isValidRpcPort(0))
+        assertTrue(com.example.service.RpcControlActivity.isValidRpcPort(50055))
+        assertTrue(com.example.service.RpcControlActivity.isValidRpcPort(63535))
+        assertFalse(com.example.service.RpcControlActivity.isValidRpcPort(63536))
+        assertFalse(com.example.service.RpcControlActivity.isValidRpcPort(65535))
     }
 
     private companion object {

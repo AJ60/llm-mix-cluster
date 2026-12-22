@@ -307,8 +307,14 @@ object DynamicLoadBalancer {
         var ramRamPct = 50
         var ramReason = ""
 
+        @Suppress("DEPRECATION")
+        val trimCrit = ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        @Suppress("DEPRECATION")
+        val trimLow = ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        @Suppress("DEPRECATION")
+        val trimMod = ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
         when {
-            safeAvailRamMb < RAM_CRITICAL_TIER_MB || availRatio < 0.08f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || input.isLowMemory -> {
+            safeAvailRamMb < RAM_CRITICAL_TIER_MB || availRatio < 0.08f || input.lastTrimLevel >= trimCrit || input.isLowMemory -> {
                 ramMaxThreads = 1
                 ramMaxCtx = 512
                 ramLoadScale = 0.0f
@@ -318,7 +324,7 @@ object DynamicLoadBalancer {
                 ramRamPct = 25
                 ramReason = "Critical RAM pressure (avail=${safeAvailRamMb}MB, trim=${input.lastTrimLevel}) -> 512 ctx, shed layers"
             }
-            safeAvailRamMb < RAM_TIGHT_TIER_MB || availRatio < 0.14f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+            safeAvailRamMb < RAM_TIGHT_TIER_MB || availRatio < 0.14f || input.lastTrimLevel >= trimLow -> {
                 ramMaxThreads = 2
                 ramMaxCtx = 1024
                 ramLoadScale = 0.50f
@@ -327,7 +333,7 @@ object DynamicLoadBalancer {
                 ramRamPct = 35
                 ramReason = "Tight available RAM (${safeAvailRamMb}MB / ${safeTotalRamMb}MB) -> capping to 2 threads, 1024 ctx"
             }
-            (safeAvailRamMb < RAM_MODERATE_TIER_MB && availRatio < 0.35f) || availRatio < 0.24f || input.lastTrimLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+            (safeAvailRamMb < RAM_MODERATE_TIER_MB && availRatio < 0.35f) || availRatio < 0.24f || input.lastTrimLevel >= trimMod -> {
                 ramMaxThreads = min(boostedThreads, 4)
                 ramMaxCtx = if (safeAvailRamMb >= 1650L && availRatio >= 0.22f) min(fullContext, 3072) else 2048
                 ramLoadScale = 0.80f
