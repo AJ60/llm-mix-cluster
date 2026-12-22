@@ -2,7 +2,7 @@
 
 **Point-in-time handover for whoever resumes this work.** Read this first, then
 [`AGENTS.md`](AGENTS.md) (canonical agent memory: commands, gotchas, wire agreements) and
-[`CHANGELOG.md`](CHANGELOG.md) (what shipped). Last updated: **2026-12-20**.
+[`CHANGELOG.md`](CHANGELOG.md) (what shipped). Last updated: **2026-12-22**.
 
 ---
 
@@ -24,15 +24,14 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
 
 ## 2. State at handover
 
-- **Branch:** `main`, tracking `origin/main`. 20 unpushed commits (remote is behind) —
-  **pushing is a pending user decision**, not done. Working tree also carries uncommitted
-  validation/doc fixes (`AGENTS.md`, `HANDOVER.md`, `CHANGELOG.md`, plus the two script fixes below).
-- **All gates green** (verified this effort, re-run after the performance pass):
+- **Branch:** `main`, tracking `origin/main` — **fully pushed, working tree clean** (0 ahead).
+  All performance, share-lifecycle (Option B), and new-UI-logs work is committed and on the remote.
+- **All gates green** (re-run after the Option B share-lifecycle + new-UI logs work, 2026-12-22):
   - Rust: `cargo test` **149/149**, `clippy -D warnings` clean, `cargo fmt` clean, `cargo audit` clean (198 deps).
   - Web: `npm test` **157/157**.
   - Python: **29/29** (`test_protocol_vectors`, `test_loopback_proxy_bypass`, `test_benchmark_helpers`) + `check_planner_parity.py` (10 vectors) + `check_request_dto_parity.py` (4 documented diffs) + `check_android_register_parity.py`.
   - Android: `:app:testDebugUnitTest` **348/348**, `:app:compileDebugKotlin` clean.
-- **Performance pass (uncommitted, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s unless plan inputs changed), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
+- **Performance pass (committed `1d497e2`, 2026-12-20):** snapshot entry cache (`Arc<Value>` + pre-serialized body + ETag, 3s TTL, conditional GET/304, register reuse up to 10s unless plan inputs changed), no duplicate plan builds in learned-profile lookup/chat EMA, history saves moved off the async runtime under an epoch guard + save lock, Android conditional state polling, `clearLmkBackoff` auto-clear after 10 min stable serving, event-driven supervisor bind wait + `[supervisor]` logcat transitions, adaptive ADB tunnel refresh, and median/`cache_prompt=false` benchmark methodology with data-derived Stage 5 summaries. Details in `CHANGELOG.md`.
 - **Hardware validation (2026-12-20, 2-phone USB fleet + RTX 3050 master):** runbook §1–6
   executed. Supervisor flag-on: §6b manual reconnect (`Manual worker reconnect requested (supervisor)`
   → teardown → respawn → register) and §6c SIGABRT crash handoff (exactly one handoff; supervisor
@@ -40,21 +39,22 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   regression stayed on legacy Degraded (no supervisor handoff). Stage 5 completed with substituted
   local models (original Bonsai 27B / Inkling files absent); `preflight --strict` fails only the
   RTT p95 ≤10 ms threshold (measured 10.6–15.2 ms). See §5 for artifacts and open gaps.
-- **Not validated on hardware:** CUDA/Vulkan device-selection behavior. Supervisor transitions now
-  emit `[supervisor]` logcat/telemetry lines and LMK backoff auto-clears after stable serving, but
-  these follow-ups were verified by unit tests/build only, not re-run on the two-phone fleet. See §5.
+- **Not validated on hardware:** CUDA/Vulkan device-selection behavior; and the **Option B share
+  flow** (non-blocking `startWorker` + `markShareStartFailed`) — unit-tested at the coordinator/
+  supervisor level but not yet fleet-soaked. The supervisor `[supervisor]` logging, crash handoff,
+  and 10-min LMK auto-clear **were** hardware-validated (2026-12-20/21 follow-ups). See §5.
 
-### This effort's commits (newest first)
+### Recent commits (newest first — all pushed, tree clean)
 ```
-1292e35 docs: Phase 5 fleet-validation runbook incl. supervisor-flag validation procedure
-3261949 test(android): idle main looper in AutoConnect endpoint-sync wait to fix load-induced flake
-9887613 feat(android): supervisor crash-recovery handoff at watchdog budget exhaustion (flag-gated)
-3e570cd feat(android): WorkerRuntimeSupervisor reconnect seam behind SILICA_SUPERVISOR_RECONNECT flag
-06a1a4b ci+docs: supply-chain audit gates, planner-parity gate, beacon-v11 test, phase changelog
-814e286 feat(android): connection-driven UI shell, RpcService runtime hardening, test isolation
-2933919 feat(cluster): AppState decomposition, planner modularization + pool seam, engine hardening
+0685eb3 fix(android): non-blocking share start (Option B) + complete new-UI logs screen
+7050a6c feat(android): wire share-lifecycle to supervisor + add logs view to new UI
+00b4342 feat(android): default SILICA_SUPERVISOR_RECONNECT on after hardware validation
+6164f5a docs: record hardware validation of the 10-minute LMK auto-clear
+1d497e2 perf: master snapshot cache, async history saves, adaptive ADB, bench methodology
+6757769 docs: add HANDOVER.md + AGENTS.md pointer
 ```
-Prior baseline (already present at handover start): `2dbd52d`, `1545093`, `d4e19c8`.
+Earlier baseline: `1292e35` (fleet runbook), `3261949`, `9887613`, `3e570cd` (supervisor seam),
+`06a1a4b`, `814e286`, `2933919` (AppState/planner), `2dbd52d`, `1545093`, `d4e19c8`.
 
 ---
 
@@ -101,13 +101,19 @@ planner code in the matching submodule, don't re-grow the root.
   `startMasterHeartbeatLoop`, mem/thermal/LMK defer, `nativeProcess?.isAlive`).
 - **Flag:** `BuildConfig.SILICA_SUPERVISOR_RECONNECT` (**default ON** since hardware validation;
   roll back with `-PsilicaSupervisorReconnect=false`). Wired paths:
-  1. **Manual-reconnect CTA** (`requestManualReconnect`) → `supervisor.manualReconnect`.
-  2. **Crash-recovery handoff** at watchdog budget exhaustion (`restartAttempt >= 5`) →
+  1. **Share lifecycle (Option B, non-blocking):** `WorkerController.startWorker` fires
+     `supervisor.startShared` on `serviceScope` and returns `Started` immediately (the coordinator
+     mutex is never held across the ~90s bind); a failed start reconciles async via
+     `MasterConnectionCoordinator.markShareStartFailed` → `Connected(sharing=false)`, same-master
+     guarded. `stopWorker` → `supervisor.stopShared`.
+  2. **Manual-reconnect CTA** (`requestManualReconnect`) → `supervisor.manualReconnect`.
+  3. **Crash-recovery handoff** at watchdog budget exhaustion (`restartAttempt >= 5`) →
      `supervisor.handleUnexpectedStop`, **phase-guarded** to fire only while the supervisor is
      `Idle`/`Degraded` (prevents reconnect loops; after handoff it's `Running` and later
      exhaustion falls through to legacy Degraded+manual).
 - **Flag-off (rollback) = byte-for-byte legacy behavior**; the default-on path is hardware-validated
-  and unit-tested (340/340 with the flag on).
+  (crash handoff, manual reconnect, LMK auto-clear) and unit-tested (348/348). The Option B share
+  flow itself is still pending a fleet soak.
 
 ### 3.4 Cross-language parity (keep in sync)
 - **Android safe-RAM cap:** Rust `memory_policy.rs` ↔ Kotlin `DynamicLoadBalancer.androidSpawnSafeCapMb`
@@ -150,9 +156,15 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 ## 5. Remaining work (resume context)
 
 ### Blocked on physical hardware (your fleet)
-1. **Phase 5 fleet validation** — [`docs/FLEET_VALIDATION_RUNBOOK.md`](FLEET_VALIDATION_RUNBOOK.md)
-   executed on 2026-12-20 with two USB phones (`RZCT810AMVV` Samsung SM-G990E, `ab52c291` Redmi
-   Note 7 Pro) + RTX 3050 master, with substituted local models. Results and artifacts:
+1. **Option B share-flow fleet soak (PENDING — the immediate next hardware step).** The non-blocking
+   `startWorker` + `markShareStartFailed` share lifecycle is unit-tested at the coordinator/supervisor
+   level but has **no fleet soak and no automated glue test** (a real integration test needs a
+   supervisor-injection seam). On the fleet: build the current APK (supervisor default ON), share from
+   a phone, confirm the worker registers and Home shows `Connected · Sharing`; optionally force a bind
+   failure to watch `markShareStartFailed` drop to `Connected` (not sharing).
+2. **Phase 5 fleet validation — completed 2026-12-20 (historical record).** Runbook §1–6 executed
+   with two USB phones (`RZCT810AMVV` Samsung SM-G990E, `ab52c291` Redmi Note 7 Pro) + RTX 3050
+   master, with substituted local models. Results and artifacts:
    - **Gates:** all software gates green (see §2).
    - **Two-device verify / fleet deploy / calibration:** 5/5 fault-injection + inference smoke
      (48 tokens) PASS (`reports/two-node-verify.log`); 2 workers registered with
@@ -193,12 +205,12 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
       manual runbook models absent; worker fault-injection requires
      `SILICA_DISABLE_ADB_AUTO_CONNECT=1` on `clusterd` (discovery auto-connect otherwise force-stops
      and relaunches the worker, masking the crash test).
-2. **Phase 4: CUDA/Vulkan device selection** (`planner/tiers.rs`) — beyond the current advisory
+3. **Phase 4: CUDA/Vulkan device selection** (`planner/tiers.rs`) — beyond the current advisory
    warning (`hardware::binary_has_cuda_support`); needs a dGPU to validate.
-3. **Phase 4: slow model load/reload** — needs profiling on real hardware; don't optimize blind.
+4. **Phase 4: slow model load/reload** — needs profiling on real hardware; don't optimize blind.
 
-### Blocked on a user decision
-4. **Task 2 — share-lifecycle wiring** (`supervisor.startShared/stopShared`): **DONE (Option B,
+### Resolved this cycle (were user decisions — all DONE)
+1. **Task 2 — share-lifecycle wiring** (`supervisor.startShared/stopShared`): **DONE (Option B,
    non-blocking).** User approved wiring. `WorkerController.startWorker` fires
    `supervisor.startShared` on `serviceScope` and returns `Started` immediately, so the
    coordinator mutex is never held across the ~90s bind; a failed start is reconciled async via
@@ -208,15 +220,28 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    when flag is off. Headless `ACTION_AUTO_DETECT_MASTER`/`ACTION_START_WORKER` provisioning still
    binds directly. Coordinator reconciliation tests added; Android suite 348/348. **Hardware
    validation of the share flow still pending.**
-5. **Terminal logs in the new UI** — **DONE.** User approved. `SilicaLogsScreen` (Logs tab, list
+2. **Terminal logs in the new UI** — **DONE.** User approved. `SilicaLogsScreen` (Logs tab, list
    icon) ports the legacy Command-screen terminal: color-coded severity, All/Net/Guard/RPC filter
    chips, copy, clear, and follow-the-tail auto-scroll over `RpcService.telemetry.eventLogs`. The
    filter is a tested pure function (`filterLogs`). Reverses the "legacy-only" decision.
-6. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — **DONE.** Runbook §6 supervisor scenarios
+3. **Flip `SILICA_SUPERVISOR_RECONNECT` default-on** — **DONE.** Runbook §6 supervisor scenarios
    passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
    hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).
-   Android suite 340/340 with the flag on.
-7. **Push commits / trigger CI** — **20 unpushed commits**; pushing is the user's call.
+    Android suite 348/348 with the flag on.
+4. **Push commits / trigger CI** — **Done** — all commits pushed, tree clean (0 ahead).
+
+### Deferred (P2/P3 — real but not blocking)
+- **`RpcService.kt` decomposition** — 5,487-line god object (`Service` + `ComponentCallbacks2` +
+  `WorkerController` + `WorkerRuntimeOps`). Extract `WorkerProcessSupervisor` / `TelemetryCollector` /
+  `MasterRegistrationClient` behind the existing `WorkerRuntimeOps` seam. Multi-week; own design doc.
+- **Planner `pool.rs` seam** — finish extracting the pruning loop from the ~620-line `planner.rs` root.
+- **Distributed-inference value prop** — Stage 5 showed multi-node ≠ throughput win for the tested
+  models; benchmark a model that doesn't fit master RAM to establish where sharding actually wins.
+- **CI flag-off matrix** — add a job testing `SILICA_SUPERVISOR_RECONNECT=false` (and
+  `SILICA_NEW_UI=false`) so rollback paths stay green.
+- **Build warnings** — `TRIM_MEMORY_RUNNING_CRITICAL` deprecation (`RpcService.kt:3088`, `:3704`),
+  redundant safe call (`:2288`).
+- **Docs quickstart** — one-page "next actionable steps" for new contributors.
 
 ### Known flake (fixed, watch for regression)
 - `SilicaViewModelAutoConnectTest > telemetry endpoint sync…` used to time out under full-suite
@@ -245,6 +270,19 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
   (injection surface removed). Don't reintroduce shell strings.
 - **Planner context:** stock llama.cpp can't shard context; KV is per-layer charged to the owning
   node. Distributed `--rpc` plans emit `--cache-ram 0` and omit `--cache-reuse` (upstream issue #26128).
+- **Compose Material icons are extension properties:** `Icons.Filled.X` will NOT compile without
+  `import androidx.compose.material.icons.filled.X` (the icons live in `material-icons-extended`,
+  already a dependency). Prefer the non-deprecated `Icons.AutoMirrored.Filled.X` for directional
+  icons (e.g. `List`). Likewise `FontFamily` is `androidx.compose.ui.text.font.FontFamily` (not
+  `androidx.compose.ui.text.FontFamily`).
+- **Share start must stay non-blocking:** `RpcService.startWorker` fires `supervisor.startShared` on
+  `serviceScope` and returns `Started` immediately. Do NOT await it inline — `setShareEnabled` holds
+  the coordinator `Mutex` across `startWorkerFor`, and `startShared`→`bind()` waits up to
+  `WORKER_BIND_TIMEOUT_MS` (90 s); blocking there stalls every coordinator operation. A failed start
+  reconciles via `markShareStartFailed` (same-master guarded).
+- **`eventLogs` ring-buffer quirk (pre-existing):** `RpcService.appendLog` caps at 200 for
+  `[rpc]`/`[supervisor]`/`[lmk-backoff]`/etc. lines but **50 otherwise** — so one ordinary log line
+  truncates the buffer to 50 and can discard the special-line history. Consider a per-category cap.
 
 ---
 
@@ -260,6 +298,7 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 | Worker runtime + ops adapter | `app/src/main/java/com/example/service/RpcService.kt` |
 | Connection coordinator | `app/src/main/java/com/example/service/connect/MasterConnectionCoordinator.kt` |
 | New UI shell | `app/src/main/java/com/example/ui/silica/newui/` |
+| New-UI logs screen + filter | `app/src/main/java/com/example/ui/silica/newui/SilicaLogsScreen.kt` |
 | Fleet runbook | `docs/FLEET_VALIDATION_RUNBOOK.md` |
 | CI gates | `.github/workflows/ci.yml` |
 | Parity guards | `scripts/check_planner_parity.py`, `scripts/check_request_dto_parity.py`, `scripts/check_android_register_parity.py` |
@@ -268,13 +307,15 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 
 ## 8. Suggested resume order
 
-1. **Fleet session** (hardware): run `docs/FLEET_VALIDATION_RUNBOOK.md` §1–5, then §6 supervisor
-   validation. Capture `reports/` artifacts.
-2. ~~If §6 passes → decide on flipping `SILICA_SUPERVISOR_RECONNECT` default-on (§5.6).~~ **Done —
-   the build default is now on.**
-3. Design call on share-lifecycle wiring (§5.4) if you want the supervisor to own share start/stop.
-4. Phase 4 debt (CUDA selection, load profiling) once hardware data is in hand.
-5. Push the accumulated commits + watch CI (§5.7).
+1. **Option B share-flow fleet soak** (§5 hardware item 1) — the immediate next hardware step: build
+   the current APK (supervisor default ON), share from a phone, confirm register + `Connected ·
+   Sharing`; optionally force a bind failure to see `markShareStartFailed` drop to not-sharing.
+2. **Phase 4 debt** (CUDA/Vulkan selection, slow load/reload profiling) once hardware data is in hand.
+3. **Deferred P2/P3** (§5): RpcService decomposition, planner `pool.rs` seam, value-prop benchmark,
+   CI flag-off matrix, build warnings, docs quickstart.
+4. ~~Fleet validation runbook §1–6~~ **Done (2026-12-20).** ~~Supervisor default-on~~ **Done.**
+   ~~Share-lifecycle wiring~~ **Done (Option B).** ~~Push~~ **Done (tree clean).**
 
-*Nothing in this repo is committed-on-your-behalf beyond the listed commits; the tree was clean
-at handover.*
+*Everything is committed and pushed and the tree is clean at this handover (last code commit
+`0685eb3`; this refresh is a docs-only commit on top). The only open gate is the Option B
+share-flow fleet soak (§5).*
