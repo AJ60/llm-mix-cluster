@@ -1292,6 +1292,9 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     // Single NodeOs-branched RAM policy: the same one the planner and the Kotlin
     // `SILICA_SAFE_CAP_MB` spawn gate use.
     let worker_os = node_os_from_host(&hw.os_name, &hw.arch);
+    tracing::warn!(
+        "clusterd worker mode is experimental/deprecated for strict v11 masters: stock rpc-server does not serve the 32-byte v11 HMAC handshake on opts.rpc_port, so registration probes will fail unless fronted by a v11 listener."
+    );
     let id_file = std::env::temp_dir().join("silica-rust-worker-id.txt");
     let suffix = match std::fs::read_to_string(&id_file) {
         Ok(existing) if existing.trim().len() >= 8 => existing.trim().to_string(),
