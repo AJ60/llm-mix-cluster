@@ -37,9 +37,9 @@ import androidx.compose.ui.unit.dp
 import com.example.ui.silica.ClusterPeerUi
 
 /**
- * Cluster topology for the new shell (Phase 5b-2): merged node list, active model,
- * and shard allocation. Read-only by design — tensor-cache management, logs, and
- * diagnostics stay in the legacy UI (decision D). Stateless for smoke tests.
+ * Cluster topology for the new shell: merged node list, active model,
+ * and shard allocation. Read-only by design — tensor-cache management and
+ * diagnostics stay in the legacy UI. Stateless for smoke tests.
  */
 @Composable
 fun SilicaNodesScreen(
@@ -162,7 +162,7 @@ private fun ClusterHeaderCard(
                 )
             }
             Text(
-                text = "Fit: $fitVerdict · Pool: ${totalSafePoolMb / 1024f} GB · " +
+                text = "Fit: $fitVerdict · Pool: ${"%.1f".format(totalSafePoolMb / 1024f)} GB · " +
                     "${"%.1f".format(estimatedClusterTokPerSec)} tok/s est.",
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant

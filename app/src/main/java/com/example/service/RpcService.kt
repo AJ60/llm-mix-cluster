@@ -1705,19 +1705,14 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
             )
         }
 
+        private const val MAX_EVENT_LOGS = 200
+
         private fun appendLog(message: String) {
             android.util.Log.i("SilicaRpcService", message)
             val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date())
             _telemetry.update { state ->
-                val maxLogs = if (message.contains("[rpc]", ignoreCase = true) ||
-                                     message.contains("[vulkan-guard]", ignoreCase = true) ||
-                                     message.contains("[oom-latch]", ignoreCase = true) ||
-                                     message.contains("[load-balancer]", ignoreCase = true) ||
-                                     message.contains("[mem-watchdog]", ignoreCase = true) ||
-                                     message.contains("[supervisor]", ignoreCase = true) ||
-                                     message.contains("[lmk-backoff]", ignoreCase = true)) 200 else 50
-                val updated = (listOf("[$timestamp] $message") + state.eventLogs).take(maxLogs)
+                val updated = (listOf("[$timestamp] $message") + state.eventLogs).take(MAX_EVENT_LOGS)
                 state.copy(eventLogs = updated)
             }
         }

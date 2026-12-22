@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -55,11 +55,10 @@ fun SilicaLogsScreen(
     val filteredLogs = remember(logs, logFilter) { filterLogs(logs, logFilter) }
     val listState = rememberLazyListState()
 
-    // Follow the tail. Keyed on size *and* the newest line so auto-scroll keeps working
-    // once the ring buffer is at its cap (size alone stops changing there).
-    LaunchedEffect(filteredLogs.size, filteredLogs.lastOrNull()) {
+    // RpcService.appendLog prepends newest entries at index 0, so follow the head.
+    LaunchedEffect(filteredLogs.size, filteredLogs.firstOrNull()) {
         if (filteredLogs.isNotEmpty()) {
-            listState.animateScrollToItem(filteredLogs.lastIndex)
+            listState.animateScrollToItem(0)
         }
     }
 
@@ -83,8 +82,8 @@ fun SilicaLogsScreen(
                 IconButton(
                     onClick = {
                         val clipboard =
-                            context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(
+                            context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(
                             ClipData.newPlainText("Silica Logs", filteredLogs.joinToString("\n")),
                         )
                     },
@@ -141,7 +140,10 @@ fun SilicaLogsScreen(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                items(filteredLogs) { line ->
+                itemsIndexed(
+                    items = filteredLogs,
+                    key = { index, line -> "$index:${line.hashCode()}" }
+                ) { _, line ->
                     val lineColor = when {
                         line.contains("CRITICAL", ignoreCase = true) ||
                             line.contains("Rejected", ignoreCase = true) ||
@@ -183,6 +185,7 @@ internal fun filterLogs(logs: List<String>, filter: TerminalLogFilter): List<Str
         TerminalLogFilter.GUARD -> logs.filter {
             it.contains("RAM", ignoreCase = true) ||
                 it.contains("LMKD", ignoreCase = true) ||
+                it.contains("[lmk-backoff]", ignoreCase = true) ||
                 it.contains("Thermal", ignoreCase = true) ||
                 it.contains("Calibrated", ignoreCase = true) ||
                 it.contains("Vulkan", ignoreCase = true) ||
@@ -190,6 +193,8 @@ internal fun filterLogs(logs: List<String>, filter: TerminalLogFilter): List<Str
         }
         TerminalLogFilter.RPC -> logs.filter {
             it.contains("[rpc]", ignoreCase = true) ||
+                it.contains("[supervisor]", ignoreCase = true) ||
+                it.contains("[lmk-backoff]", ignoreCase = true) ||
                 it.contains("[vulkan-guard]", ignoreCase = true) ||
                 it.contains("[oom-latch]", ignoreCase = true) ||
                 it.contains("[load-balancer]", ignoreCase = true) ||

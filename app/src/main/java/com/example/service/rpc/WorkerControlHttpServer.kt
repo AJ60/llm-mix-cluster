@@ -106,6 +106,7 @@ object WorkerControlHttpServer {
         if (port !in 1..65535) return false
         return runCatching {
             Socket().use { sock ->
+                sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress("127.0.0.1", port), 400)
                 true
             }

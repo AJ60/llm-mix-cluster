@@ -153,6 +153,7 @@ pub(super) fn node_stage_params(
     } else {
         3.0 * node.rtt_p95_ms.max(0.1)
             + (2.0 * hidden_dim * 4.0 * 8.0) / (node.bandwidth_mbps.max(1.0) * 1000.0)
+            + node.pkt_loss_pct.max(0.0) * 20.0
     };
     (eff_bw_gbps, remote_fixed_ms)
 }

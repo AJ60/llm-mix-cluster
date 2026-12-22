@@ -36,9 +36,9 @@ import androidx.compose.ui.unit.dp
 import com.example.data.SilicaEngineConfig
 
 /**
- * Settings for the new shell (Phase 5b-4). Master connection actions, inference knobs,
- * theme, and the debug-only new-UI override. Logs/diagnostics/role/calibration stay in
- * the legacy UI (decision D). Stateless apart from local drafts.
+ * Settings for the new shell. Master connection actions, inference knobs,
+ * theme, and the debug-only new-UI override. Diagnostics/role/calibration stay in
+ * the legacy UI. Stateless apart from local drafts.
  */
 @Composable
 fun SilicaSettingsScreen(

@@ -1,8 +1,8 @@
 //! Live-only node discovery & verified worker registry:
-//! - UDP `:50050` Master responder (`CLUSTERD_DISCOVER` -> `CLUSTERD_MASTER:port=3000;secret=...`)
+//! - UDP `:50050` Master responder (`CLUSTERD_DISCOVER` -> `CLUSTERD_MASTER:port=3000`)
 //! - Multi-device ADB `-s <serial>` reverse/forward orchestration
 //! - Strict Live-Only invariant: workers appear ONLINE only after verified TCP + 32-byte
-//!   GGUF/RPC v9/v1.0.0 handshake AND an active heartbeat (< 30s TTL).
+//!   GGUF/RPC v11 HMAC-SHA256 handshake AND an active heartbeat (< 75s TTL, < 25s active).
 
 use crate::planner::{LinkTransport, LiveNodeInput, NodeOs, WorkerLoadState};
 use crate::protocol::{
@@ -278,7 +278,7 @@ impl WorkerRegistry {
                         bandwidth_mbps: cached_bw_mbps,
                         pkt_loss_pct: 0.0,
                     },
-                    if bw_stale { Instant::now() } else { prev_bw_ts },
+                    prev_bw_ts,
                 ),
                 Err(_) => {
                     // An already-verified worker sent a valid HTTP heartbeat while its reverse
@@ -291,13 +291,8 @@ impl WorkerRegistry {
                             rec.node.heartbeat_age_s = 0;
                             if req.available_ram_mb.is_finite() && req.available_ram_mb > 0.0 {
                                 let total = rec.node.total_ram_mb.max(1.0);
-                                let min_avail = req
-                                    .safe_cap_mb
-                                    .filter(|v| v.is_finite())
-                                    .unwrap_or(1.0)
-                                    .clamp(1.0, total);
                                 rec.node.available_ram_mb =
-                                    req.available_ram_mb.clamp(min_avail, total);
+                                    req.available_ram_mb.clamp(1.0, total);
                             }
                             if let Some(vram_free) = req.vram_free_mb {
                                 rec.node.vram_free_mb = vram_free;
@@ -412,7 +407,7 @@ impl WorkerRegistry {
                 } else {
                     reported_safe
                 };
-                reported_avail.min(total).max(reported_safe).max(1.0)
+                reported_avail.min(total).max(1.0)
             },
             vram_total_mb: req.vram_total_mb.unwrap_or(0.0),
             vram_free_mb: req.vram_free_mb.unwrap_or(0.0),

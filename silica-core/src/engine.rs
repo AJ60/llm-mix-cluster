@@ -213,7 +213,10 @@ impl EngineSupervisor {
                     guard.push('\n');
                 }
                 if guard.len() > 16384 {
-                    let start = guard.len() - 16384;
+                    let mut start = guard.len() - 16384;
+                    while start < guard.len() && !guard.is_char_boundary(start) {
+                        start += 1;
+                    }
                     let remainder = guard.split_off(start);
                     *guard = remainder;
                 }

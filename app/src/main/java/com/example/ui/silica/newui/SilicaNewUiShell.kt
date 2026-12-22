@@ -52,13 +52,11 @@ import com.example.ui.silica.rememberEngineNotificationGate
 internal enum class NewUiTab { HOME, NODES, CHAT, LOGS, SETTINGS }
 
 /**
- * Phase 5 connection-driven shell. Rendered by [com.example.ui.silica.SilicaAppScreen]
- * when `useNewUi` is active; the legacy tab UI remains the shipped default until the
- * Phase 6 flag flip.
+ * Connection-driven shell (shipped default). Rendered by [com.example.ui.silica.SilicaAppScreen]
+ * when `useNewUi` is active; `-PsilicaNewUi=false` restores the legacy tab UI.
  *
- * Nodes/Chat are rebuilt screens (Phase 5b-2/5b-3); Settings is the 5b-4 screen with
- * a debug-only new-UI override. All shell actions route through the coordinator-backed
- * service actions from Phases 2-3.
+ * Includes Home, Nodes, Chat, Logs, and Settings (with a debug-only new-UI override).
+ * All shell actions route through the coordinator-backed service actions.
  */
 @Composable
 fun SilicaNewUiShell(viewModel: SilicaViewModel) {
