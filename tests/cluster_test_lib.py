@@ -624,6 +624,18 @@ def query_adb_device_busy_ports(
     return parse_proc_net_tcp_busy_ports(tcp_res.stdout, app_uid=app_uid)
 
 
+def _host_triple_bindable(triple: tuple[int, int, int]) -> bool:
+    for p in triple:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
 def pick_free_adb_port(
     adb_bin: str,
     serial: str,
@@ -635,6 +647,8 @@ def pick_free_adb_port(
     for candidate in range(base_port, base_port + 81):
         triple = (candidate, candidate + 1000, candidate + 2000)
         if any(p in used_ports or p in busy for p in triple):
+            continue
+        if not _host_triple_bindable(triple):
             continue
         used_ports.update(triple)
         return candidate

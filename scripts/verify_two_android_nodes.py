@@ -341,7 +341,14 @@ def verify_ggml_rpc_list_devices(
             f"llama-server --rpc {endpoints} --list-devices enumerated {len(rpc_lines)}/{len(rpc_ports)} RPC devices:\n{combined.strip()}"
         )
     caps = [
-        float(w.get("safeCapMb") or w.get("safe_cap_mb") or 0.0)
+        float(
+            w.get("safeCapMb")
+            or w.get("safe_cap_mb")
+            or w.get("reportedSafeCapMb")
+            or w.get("reported_safe_cap_mb")
+            or w.get("safeRamMb")
+            or 0.0
+        )
         for w in workers
     ]
     for idx, line in enumerate(rpc_lines[: len(rpc_ports)]):
@@ -438,8 +445,13 @@ def run_fault_tests(
         raise RuntimeError("fault-test 2 failed: unreachable probe mutated verifiedWorkers")
     print(f"  [PASS] 2/5 Stale unreachable worker rejected (HTTP {stale_status})")
 
-    # 3. ADB port reassignment recovery on device 0
-    reassigned_port = port_base + 10
+    # 3. ADB port reassignment recovery on device 0 (skip OS-reserved/excluded ports)
+    reserved_ports: set[int] = set()
+    for p in list(assigned_ports or []) + [port_base]:
+        reserved_ports.update((p, p + 1000, p + 2000))
+    reassigned_port = pick_free_adb_port(
+        ADB_BIN, serials[0], port_base + 10, reserved_ports
+    )
     adb(serials[0], "forward", "--remove", f"tcp:{port_base}", check=False)
     adb(serials[0], "forward", "--remove", f"tcp:{port_base + 2000}", check=False)
     if native_rpc:

@@ -245,24 +245,37 @@ pub fn resolve_llama_server_binary(
     exe_name.to_string()
 }
 
-/// Checks if a llama-server binary has CUDA support by running `--version` and looking for CUDA indicators.
+/// Checks if a llama-server binary has CUDA support.
+///
+/// Modern `GGML_BACKEND_DL=ON` builds (e.g., Unsloth / recent llama.cpp) do not
+/// print `cuda` in `--version`; check sibling `ggml-cuda` backend libs and fall
+/// back to `--list-devices` as well.
 pub fn binary_has_cuda_support(binary: &str) -> bool {
-    let out = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok();
-    match out {
-        Some(o) => {
+    if let Some(parent) = std::path::Path::new(binary).parent() {
+        for lib in ["ggml-cuda.dll", "libggml-cuda.so", "libggml-cuda.dylib"] {
+            if parent.join(lib).is_file() {
+                return true;
+            }
+        }
+    }
+    for flag in ["--version", "--list-devices"] {
+        let out = Command::new(binary)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .ok();
+        if let Some(o) = out {
             let stdout = String::from_utf8_lossy(&o.stdout);
             let stderr = String::from_utf8_lossy(&o.stderr);
             let combined = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
-            combined.contains("cuda") || combined.contains("cuBLAS") || combined.contains("cublas")
+            if combined.contains("cuda") || combined.contains("cublas") {
+                return true;
+            }
         }
-        None => false,
     }
+    false
 }
 
 #[cfg(target_os = "windows")]
