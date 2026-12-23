@@ -23,6 +23,10 @@ pub const WORKER_TTL_SECS: u64 = 75;
 pub const WORKER_RECONNECTING_SECS: u64 = 25;
 pub const BANDWIDTH_PROBE_INTERVAL_SECS: u64 = 300;
 
+/// Master advertises protocol version 11 via beacon and probes v11 only.
+/// Workers registering with an incompatible protocol version are rejected.
+pub const SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = 11;
+
 /// True for loopback, RFC1918 private, CGNAT (100.64/10), and link-local
 /// addresses that the master is willing to probe during worker registration.
 pub fn is_probe_safe_worker_ip(ip: IpAddr) -> bool {
@@ -166,6 +170,12 @@ pub struct WorkerRegisterRequest {
     pub worker_vm_swap_mb: Option<f64>,
     #[serde(alias = "recentLmkKill", default)]
     pub recent_lmk_kill: Option<bool>,
+    /// Worker's RPC handshake protocol version. Master advertises v11 via beacon
+    /// and probes v11 only; workers must declare a compatible version. Missing
+    /// (old clients) is accepted for backward compatibility but should be phased
+    /// out once all fleet phones run the v11-enabled build.
+    #[serde(alias = "protocolVersion", default)]
+    pub protocol_version: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +205,15 @@ impl WorkerRegistry {
         &self,
         req: WorkerRegisterRequest,
     ) -> Result<LiveNodeInput, String> {
+        // Fail fast on unsupported protocol versions before any probe work.
+        if let Some(ver) = req.protocol_version {
+            if ver != SUPPORTED_WORKER_PROTOCOL_VERSION {
+                return Err(format!(
+                    "Unsupported worker protocol version {}; master supports v{}",
+                    ver, SUPPORTED_WORKER_PROTOCOL_VERSION
+                ));
+            }
+        }
         let port = req.rpc_port.unwrap_or(50052);
         let ip: IpAddr = req
             .ip
@@ -1627,5 +1646,41 @@ mod tests {
         used.insert(52055);
         let picked = pick_free_adb_triple(50055, &used, &busy, &std::collections::HashSet::new());
         assert_eq!(picked, 50058);
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_worker_protocol_version() {
+        let registry = WorkerRegistry::new("secret".to_string());
+
+        // v10 is too old; master speaks v11 only.
+        let mut old_req = browser_request("old-worker", 50055);
+        old_req.protocol_version = Some(10);
+        let err = registry.register_and_verify(old_req).await.unwrap_err();
+        assert!(err.contains("Unsupported worker protocol version 10"));
+
+        // v12 is too new; master does not support it yet.
+        let mut new_req = browser_request("new-worker", 50056);
+        new_req.protocol_version = Some(12);
+        let err = registry.register_and_verify(new_req).await.unwrap_err();
+        assert!(err.contains("Unsupported worker protocol version 12"));
+    }
+
+    #[tokio::test]
+    async fn accepts_supported_worker_protocol_version() {
+        let registry = WorkerRegistry::new("secret".to_string());
+
+        let mut v11_req = browser_request("v11-worker", 50055);
+        v11_req.protocol_version = Some(11);
+        assert!(registry.register_and_verify(v11_req).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn accepts_missing_protocol_version_for_backward_compat() {
+        let registry = WorkerRegistry::new("secret".to_string());
+
+        // Old clients that do not declare a protocol version are still accepted.
+        let mut no_ver = browser_request("legacy-worker", 50055);
+        no_ver.protocol_version = None;
+        assert!(registry.register_and_verify(no_ver).await.is_ok());
     }
 }

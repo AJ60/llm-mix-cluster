@@ -143,6 +143,11 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 - 162/162 Rust tests, 159/159 TS tests, fmt/clippy clean.
 ### P1-3: O3 — `DeviceRecord` schema version + migration path
 ### P1-4: O4 — worker min/max supported protocol-version enforcement on register
+
+**Status.** DONE.
+- `silica-core/src/discovery.rs`: added `SUPPORTED_WORKER_PROTOCOL_VERSION = 11` constant; added `protocol_version: Option<u32>` field to `WorkerRegisterRequest`; `register_and_verify` rejects workers with protocol versions != 11 (missing/None accepted for backward compat).
+- Tests: `rejects_unsupported_worker_protocol_version` (v10 and v12 rejected), `accepts_supported_worker_protocol_version` (v11 accepted), `accepts_missing_protocol_version_for_backward_compat` (None accepted).
+- 165/165 Rust tests, fmt/clippy clean; release build green; TS 159/159 pass.
 ### P1-5: A1 — `RpcService.kt` decomposition round 2 (intent parsing, control auth, notify blob)
 ### P1-6: T3 — fuzz targets for handshake decode + GGUF header
 
