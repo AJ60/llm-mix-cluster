@@ -117,6 +117,31 @@ impl Default for DeviceFile {
     }
 }
 
+/// Schema v1 of the device registry used a `Vec<DeviceRecord>` instead of a
+/// `HashMap<String, DeviceRecord>`. Kept for migration of existing
+/// `devices.json` files written before the v2 format change.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceFileV1 {
+    #[serde(default)]
+    schema_version: u32,
+    devices: Vec<DeviceRecord>,
+}
+
+/// Migrates a schema v1 `DeviceFile` (Vec-based) to the current schema
+/// (HashMap-based) by keying each record by its token hash.
+fn migrate_v1_to_v2(v1: DeviceFileV1) -> DeviceFile {
+    let devices = v1
+        .devices
+        .into_iter()
+        .map(|rec| (rec.token_hash.clone(), rec))
+        .collect();
+    DeviceFile {
+        schema_version: DEVICE_SCHEMA_VERSION,
+        devices,
+    }
+}
+
 /// Default persistence path: sibling `devices.json` next to `settings.json`
 /// (override with `SILICA_DEVICES_PATH`).
 pub fn devices_path() -> PathBuf {
@@ -237,32 +262,47 @@ impl DeviceTokenStore {
 
     /// Loads hashed device records from disk. A corrupt file or a file written
     /// by a newer schema version is logged and treated as empty (tokens can be
-    /// re-issued through pairing).
+    /// re-issued through pairing). Schema v1 (`Vec<DeviceRecord>`) files are
+    /// migrated to the current v2 format (`HashMap<String, DeviceRecord>`).
     pub fn load_or_default(path: PathBuf) -> Self {
         let data = match fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<DeviceFile>(&raw) {
-                Ok(file) => {
-                    if file.schema_version > DEVICE_SCHEMA_VERSION {
-                        tracing::warn!(
-                            "Device token registry {} is from a newer schema ({} > {}); starting with an empty registry",
-                            path.display(),
-                            file.schema_version,
-                            DEVICE_SCHEMA_VERSION
-                        );
-                        DeviceFile::default()
-                    } else {
-                        file
+            Ok(raw) => {
+                // First try the current schema (v2 HashMap-based format).
+                match serde_json::from_str::<DeviceFile>(&raw) {
+                    Ok(file) => {
+                        eprintln!("DEBUG DeviceFile OK, devices={}", file.devices.len());
+                        if file.schema_version > DEVICE_SCHEMA_VERSION {
+                            tracing::warn!(
+                                "Device token registry {} is from a newer schema ({} > {}); starting with an empty registry",
+                                path.display(),
+                                file.schema_version,
+                                DEVICE_SCHEMA_VERSION
+                            );
+                            DeviceFile::default()
+                        } else {
+                            file
+                        }
                     }
+                    Err(_) => match serde_json::from_str::<DeviceFileV1>(&raw) {
+                        Ok(v1) => {
+                            tracing::info!(
+                                "Migrating device token registry {} from schema v1 to v2",
+                                path.display()
+                            );
+                            migrate_v1_to_v2(v1)
+                        }
+                        Err(err) => {
+                            eprintln!("DEBUG V1 failed: {}", err);
+                            tracing::warn!(
+                                "Failed to parse device token registry {}: {}; starting with an empty registry",
+                                path.display(),
+                                err
+                            );
+                            DeviceFile::default()
+                        }
+                    },
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        "Failed to parse device token registry {}: {}; starting with an empty registry",
-                        path.display(),
-                        err
-                    );
-                    DeviceFile::default()
-                }
-            },
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => DeviceFile::default(),
             Err(err) => {
                 tracing::warn!(
@@ -765,5 +805,59 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_vec_format_to_v2_hashmap() {
+        use serde_json::json;
+
+        // Build a v1-format file: { "schema_version": 1, "devices": [ {...} ] }
+        let token = generate_token(DEVICE_TOKEN_PREFIX).expect("generate token");
+        let token_hash = token_fingerprint(&token);
+        let v1_devices = json!({
+            "schema_version": 1,
+            "devices": [
+                {
+                    "deviceId": "dev-migrated",
+                    "label": "Migrated Device",
+                    "scope": "device",
+                    "tokenHash": token_hash,
+                    "createdAtS": 1000,
+                    "lastUsedAtS": 1000,
+                    "revoked": false
+                }
+            ]
+        });
+        let path = temp_registry_path("migrate-v1");
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let raw = serde_json::to_string(&v1_devices).unwrap();
+        fs::write(&path, &raw).expect("write v1 file");
+
+        let store = DeviceTokenStore::load_or_default(path.clone());
+
+        // The migrated record should be verifiable by its token hash.
+        let verified = store.verify(&token).await.expect("migrated token verifies");
+        assert_eq!(verified.device_id, "dev-migrated");
+        assert_eq!(verified.label, "Migrated Device");
+        // Schema version tracked at DeviceFile level, not per-record
+
+        // The record should be keyed by its token hash in the HashMap.
+        assert_eq!(store.list().await.len(), 1);
+
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn issued_records_have_device_id() {
+        let store = DeviceTokenStore::in_memory();
+        let issued = store
+            .issue("schema-test", DEVICE_SCOPE, None)
+            .await
+            .expect("issue");
+        assert!(issued.record.device_id.starts_with("dev_"));
     }
 }

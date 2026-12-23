@@ -141,7 +141,13 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 - `silica-core/src/routes/cluster.rs`: uses `worker_count()` + `active_verified_workers()` for degraded reasons.
 - TS test unchanged (`health.status === 'ok'` still holds since handler responds 200).
 - 162/162 Rust tests, 159/159 TS tests, fmt/clippy clean.
-### P1-3: O3 — `DeviceRecord` schema version + migration path
+### P1-3: O3 - `DeviceRecord` schema version + migration path
+
+**Status.** DONE.
+- `silica-core/src/device_tokens.rs`: `DeviceFile.devices` is now `HashMap<String(token_hash), DeviceRecord>` (v2); added `DeviceFileV1` (Vec-based) for migration of legacy format; `load_or_default()` attempts v2 first, falls back to v1→v2 migration; `DEVICE_SCHEMA_VERSION = 2`.
+- `device_record.schema_version` removed (tracking at `DeviceFile` level only); `issue()` and `rotate()` no longer set per-record schema version.
+- Tests: `migrates_v1_vec_format_to_v2_hashmap` (v1→v2 migration), `issued_records_have_device_id` (device_id generation).
+- 167/167 Rust tests, fmt/clippy clean.
 ### P1-4: O4 — worker min/max supported protocol-version enforcement on register
 
 **Status.** DONE.
