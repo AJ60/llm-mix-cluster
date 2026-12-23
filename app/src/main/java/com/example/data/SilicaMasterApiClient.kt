@@ -62,7 +62,17 @@ data class RemoteClusterNodeInfo(
     val bandwidthMeasured: Boolean = false,
     val connectionStatus: String? = null,
     val nativeRpcReady: Boolean? = null,
-    val heartbeatAgeS: Long = 0L
+    val heartbeatAgeS: Long = 0L,
+    val cpuUsagePct: Double? = null,
+    val gpuUsagePct: Double? = null,
+    val tempC: Double? = null,
+    val totalRamMb: Long = 0L,
+    val availableRamMb: Long = 0L,
+    val safeRamMb: Long = 0L,
+    val safeVramMb: Long = 0L,
+    val vramTotalMb: Long = 0L,
+    val vramFreeMb: Long = 0L,
+    val thermalStatus: String = ""
 )
 
 data class RemoteWorkerLinkInfo(
@@ -360,13 +370,23 @@ object SilicaMasterApiClient {
                         estimatedTokPerSec = n.optDouble("estimatedTokPerSec", 0.0).toFloat(),
                         isMaster = isMasterNode,
                         linkType = n.optString("linkType").ifBlank { link?.linkType.orEmpty() },
-                        rttMs = link?.rttMs ?: n.optDouble("rttMs", 0.0),
-                        pktLossPct = link?.pktLossPct ?: n.optDouble("pktLossPct", 0.0),
-                        bandwidthMbps = link?.bandwidthMbps ?: n.optDouble("bandwidthMbps", 0.0),
-                        bandwidthMeasured = link?.bandwidthMeasured ?: false,
+                        rttMs = link?.rttMs?.takeIf { it > 0.0 } ?: n.optDouble("rttMs", 0.0),
+                        pktLossPct = link?.pktLossPct?.takeIf { it > 0.0 } ?: n.optDouble("pktLossPct", 0.0),
+                        bandwidthMbps = link?.bandwidthMbps?.takeIf { it > 0.0 } ?: n.optDouble("bandwidthMbps", 0.0),
+                        bandwidthMeasured = link?.bandwidthMeasured == true || n.optBoolean("bandwidthMeasured", false),
                         connectionStatus = link?.connectionStatus,
                         nativeRpcReady = link?.nativeRpcReady ?: n.optBoolean("rpcNativeReady").takeIf { n.has("rpcNativeReady") },
-                        heartbeatAgeS = link?.heartbeatAgeS ?: n.optLong("heartbeatAgeS", 0L)
+                        heartbeatAgeS = link?.heartbeatAgeS?.takeIf { it > 0L } ?: n.optLong("heartbeatAgeS", 0L),
+                        cpuUsagePct = n.optDouble("cpuUsagePct").takeIf { n.has("cpuUsagePct") && it.isFinite() },
+                        gpuUsagePct = n.optDouble("gpuUsagePct").takeIf { n.has("gpuUsagePct") && it.isFinite() },
+                        tempC = n.optDouble("tempC").takeIf { n.has("tempC") && it.isFinite() && it > 0.0 },
+                        totalRamMb = n.optLong("totalRamMb", 0L),
+                        availableRamMb = n.optLong("availableRamMb", 0L),
+                        safeRamMb = n.optLong("safeRamMb", 0L),
+                        safeVramMb = n.optLong("safeVramMb", 0L),
+                        vramTotalMb = n.optLong("vramTotalMb", 0L),
+                        vramFreeMb = n.optLong("vramFreeMb", 0L),
+                        thermalStatus = n.optString("thermalStatus", "")
                     )
                 )
             }

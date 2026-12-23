@@ -754,7 +754,7 @@ pub async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRe
                 },
                 "estimatedHandoffMs": round2(n.estimated_handoff_ms),
                 "tcpNodelayActive": true,
-                "keepAliveIntervalSec": 15,
+                "keepAliveIntervalSec": 300,
                 "linkGrade": link_grade,
                 "recommendation": recommendation,
             })
@@ -771,7 +771,7 @@ pub async fn network_audit_handler(State(state): State<AppState>) -> impl IntoRe
         "Latency-monotonic ring ordering routes activations Master -> Thunderbolt/Ethernet -> USB-C 3.2 -> 5 GHz -> 2.4 GHz Rescue -> Master."
     ));
     recommendations.push(serde_json::json!(
-        "All worker sockets enforce TCP_NODELAY and 15s keep-alive probes with 256 KB BWPR throughput verification."
+        "RPC sockets enforce TCP_NODELAY with 300s 256 KB BWPR throughput verification."
     ));
     Json(serde_json::json!({
         "hostIp": "127.0.0.1",

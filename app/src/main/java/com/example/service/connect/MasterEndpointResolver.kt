@@ -109,7 +109,17 @@ class MasterEndpointResolver(
                     normalizedHostPort.removeSuffix(":8080") + ":3000"
                 normalizedHostPort.endsWith(":3000") ->
                     normalizedHostPort.removeSuffix(":3000") + ":8080"
-                else -> "$normalizedHostPort:3000"
+                else -> {
+                    val hostOnly = if (normalizedHostPort.startsWith("[")) {
+                        val closeIdx = normalizedHostPort.indexOf(']')
+                        if (closeIdx > 0) normalizedHostPort.substring(0, closeIdx + 1) else normalizedHostPort
+                    } else if (normalizedHostPort.count { it == ':' } == 1) {
+                        normalizedHostPort.substringBeforeLast(':')
+                    } else {
+                        normalizedHostPort
+                    }
+                    "$hostOnly:3000"
+                }
             }
             return listOf(primary, "http://$alternateHostPort").distinct()
         }

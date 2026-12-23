@@ -7,7 +7,7 @@
 
 use super::HostHardwareSnapshot;
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn read_proc_meminfo() -> (f64, f64) {
@@ -71,7 +71,7 @@ fn detect_big_core_count(total_cores: u32) -> u32 {
         }
     }
     if freqs.is_empty() {
-        return (total_cores / 2).max(2).min(total_cores);
+        return (total_cores / 2).max(1).min(total_cores.max(1));
     }
     let max_freq = *freqs.iter().max().unwrap_or(&0);
     let threshold = (max_freq as f64 * 0.85) as u64;
@@ -85,8 +85,12 @@ fn probe_nvidia_gpu() -> Option<(String, f64, f64, f64, f64)> {
             "--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu",
             "--format=csv,noheader,nounits",
         ])
-        .output()
-        .ok()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)))?;
     if !out.status.success() {
         return None;
     }
@@ -244,9 +248,16 @@ pub fn probe_linux_hardware() -> HostHardwareSnapshot {
     let cpu_usage_pct = query_linux_cpu_usage_pct();
     let (storage_total_mb, storage_free_mb) = query_linux_storage_mb();
     let hostname = fs::read_to_string("/etc/hostname")
-        .unwrap_or_else(|_| "linux-node".to_string())
-        .trim()
-        .to_string();
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "linux-node".to_string());
 
     let local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
     let first_dev_name = local_gpus.first().map(|d| d.name.as_str());

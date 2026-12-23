@@ -345,10 +345,10 @@ pub fn analyze(
                 } else if critical {
                     25
                 } else if over_hot {
-                    35
+                    30
                 } else {
                     match thermal_policy {
-                        "cooldown" => 40,
+                        "cooldown" => 30,
                         "balanced" => 35,
                         _ => crate::memory_policy::SAFE_RAM_PERCENT_DEFAULT,
                     }

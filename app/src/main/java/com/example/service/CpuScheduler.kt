@@ -5,7 +5,7 @@ object CpuScheduler {
 
     /**
      * Classify which core indices are "big" cores given their max frequencies.
-     * A core is big when its max freq >= 80% of the peak. When frequencies are
+     * A core is big when its max freq >= 85.5% of the peak. When frequencies are
      * missing or uniform (single distinct value), all cores are treated as big
      * (safe uniform fallback).
      */

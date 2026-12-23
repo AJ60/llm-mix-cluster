@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -84,7 +85,7 @@ fun SilicaChatScreen(
     val listState = rememberLazyListState()
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
             val encoded = encodeImageUriToDataUrl(context, uri)
@@ -95,8 +96,8 @@ fun SilicaChatScreen(
         }
     }
 
-    // Keep the newest message visible while streaming.
-    LaunchedEffect(messages.size, isStreaming) {
+    // Keep the newest message and growing streaming tail visible.
+    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length, isStreaming) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
     }
 
@@ -163,7 +164,11 @@ fun SilicaChatScreen(
             onPromptTextChange = { promptText = it },
             attachedImageDataUrl = attachedImageDataUrl,
             attachedImageName = attachedImageName,
-            onAttachImage = { imagePickerLauncher.launch("image/*") },
+            onAttachImage = {
+                imagePickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
             onClearAttachment = {
                 attachedImageDataUrl = null
                 attachedImageName = null
@@ -348,18 +353,17 @@ private fun MessageBubble(message: ChatMessageEntity) {
                 IconButton(
                     onClick = {
                         val clipboard =
-                            context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         clipboard?.setPrimaryClip(
-                            android.content.ClipData.newPlainText("cluster-reply", answer.ifBlank { message.content })
+                            ClipData.newPlainText("cluster-reply", answer.ifBlank { message.content })
                         )
-                    },
-                    modifier = Modifier.size(18.dp)
+                    }
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.ContentCopy,
                         contentDescription = "Copy",
                         tint = cs.onSurfaceVariant,
-                        modifier = Modifier.size(13.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
@@ -410,12 +414,12 @@ private fun ChatComposer(
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = onClearAttachment, modifier = Modifier.size(22.dp)) {
+                    IconButton(onClick = onClearAttachment) {
                         Icon(
                             imageVector = Icons.Outlined.Close,
                             contentDescription = "Remove attachment",
                             tint = cs.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }

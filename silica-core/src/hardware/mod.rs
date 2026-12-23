@@ -147,7 +147,19 @@ pub fn parse_llama_list_devices(output: &str, host_total_ram_mb: f64) -> Vec<Loc
 /// hardware probe forever, and with it every request that builds a cluster snapshot.
 const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn wait_with_timeout(
+/// Hides console windows when spawning helper subprocesses on Windows
+/// (prevents flashing black terminals under Tauri / headless master runs).
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn apply_no_window(_cmd: &mut Command) {}
+
+pub(crate) fn wait_with_timeout(
     mut child: std::process::Child,
     timeout: Duration,
 ) -> Option<std::process::Output> {
@@ -259,13 +271,16 @@ pub fn binary_has_cuda_support(binary: &str) -> bool {
         }
     }
     for flag in ["--version", "--list-devices"] {
-        let out = Command::new(binary)
-            .arg(flag)
+        let mut cmd = Command::new(binary);
+        cmd.arg(flag)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .ok();
+            .stderr(Stdio::piped());
+        apply_no_window(&mut cmd);
+        let out = cmd
+            .spawn()
+            .ok()
+            .and_then(|child| wait_with_timeout(child, LIST_DEVICES_TIMEOUT));
         if let Some(o) = out {
             let stdout = String::from_utf8_lossy(&o.stdout);
             let stderr = String::from_utf8_lossy(&o.stderr);
@@ -330,11 +345,13 @@ pub fn probe_llama_local_devices(
             }
         }
     }
-    let output = Command::new(&bin)
-        .arg("--list-devices")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--list-devices")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+    let output = cmd
         .spawn()
         .ok()
         .and_then(|child| wait_with_timeout(child, LIST_DEVICES_TIMEOUT));

@@ -99,6 +99,18 @@ class MasterEndpointResolverTest {
     }
 
     @Test
+    fun `custom port falls back to 3000 without double port`() {
+        assertEquals(
+            listOf("http://192.168.1.50:4000", "http://192.168.1.50:3000"),
+            MasterEndpointResolver.candidateBaseUrls("192.168.1.50:4000"),
+        )
+        assertEquals(
+            listOf("http://[::1]:4000", "http://[::1]:3000"),
+            MasterEndpointResolver.candidateBaseUrls("[::1]:4000"),
+        )
+    }
+
+    @Test
     fun `auth rejection stops fallback probing and is surfaced`() = runBlocking {
         val probe = RecordingProbe { _, _ ->
             EndpointProbe(reachable = false, httpStatus = 401, bearerTokenRejected = true)

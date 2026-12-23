@@ -5,7 +5,7 @@
 use super::HostHardwareSnapshot;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::AsRawHandle;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -86,13 +86,19 @@ fn query_windows_ram_mb() -> (f64, f64) {
 }
 
 fn probe_nvidia_gpu() -> Option<(String, f64, f64, f64, f64)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    super::apply_no_window(&mut cmd);
+    let out = cmd
+        .spawn()
+        .ok()
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)))?;
     if !out.status.success() {
         return None;
     }
@@ -145,8 +151,20 @@ fn query_windows_cpu_usage_pct() -> f64 {
 }
 
 fn query_windows_storage_mb() -> (f64, f64) {
-    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    let root = format!("{}\\", drive.trim_end_matches('\\'));
+    let root = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| {
+            let s = cwd.to_string_lossy().into_owned();
+            if s.len() >= 2 && s.as_bytes()[1] == b':' {
+                Some(format!("{}\\", &s[..2]))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+            format!("{}\\", drive.trim_end_matches('\\'))
+        });
     let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let mut free_available = 0u64;
@@ -174,18 +192,23 @@ fn query_windows_cpu_temp_c() -> f64 {
             return guard.1;
         }
     }
-    let output = Command::new("powershell")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    let mut cmd = Command::new("powershell");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             "(Get-CimInstance -Namespace root/cimv2 -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Select-Object -First 1).HighPrecisionTemperature",
-        ])
-        .output();
+        ]);
+    super::apply_no_window(&mut cmd);
+    let output = cmd
+        .spawn()
+        .ok()
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)));
     let temp_c = match output {
-        Ok(out) if out.status.success() => {
+        Some(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
             text.trim()
                 .parse::<f64>()
@@ -246,7 +269,7 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
             Vec::new()
         },
         cpu_cores,
-        big_cores: (cpu_cores / 2).max(2),
+        big_cores: (cpu_cores / 2).max(1).min(cpu_cores.max(1)),
         cpu_temp_c,
         gpu_temp_c,
         cpu_usage_pct,

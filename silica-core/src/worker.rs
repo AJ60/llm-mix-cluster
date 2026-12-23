@@ -130,6 +130,30 @@ impl Drop for WorkerReplicaProcess {
     }
 }
 
+#[derive(Clone, Default)]
+struct ChildJobGuard {
+    #[cfg(target_os = "windows")]
+    inner: Option<Arc<crate::hardware::windows::WindowsJobGuard>>,
+}
+
+impl ChildJobGuard {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            inner: crate::hardware::windows::WindowsJobGuard::new()
+                .ok()
+                .map(Arc::new),
+        }
+    }
+
+    fn assign(&self, _child: &Child) {
+        #[cfg(target_os = "windows")]
+        if let Some(ref job) = self.inner {
+            let _ = job.assign_child(_child);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct WorkerControlState {
     node_id: String,
@@ -143,6 +167,7 @@ struct WorkerControlState {
     native_rpc_ready: Arc<AtomicBool>,
     load_state: Arc<RwLock<WorkerLoadState>>,
     replica_child: Arc<tokio::sync::Mutex<Option<WorkerReplicaProcess>>>,
+    job_guard: ChildJobGuard,
     http_client: reqwest::Client,
     api_token: Option<String>,
 }
@@ -154,6 +179,55 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{}]:{}", trimmed, port)
+    } else {
+        format!("{}:{}", trimmed, port)
+    }
+}
+
+fn parse_master_addr(raw: &str) -> (String, u16) {
+    let without_scheme = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .unwrap_or_else(|| raw.trim());
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((ip, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(3000);
+            let host = if ip.trim().is_empty() {
+                "127.0.0.1"
+            } else {
+                ip.trim()
+            };
+            return (host.to_string(), port);
+        }
+    }
+    if authority.matches(':').count() > 1 {
+        return (authority.to_string(), 3000);
+    }
+    let mut parts = authority.splitn(2, ':');
+    let ip = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let port = parts
+        .next()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(3000);
+    (ip, port)
+}
+
 fn normalize_rpc_probe_addr(bind_host: &str, rpc_port: u16) -> String {
     let trimmed = bind_host.trim();
     let host = if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]"
@@ -162,11 +236,7 @@ fn normalize_rpc_probe_addr(bind_host: &str, rpc_port: u16) -> String {
     } else {
         trimmed
     };
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]:{}", host, rpc_port)
-    } else {
-        format!("{}:{}", host, rpc_port)
-    }
+    format_host_port(host, rpc_port)
 }
 
 fn probe_local_rpc_socket(addr: &str) -> bool {
@@ -728,7 +798,10 @@ async fn resolve_replica_model_file(
 
     if let Some(ref local_path_str) = req.local_model_path {
         let local_path = std::path::PathBuf::from(local_path_str.trim());
-        if !local_path_str.contains("..") && local_path.is_file() {
+        let has_parent_dir = local_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !has_parent_dir && local_path.is_file() {
             if let Some(ref want_sha) = expected_sha {
                 let p_clone = local_path.clone();
                 if let Ok(Ok(got)) =
@@ -1063,8 +1136,12 @@ async fn worker_replica_load_handler(
     cmd.args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    crate::hardware::apply_no_window(&mut cmd);
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => {
+            state.job_guard.assign(&c);
+            c
+        }
         Err(e) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1161,7 +1238,10 @@ async fn worker_replica_load_handler(
         );
     }
 
-    let advertised_url = format!("http://{}:{}", state.advertise_ip, replica_port);
+    let advertised_url = format!(
+        "http://{}",
+        format_host_port(&state.advertise_ip, replica_port)
+    );
     {
         let mut guard = state.replica_child.lock().await;
         *guard = Some(WorkerReplicaProcess {
@@ -1256,34 +1336,104 @@ fn build_worker_control_router(state: WorkerControlState) -> Router {
 }
 
 fn local_ip_for_master(master_ip: &str) -> String {
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect(format!("{}:9", master_ip)).is_ok() {
+    let bare = master_ip.trim().trim_matches(|c| c == '[' || c == ']');
+    let is_v6 = bare.contains(':');
+    let (bind_addr, target_addr) = if is_v6 {
+        ("[::]:0", format!("[{}]:9", bare))
+    } else {
+        ("0.0.0.0:0", format!("{}:9", bare))
+    };
+    if let Ok(socket) = UdpSocket::bind(bind_addr) {
+        if socket.connect(&target_addr).is_ok() {
             if let Ok(addr) = socket.local_addr() {
-                let ip = addr.ip().to_string();
-                if !ip.starts_with("127.") {
-                    return ip;
+                if !addr.ip().is_loopback() {
+                    return addr.ip().to_string();
                 }
             }
         }
     }
-    "127.0.0.1".to_string()
+    if is_v6 {
+        "::1".to_string()
+    } else {
+        "127.0.0.1".to_string()
+    }
 }
 
-fn spawn_rpc(opts: &WorkerCliOptions, big_cores: u32, safe_cap_mb: u64) -> Option<Child> {
-    Command::new(&opts.rpc_binary)
-        .args([
-            "-H",
-            &opts.bind_host,
-            "-p",
-            &opts.rpc_port.to_string(),
-            "-t",
-            &big_cores.to_string(),
-            "-m",
-            &safe_cap_mb.to_string(),
-            "-c",
-        ])
-        .spawn()
-        .ok()
+fn resolve_rpc_binary(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && trimmed != "rpc-server" && trimmed != "rpc-server.exe" {
+        return trimmed.to_string();
+    }
+    if let Ok(env_bin) = std::env::var("SILICA_RPC_BINARY") {
+        let env_trimmed = env_bin.trim();
+        if !env_trimmed.is_empty() {
+            return env_trimmed.to_string();
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "rpc-server.exe"
+    } else {
+        "rpc-server"
+    };
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut unix_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                unix_candidates.push(
+                    std::path::PathBuf::from(home)
+                        .join(".clusterlab")
+                        .join("bin")
+                        .join(exe_name),
+                );
+            }
+        }
+        unix_candidates.extend([
+            std::path::PathBuf::from("/opt/homebrew/bin").join(exe_name),
+            std::path::PathBuf::from("/usr/local/bin").join(exe_name),
+            std::path::PathBuf::from("/usr/bin").join(exe_name),
+        ]);
+        for candidate in unix_candidates {
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    exe_name.to_string()
+}
+
+fn spawn_rpc(
+    opts: &WorkerCliOptions,
+    big_cores: u32,
+    safe_cap_mb: u64,
+    job_guard: &ChildJobGuard,
+) -> Option<Child> {
+    let bin = resolve_rpc_binary(&opts.rpc_binary);
+    let bind_host = opts.bind_host.trim().trim_matches(|c| c == '[' || c == ']');
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "-H",
+        bind_host,
+        "-p",
+        &opts.rpc_port.to_string(),
+        "-t",
+        &big_cores.to_string(),
+        "-m",
+        &safe_cap_mb.to_string(),
+        "-c",
+    ]);
+    crate::hardware::apply_no_window(&mut cmd);
+    let child = cmd.spawn().ok()?;
+    job_guard.assign(&child);
+    Some(child)
 }
 
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
@@ -1324,13 +1474,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     );
 
     let (master_ip, master_port) = if let Some(ref override_addr) = opts.master_override {
-        let mut parts = override_addr.splitn(2, ':');
-        let ip = parts.next().unwrap_or("127.0.0.1").to_string();
-        let port = parts
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(3000);
-        (ip, port)
+        parse_master_addr(override_addr)
     } else if let Some((ip, port, _secret)) = discover_master_udp(1200) {
         tracing::info!("Discovered Silica Master at {}:{} via UDP :50050", ip, port);
         (ip, port)
@@ -1353,6 +1497,23 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         );
     }
 
+    let api_token = std::env::var("CLUSTER_API_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let bind_is_loopback = opts
+        .bind_host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or_else(|_| opts.bind_host.eq_ignore_ascii_case("localhost"));
+    if !bind_is_loopback && api_token.is_none() {
+        return Err(format!(
+            "Refusing to bind non-loopback worker control/RPC on {} without CLUSTER_API_TOKEN.",
+            opts.bind_host
+        ));
+    }
+
     let raw_cap = safe_ram_cap_mb_for_os(
         worker_os,
         hw.total_ram_mb,
@@ -1364,7 +1525,8 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     } else {
         raw_cap.max(256.0) as u64
     };
-    let mut rpc_child = spawn_rpc(&opts, hw.big_cores, safe_cap_mb);
+    let job_guard = ChildJobGuard::new();
+    let mut rpc_child = spawn_rpc(&opts, hw.big_cores, safe_cap_mb, &job_guard);
     let mut paused = false;
     let (mut measured_tflops, mut calibration_score) =
         crate::hardware::calibrate_cpu_compute_tflops(hw.big_cores);
@@ -1392,26 +1554,16 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
-    let master_base = format!("http://{}:{}", master_ip, master_port);
-    let api_token = std::env::var("CLUSTER_API_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty());
-    let bind_is_loopback = opts
-        .bind_host
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or_else(|_| opts.bind_host.eq_ignore_ascii_case("localhost"));
-    if !bind_is_loopback && api_token.is_none() {
-        return Err(format!(
-            "Refusing to bind non-loopback worker control/RPC on {} without CLUSTER_API_TOKEN.",
+    let master_base = format!("http://{}", format_host_port(&master_ip, master_port));
+    let advertise_ip =
+        if opts.bind_host == "0.0.0.0" || opts.bind_host == "::" || opts.bind_host == "[::]" {
+            local_ip_for_master(&master_ip)
+        } else {
             opts.bind_host
-        ));
-    }
-    let advertise_ip = if opts.bind_host == "0.0.0.0" {
-        local_ip_for_master(&master_ip)
-    } else {
-        opts.bind_host.clone()
-    };
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string()
+        };
 
     let control_port = std::env::var("SILICA_WORKER_CONTROL_PORT")
         .ok()
@@ -1450,6 +1602,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         native_rpc_ready: native_rpc_state.clone(),
         load_state: load_state.clone(),
         replica_child: replica_child.clone(),
+        job_guard: job_guard.clone(),
         http_client: replica_client,
         api_token: api_token.clone(),
     };
@@ -1541,7 +1694,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     apply_unload(&mut ls, false, Some("thermal_guard_paused"));
                 } else if paused && thermal_peak < 78.0 {
                     tracing::info!("Thermal guard cleared ({:.1}°C) — respawning rpc-server worker", thermal_peak);
-                    rpc_child = spawn_rpc(&opts, snap.big_cores, safe_cap_mb);
+                    rpc_child = spawn_rpc(&opts, snap.big_cores, safe_cap_mb, &job_guard);
                     paused = rpc_child.is_none();
                     native_rpc_state.store(rpc_child.is_some(), Ordering::Relaxed);
                 }
@@ -1579,7 +1732,15 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     os_type: os_tag.to_string(),
                     ip: advertise_ip.clone(),
                     rpc_port: Some(opts.rpc_port),
-                    link_type: if advertise_ip.starts_with("127.") { "USB-C Tunnel".to_string() } else { "Wi-Fi LAN".to_string() },
+                    link_type: if advertise_ip
+                        .parse::<std::net::IpAddr>()
+                        .map(|ip| ip.is_loopback())
+                        .unwrap_or_else(|_| advertise_ip.eq_ignore_ascii_case("localhost"))
+                    {
+                        "USB-C Tunnel".to_string()
+                    } else {
+                        "Wi-Fi LAN".to_string()
+                    },
                     total_ram_mb: snap.total_ram_mb,
                     available_ram_mb: snap.available_ram_mb,
                     vram_total_mb: Some(snap.vram_total_mb),
@@ -1884,6 +2045,7 @@ mod tests {
             native_rpc_ready: Arc::new(AtomicBool::new(true)),
             load_state: Arc::new(RwLock::new(WorkerLoadState::default())),
             replica_child: Arc::new(tokio::sync::Mutex::new(None)),
+            job_guard: ChildJobGuard::default(),
             http_client: reqwest::Client::new(),
             api_token: None,
         };
@@ -1909,5 +2071,22 @@ mod tests {
         assert_eq!(bytes.len(), total);
         assert_eq!(bytes, payload);
         let _ = tokio::fs::remove_file(&final_path).await;
+    }
+
+    #[test]
+    fn parse_master_addr_and_format_host_port_handle_ipv4_ipv6_and_scheme() {
+        assert_eq!(
+            parse_master_addr("192.168.1.10:3456"),
+            ("192.168.1.10".to_string(), 3456)
+        );
+        assert_eq!(
+            parse_master_addr("http://10.0.0.5:3000/api"),
+            ("10.0.0.5".to_string(), 3000)
+        );
+        assert_eq!(parse_master_addr("[::1]:3001"), ("::1".to_string(), 3001));
+        assert_eq!(parse_master_addr("::1"), ("::1".to_string(), 3000));
+        assert_eq!(format_host_port("::1", 3001), "[::1]:3001");
+        assert_eq!(format_host_port("[::1]", 3001), "[::1]:3001");
+        assert_eq!(format_host_port("127.0.0.1", 3000), "127.0.0.1:3000");
     }
 }

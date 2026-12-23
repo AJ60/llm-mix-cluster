@@ -23,10 +23,20 @@ Write-Host "==================================================================" 
 Write-Host "[1/3] Provisioning Windows Defender Firewall Rules..." -ForegroundColor Yellow
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
+$ggmlRpcPort = $RpcPort + 1000
+$httpControlPort = $RpcPort + 2000
 try {
-    netsh advfirewall firewall add rule name="ClusterLab-OpenAI" dir=in action=allow protocol=TCP localport="$MasterPort,$RpcPort,3000" 2>&1 | Out-Null
+    netsh advfirewall firewall delete rule name="ClusterLab-OpenAI" 2>&1 | Out-Null
+    netsh advfirewall firewall delete rule name="ClusterLab-UDP" 2>&1 | Out-Null
+    netsh advfirewall firewall add rule name="ClusterLab-OpenAI" dir=in action=allow protocol=TCP localport="$MasterPort,$RpcPort,$ggmlRpcPort,$httpControlPort,3000" 2>&1 | Out-Null
+    $tcpRc = $LASTEXITCODE
     netsh advfirewall firewall add rule name="ClusterLab-UDP" dir=in action=allow protocol=UDP localport="50050" 2>&1 | Out-Null
-    Write-Host "      Firewall rules active for TCP $MasterPort, $RpcPort, 3000 and UDP 50050." -ForegroundColor Green
+    $udpRc = $LASTEXITCODE
+    if ($tcpRc -eq 0 -and $udpRc -eq 0) {
+        Write-Host "      Firewall rules active for TCP $MasterPort, $RpcPort, $ggmlRpcPort, $httpControlPort, 3000 and UDP 50050." -ForegroundColor Green
+    } else {
+        Write-Warning "      Could not add firewall rules. If connecting across LAN, run PowerShell as Administrator."
+    }
 } catch {
     Write-Warning "      Could not add firewall rules. If connecting across LAN, run PowerShell as Administrator."
 } finally {
@@ -43,7 +53,7 @@ if ($adb) {
     & $adb forward tcp:$RpcPort tcp:$RpcPort 2>&1 | Out-Null
     & $adb forward tcp:$ggmlRpcPort tcp:$ggmlRpcPort 2>&1 | Out-Null
     & $adb forward tcp:$httpControlPort tcp:$httpControlPort 2>&1 | Out-Null
-    Write-Host "      Forwarded USB ports $RpcPort (v10), $ggmlRpcPort (ggml), $httpControlPort (HTTP control)." -ForegroundColor Green
+    Write-Host "      Forwarded USB ports $RpcPort (v11), $ggmlRpcPort (ggml), $httpControlPort (HTTP control)." -ForegroundColor Green
 } else {
     Write-Host "      adb not found. Android nodes can still join over Wi-Fi." -ForegroundColor DarkGray
 }
@@ -53,8 +63,9 @@ Write-Host "[3/3] Checking ClusterLab API server at $ServerUrl..." -ForegroundCo
 try {
     $health = Invoke-RestMethod -Uri "$ServerUrl/health" -TimeoutSec 2
     Write-Host "      Connected to ClusterLab server! (Active Model: $($health.activeModel))" -ForegroundColor Green
-    $script = Invoke-RestMethod -Uri "$ServerUrl/api/backends/script?os=windows" -TimeoutSec 3
-    Set-Content -Path ".\run-cluster-win.ps1" -Value $script -Encoding UTF8
+    $scriptResp = Invoke-RestMethod -Uri "$ServerUrl/api/backends/script?os=windows" -TimeoutSec 3
+    $scriptText = if ($scriptResp.scriptContent) { $scriptResp.scriptContent } else { [string]$scriptResp }
+    Set-Content -Path ".\run-cluster-win.ps1" -Value $scriptText -Encoding UTF8
     Write-Host "      Downloaded live tuned runner script -> .\run-cluster-win.ps1" -ForegroundColor Green
 } catch {
     Write-Host "      Server not running yet. Start it with: npm run dev" -ForegroundColor DarkGray

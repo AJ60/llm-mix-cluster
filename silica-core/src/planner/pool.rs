@@ -81,8 +81,10 @@ pub(super) fn assess_pool<'a>(
                             | LinkTransport::UsbC32
                             | LinkTransport::UsbC
                             | LinkTransport::UsbRndis
-                            | LinkTransport::Wifi5G
-                    ))
+                    )
+                    || (n.transport == LinkTransport::Wifi5G
+                        && n.rtt_p95_ms <= 40.0
+                        && n.pkt_loss_pct <= 1.5))
         })
         .map(|(_, ram, vram, _)| ram + vram)
         .sum();

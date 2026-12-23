@@ -3,6 +3,8 @@ package com.example.ui.silica.newui
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.example.ui.silica.ClusterPeerUi
@@ -70,16 +72,17 @@ class SilicaNodesScreenTest {
     fun `renders node card with role layers and throughput`() {
         setContent(listOf(node()))
 
-        compose.onNodeWithText("Desktop").assertIsDisplayed()
+        compose.onAllNodesWithText("Desktop").onFirst().assertIsDisplayed()
         compose.onNodeWithText("L10-L21 · 1200 MB · 8.3 tok/s").assertIsDisplayed()
         compose.onNodeWithTag("nodes_header_model").assertIsDisplayed()
+        compose.onNodeWithTag("hardware_load_heatmap_card").assertIsDisplayed()
     }
 
     @Test
     fun `master node shows role chip and engine state`() {
         setContent(listOf(node(label = "Desktop Hub", isMaster = true)))
 
-        compose.onNodeWithText("Desktop Hub").assertIsDisplayed()
+        compose.onAllNodesWithText("Desktop Hub").onFirst().assertIsDisplayed()
         compose.onNodeWithText("MASTER HUB").assertIsDisplayed()
         compose.onNodeWithText("Engine online").assertIsDisplayed()
     }

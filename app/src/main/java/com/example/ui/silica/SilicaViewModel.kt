@@ -1706,6 +1706,22 @@ class SilicaViewModel(
             (telemetry.calibration.performanceScore.coerceAtLeast(20) / 8.5f)
         } else 0f
 
+        fun computeRamUsedPct(totalMb: Long, availableMb: Long): Float? {
+            if (totalMb <= 0L) return null
+            val used = (totalMb - availableMb.coerceIn(0L, totalMb)).toFloat()
+            return ((used / totalMb.toFloat()) * 100f).coerceIn(0f, 100f)
+        }
+
+        fun computeShardLoadPct(allocatedMb: Long, safeCapMb: Long): Float? {
+            if (safeCapMb <= 0L || allocatedMb <= 0L) return null
+            return ((allocatedMb.toFloat() / safeCapMb.toFloat()) * 100f).coerceIn(0f, 100f)
+        }
+
+        val localRamUsedPct = computeRamUsedPct(telemetry.totalRamMb, telemetry.availableRamMb)
+        val localTempC = telemetry.internalHeatCelsius
+            .takeIf { it.isFinite() && it > 0f }
+            ?: telemetry.temperatureCelsius.takeIf { it.isFinite() && it > 0f }
+
         // When Master cluster snapshot is available, reconcile topology to avoid duplicate self-nodes
         if (snapshot != null && snapshot.nodes.isNotEmpty()) {
             val masterNode = snapshot.nodes.firstOrNull { it.isMaster }
@@ -1717,6 +1733,7 @@ class SilicaViewModel(
 
             // 1. Master Hub Node
             if (masterNode != null) {
+                val masterEffectiveCap = masterNode.safeRamMb + masterNode.safeVramMb
                 result += ClusterPeerUi(
                     id = "master_${masterNode.id}",
                     label = masterNode.label,
@@ -1729,13 +1746,28 @@ class SilicaViewModel(
                     allocatedLayers = masterNode.allocatedLayers,
                     allocatedMb = masterNode.allocatedMb,
                     estimatedTokPerSec = masterNode.estimatedTokPerSec,
-                    latencyMs = masterHealth.latencyMs.coerceAtLeast(1L),
+                    latencyMs = masterNode.rttMs.toLong().takeIf { it > 0L }
+                        ?: masterHealth.latencyMs.coerceAtLeast(1L),
                     isOnline = true,
-                    isMaster = true
+                    isMaster = true,
+                    cpuUsagePct = masterNode.cpuUsagePct?.toFloat()?.coerceIn(0f, 100f),
+                    gpuUsagePct = masterNode.gpuUsagePct?.toFloat()?.coerceIn(0f, 100f),
+                    ramUsagePct = computeRamUsedPct(masterNode.totalRamMb, masterNode.availableRamMb),
+                    shardLoadPct = computeShardLoadPct(masterNode.allocatedMb, masterEffectiveCap),
+                    tempC = masterNode.tempC?.toFloat(),
+                    thermalStatus = masterNode.thermalStatus,
+                    bandwidthMbps = masterNode.bandwidthMbps,
+                    pktLossPct = masterNode.pktLossPct,
+                    linkType = masterNode.linkType.ifBlank { "LOCAL_BUS" },
+                    bandwidthMeasured = masterNode.bandwidthMeasured,
+                    heartbeatAgeS = masterNode.heartbeatAgeS,
+                    connectionStatus = masterNode.connectionStatus.orEmpty(),
+                    nativeRpcReady = masterNode.nativeRpcReady
                 )
             }
 
             // 2. This Local Device (accurately unified with Master's shard assignment)
+            val phoneLink = phoneNode?.let { snapshot.workers[it.id] }
             val phoneLayers = if (phoneNode != null && phoneNode.allocatedLayers > 0) {
                 phoneNode.allocatedLayers
             } else if (localOnline) {
@@ -1750,6 +1782,20 @@ class SilicaViewModel(
             } else if (phoneLayers > 0) {
                 "L0–L${phoneLayers - 1} ($phoneLayers L)"
             } else "Standby"
+            val phoneAllocatedMb = phoneNode?.allocatedMb?.takeIf { it > 0L } ?: telemetry.assignedRamMb
+            val phoneSafeCapMb = phoneNode?.let { it.safeRamMb + it.safeVramMb }?.takeIf { it > 0L }
+                ?: telemetry.safeCapMb
+            val localFallbackLink = when (telemetry.workerState) {
+                WorkerRunState.RUNNING_USB -> "USB"
+                WorkerRunState.RUNNING_WIFI -> "WIFI"
+                else -> ""
+            }
+            val phoneRttMs = phoneNode?.rttMs?.takeIf { it > 0.0 }
+                ?: phoneLink?.rttMs?.takeIf { it > 0.0 }
+                ?: 0.0
+            val phoneBwMbps = phoneNode?.bandwidthMbps?.takeIf { it > 0.0 }
+                ?: phoneLink?.bandwidthMbps?.takeIf { it > 0.0 }
+                ?: 0.0
 
             result += ClusterPeerUi(
                 id = "local_android",
@@ -1759,16 +1805,41 @@ class SilicaViewModel(
                 backendDriver = phoneNode?.backendDriver ?: telemetry.servedBackendLabel.substringBefore(" ("),
                 layerRangeLabel = phoneRange,
                 allocatedLayers = phoneLayers,
-                allocatedMb = phoneNode?.allocatedMb?.takeIf { it > 0L } ?: telemetry.assignedRamMb,
+                allocatedMb = phoneAllocatedMb,
                 estimatedTokPerSec = phoneNode?.estimatedTokPerSec ?: localTps,
-                latencyMs = 0L,
+                latencyMs = phoneRttMs.toLong().coerceAtLeast(0L),
                 isOnline = localOnline,
                 isLocalDevice = true,
-                isMaster = localIsMaster
+                isMaster = localIsMaster,
+                cpuUsagePct = phoneNode?.cpuUsagePct?.toFloat()?.coerceIn(0f, 100f),
+                gpuUsagePct = phoneNode?.gpuUsagePct?.toFloat()?.coerceIn(0f, 100f),
+                ramUsagePct = localRamUsedPct
+                    ?: phoneNode?.let { computeRamUsedPct(it.totalRamMb, it.availableRamMb) },
+                shardLoadPct = computeShardLoadPct(phoneAllocatedMb, phoneSafeCapMb),
+                tempC = localTempC ?: phoneNode?.tempC?.toFloat(),
+                thermalStatus = phoneNode?.thermalStatus?.ifBlank { telemetry.thermalStatusLabel }
+                    ?: telemetry.thermalStatusLabel,
+                bandwidthMbps = phoneBwMbps,
+                pktLossPct = phoneNode?.pktLossPct?.takeIf { it > 0.0 } ?: phoneLink?.pktLossPct ?: 0.0,
+                linkType = phoneNode?.linkType?.ifBlank { phoneLink?.linkType.orEmpty() }?.ifBlank { localFallbackLink }
+                    ?: localFallbackLink,
+                bandwidthMeasured = (phoneNode?.bandwidthMeasured == true) || (phoneLink?.bandwidthMeasured == true),
+                heartbeatAgeS = phoneNode?.heartbeatAgeS?.takeIf { it > 0L } ?: phoneLink?.heartbeatAgeS ?: 0L,
+                connectionStatus = phoneNode?.connectionStatus?.ifBlank { phoneLink?.connectionStatus.orEmpty() }
+                    ?: phoneLink?.connectionStatus.orEmpty(),
+                nativeRpcReady = phoneNode?.nativeRpcReady ?: phoneLink?.nativeRpcReady
             )
 
             // 3. Any additional remote workers (if there are other physical nodes in cluster)
             otherWorkers.forEach { remote ->
+                val remoteLink = snapshot.workers[remote.id]
+                val remoteCap = remote.safeRamMb + remote.safeVramMb
+                val remoteRttMs = remote.rttMs.takeIf { it > 0.0 }
+                    ?: remoteLink?.rttMs?.takeIf { it > 0.0 }
+                    ?: masterHealth.latencyMs.coerceAtLeast(1L).toDouble()
+                val remoteBwMbps = remote.bandwidthMbps.takeIf { it > 0.0 }
+                    ?: remoteLink?.bandwidthMbps?.takeIf { it > 0.0 }
+                    ?: 0.0
                 result += ClusterPeerUi(
                     id = "master_${remote.id}",
                     label = remote.label,
@@ -1781,13 +1852,32 @@ class SilicaViewModel(
                     allocatedLayers = remote.allocatedLayers,
                     allocatedMb = remote.allocatedMb,
                     estimatedTokPerSec = remote.estimatedTokPerSec,
-                    latencyMs = masterHealth.latencyMs.coerceAtLeast(1L),
+                    latencyMs = remoteRttMs.toLong().coerceAtLeast(1L),
                     isOnline = true,
-                    isMaster = false
+                    isMaster = false,
+                    cpuUsagePct = remote.cpuUsagePct?.toFloat()?.coerceIn(0f, 100f),
+                    gpuUsagePct = remote.gpuUsagePct?.toFloat()?.coerceIn(0f, 100f),
+                    ramUsagePct = computeRamUsedPct(remote.totalRamMb, remote.availableRamMb),
+                    shardLoadPct = computeShardLoadPct(remote.allocatedMb, remoteCap),
+                    tempC = remote.tempC?.toFloat(),
+                    thermalStatus = remote.thermalStatus,
+                    bandwidthMbps = remoteBwMbps,
+                    pktLossPct = remote.pktLossPct.takeIf { it > 0.0 } ?: remoteLink?.pktLossPct ?: 0.0,
+                    linkType = remote.linkType.ifBlank { remoteLink?.linkType.orEmpty() },
+                    bandwidthMeasured = remote.bandwidthMeasured || (remoteLink?.bandwidthMeasured == true),
+                    heartbeatAgeS = remote.heartbeatAgeS.takeIf { it > 0L } ?: remoteLink?.heartbeatAgeS ?: 0L,
+                    connectionStatus = remote.connectionStatus?.ifBlank { remoteLink?.connectionStatus.orEmpty() }
+                        ?: remoteLink?.connectionStatus.orEmpty(),
+                    nativeRpcReady = remote.nativeRpcReady ?: remoteLink?.nativeRpcReady
                 )
             }
         } else {
             // Standalone or pre-connection mode
+            val localLinkType = when (telemetry.workerState) {
+                WorkerRunState.RUNNING_USB -> "USB"
+                WorkerRunState.RUNNING_WIFI -> "WIFI"
+                else -> ""
+            }
             result += ClusterPeerUi(
                 id = "local_android",
                 label = "${telemetry.deviceModel.trim()} (This Phone)",
@@ -1801,10 +1891,17 @@ class SilicaViewModel(
                 latencyMs = 0L,
                 isOnline = localOnline,
                 isLocalDevice = true,
-                isMaster = localIsMaster
+                isMaster = localIsMaster,
+                ramUsagePct = localRamUsedPct,
+                shardLoadPct = computeShardLoadPct(telemetry.assignedRamMb, telemetry.safeCapMb),
+                tempC = localTempC,
+                thermalStatus = telemetry.thermalStatusLabel,
+                linkType = localLinkType
             )
 
             if (masterHealth.reachable) {
+                val isLoopbackMaster = config.masterBaseUrl.contains("127.0.0.1") ||
+                    config.masterBaseUrl.contains("localhost")
                 result += ClusterPeerUi(
                     id = "live_master_http",
                     label = "OpenAI Master Endpoint",
@@ -1817,7 +1914,8 @@ class SilicaViewModel(
                     estimatedTokPerSec = 18.0f,
                     latencyMs = masterHealth.latencyMs.coerceAtLeast(1L),
                     isOnline = true,
-                    isMaster = true
+                    isMaster = true,
+                    linkType = if (isLoopbackMaster) "USB" else "LAN"
                 )
             }
         }

@@ -1,5 +1,9 @@
 package com.example.ui.silica.newui
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,23 +27,28 @@ import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.silica.ClusterPeerUi
+import com.example.ui.silica.SilicaHardwareLoadHeatmap
+import com.example.ui.silica.SilicaNetworkTelemetryMonitor
 
 /**
- * Cluster topology for the new shell (Phase 5b-2): merged node list, active model,
- * and shard allocation. Read-only by design — tensor-cache management, logs, and
- * diagnostics stay in the legacy UI (decision D). Stateless for smoke tests.
+ * Cluster topology for the new shell: merged node list, active model,
+ * and shard allocation. Read-only by design — tensor-cache management and
+ * diagnostics stay in the legacy UI. Stateless for smoke tests.
  */
 @Composable
 fun SilicaNodesScreen(
@@ -107,8 +116,21 @@ fun SilicaNodesScreen(
                     .testTag("nodes_list"),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val totalPoolLayers = nodes.sumOf { it.allocatedLayers.coerceAtLeast(0) }.coerceAtLeast(28)
                 items(nodes, key = { it.id }) { peer ->
-                    NodeCard(peer = peer)
+                    NodeCard(peer = peer, totalPoolLayers = totalPoolLayers)
+                }
+                item(key = "hardware_load_heatmap") {
+                    SilicaHardwareLoadHeatmap(
+                        peers = nodes,
+                        engineRunning = engineRunning
+                    )
+                }
+                item(key = "network_telemetry_monitor") {
+                    SilicaNetworkTelemetryMonitor(
+                        peers = nodes,
+                        engineRunning = engineRunning
+                    )
                 }
                 item { Spacer(Modifier.height(6.dp)) }
             }
@@ -162,7 +184,7 @@ private fun ClusterHeaderCard(
                 )
             }
             Text(
-                text = "Fit: $fitVerdict · Pool: ${totalSafePoolMb / 1024f} GB · " +
+                text = "Fit: $fitVerdict · Pool: ${"%.1f".format(totalSafePoolMb / 1024f)} GB · " +
                     "${"%.1f".format(estimatedClusterTokPerSec)} tok/s est.",
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant
@@ -172,14 +194,28 @@ private fun ClusterHeaderCard(
 }
 
 @Composable
-private fun NodeCard(peer: ClusterPeerUi) {
+private fun NodeCard(peer: ClusterPeerUi, totalPoolLayers: Int = 28) {
     val cs = MaterialTheme.colorScheme
+    val shareTarget = if (peer.isOnline && peer.allocatedLayers > 0) {
+        (peer.allocatedLayers.toFloat() / totalPoolLayers.coerceAtLeast(1).toFloat()).coerceIn(0.06f, 1f)
+    } else {
+        0f
+    }
+    val animatedShare by animateFloatAsState(
+        targetValue = shareTarget,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "node_card_share_${peer.id}"
+    )
+
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = cs.surface,
         tonalElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize(
+                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+            )
             .testTag("nodes_node_card")
     ) {
         Column(
@@ -211,6 +247,15 @@ private fun NodeCard(peer: ClusterPeerUi) {
                         "${"%.1f".format(peer.estimatedTokPerSec)} tok/s",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant
+                )
+                LinearProgressIndicator(
+                    progress = { animatedShare },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = if (peer.isMaster) cs.primary else cs.secondary,
+                    trackColor = cs.surfaceContainerHighest
                 )
             } else {
                 Text(

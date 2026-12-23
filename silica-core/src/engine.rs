@@ -922,11 +922,12 @@ impl EngineSupervisor {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(&log_path, b"");
-        let spawn_result = Command::new(binary)
-            .args(&cli_args)
+        let mut cmd = Command::new(binary);
+        cmd.args(&cli_args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        crate::hardware::apply_no_window(&mut cmd);
+        let spawn_result = cmd.spawn();
 
         self.turns.resume_accepting();
 
@@ -1257,10 +1258,17 @@ pub fn verify_llama_server_version(binary: &str) -> Result<(), String> {
     if std::env::var("SILICA_ALLOW_UNVERIFIED_LLAMA").as_deref() == Ok("1") {
         return Ok(());
     }
-    let out = Command::new(binary)
-        .arg("--version")
-        .output()
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::hardware::apply_no_window(&mut cmd);
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to invoke {} --version: {}", binary, e))?;
+    let out = crate::hardware::wait_with_timeout(child, Duration::from_secs(5))
+        .ok_or_else(|| format!("Timed out invoking {} --version", binary))?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),

@@ -52,6 +52,20 @@ class SilicaLogsFilterTest {
     }
 
     @Test
+    fun `supervisor and lmk-backoff tags are filterable`() {
+        val tagged = listOf(
+            "[12:00:10] [supervisor] reconnecting worker after exit",
+            "[12:00:11] [lmk-backoff] stepped safeRamPercent down to 40%",
+        )
+        val guardFiltered = filterLogs(tagged, TerminalLogFilter.GUARD)
+        assertEquals(1, guardFiltered.size)
+        assertTrue(guardFiltered.first().contains("[lmk-backoff]"))
+
+        val rpcFiltered = filterLogs(tagged, TerminalLogFilter.RPC)
+        assertEquals(2, rpcFiltered.size)
+    }
+
+    @Test
     fun `empty logs stay empty for every filter`() {
         TerminalLogFilter.entries.forEach { filter ->
             assertEquals(emptyList<String>(), filterLogs(emptyList(), filter))

@@ -83,7 +83,7 @@ class WifiDirectMeshManager(private val context: Context) {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val ssid = "DIRECT-SC-${Build.MODEL.replace(Regex("[^A-Za-z0-9]"), "").take(10).ifEmpty { "NODE" }}"
-            val pass = "SilicaP2P-${(100000..999999).random()}"
+            val pass = generateSecurePassphrase()
             val config = WifiP2pConfig.Builder()
                 .setNetworkName(ssid)
                 .setPassphrase(pass)
@@ -143,7 +143,19 @@ class WifiDirectMeshManager(private val context: Context) {
     }
 
     companion object {
-        /** Standard CRC-8 (polynomial 0x07) matching Master wifiDirectBridge.ts bit-for-bit. */
+        private const val PASSPHRASE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        private const val PASSPHRASE_LENGTH = 16
+
+        fun generateSecurePassphrase(): String {
+            val rng = java.security.SecureRandom()
+            return buildString(PASSPHRASE_LENGTH) {
+                repeat(PASSPHRASE_LENGTH) {
+                    append(PASSPHRASE_CHARS[rng.nextInt(PASSPHRASE_CHARS.length)])
+                }
+            }
+        }
+
+        /** Standard CRC-8 (polynomial 0x07). */
         fun computeCrc8(input: String): Int {
             var crc = 0x00
             for (b in input.toByteArray(Charsets.UTF_8)) {
@@ -166,7 +178,7 @@ class WifiDirectMeshManager(private val context: Context) {
             clusterSecret: String
         ): Pair<String, String> {
             val cleanSsid = ssid.replace("|", "").trim().ifEmpty { "DIRECT-SC-SILICA" }
-            val cleanPass = passphrase.replace("|", "").trim().ifEmpty { "silica-p2p-wpa3" }
+            val cleanPass = passphrase.replace("|", "").trim().ifEmpty { generateSecurePassphrase() }
             val cleanEp = endpoint.replace("|", "").trim().ifEmpty { "192.168.49.1:50052" }
             val authBytes = RpcService.computeClusterAuthToken(clusterSecret)
             val authHex = authBytes.joinToString("") { "%02x".format(it) }

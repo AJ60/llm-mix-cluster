@@ -1,8 +1,8 @@
 //! Live-only node discovery & verified worker registry:
-//! - UDP `:50050` Master responder (`CLUSTERD_DISCOVER` -> `CLUSTERD_MASTER:port=3000;secret=...`)
+//! - UDP `:50050` Master responder (`CLUSTERD_DISCOVER` -> `CLUSTERD_MASTER:port=3000`)
 //! - Multi-device ADB `-s <serial>` reverse/forward orchestration
 //! - Strict Live-Only invariant: workers appear ONLINE only after verified TCP + 32-byte
-//!   GGUF/RPC v9/v1.0.0 handshake AND an active heartbeat (< 30s TTL).
+//!   GGUF/RPC v11 HMAC-SHA256 handshake AND an active heartbeat (< 75s TTL, < 25s active).
 
 use crate::planner::{LinkTransport, LiveNodeInput, NodeOs, WorkerLoadState};
 use crate::protocol::{
@@ -308,7 +308,7 @@ impl WorkerRegistry {
                         bandwidth_mbps: cached_bw_mbps,
                         pkt_loss_pct: 0.0,
                     },
-                    if bw_stale { Instant::now() } else { prev_bw_ts },
+                    prev_bw_ts,
                 ),
                 Err(_) => {
                     // An already-verified worker sent a valid HTTP heartbeat while its reverse
@@ -321,13 +321,7 @@ impl WorkerRegistry {
                             rec.node.heartbeat_age_s = 0;
                             if req.available_ram_mb.is_finite() && req.available_ram_mb > 0.0 {
                                 let total = rec.node.total_ram_mb.max(1.0);
-                                let min_avail = req
-                                    .safe_cap_mb
-                                    .filter(|v| v.is_finite())
-                                    .unwrap_or(1.0)
-                                    .clamp(1.0, total);
-                                rec.node.available_ram_mb =
-                                    req.available_ram_mb.clamp(min_avail, total);
+                                rec.node.available_ram_mb = req.available_ram_mb.clamp(1.0, total);
                             }
                             if let Some(vram_free) = req.vram_free_mb {
                                 rec.node.vram_free_mb = vram_free;
@@ -442,7 +436,7 @@ impl WorkerRegistry {
                 } else {
                     reported_safe
                 };
-                reported_avail.min(total).max(reported_safe).max(1.0)
+                reported_avail.min(total).max(1.0)
             },
             vram_total_mb: req.vram_total_mb.unwrap_or(0.0),
             vram_free_mb: req.vram_free_mb.unwrap_or(0.0),
@@ -836,10 +830,16 @@ where
         .collect()
 }
 
+fn adb_command() -> Command {
+    let mut cmd = Command::new("adb");
+    crate::hardware::apply_no_window(&mut cmd);
+    cmd
+}
+
 /// Lists attached ADB serials in `adb devices` order (only fully `device` rows),
 /// deduplicating simultaneous USB + Wireless ADB entries for the same device.
 pub fn list_adb_serials() -> Vec<String> {
-    let Ok(out) = Command::new("adb").args(["devices", "-l"]).output() else {
+    let Ok(out) = adb_command().args(["devices", "-l"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -857,7 +857,7 @@ pub fn list_adb_serials() -> Vec<String> {
         })
         .collect();
     deduplicate_adb_targets(raw_targets, |target| {
-        Command::new("adb")
+        adb_command()
             .args(["-s", target, "shell", "getprop", "ro.serialno"])
             .output()
             .ok()
@@ -936,7 +936,7 @@ pub fn pick_free_adb_triple(
 }
 
 fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
-    let out = Command::new("adb")
+    let out = adb_command()
         .args(["-s", serial, "shell", "dumpsys", "package", package])
         .output()
         .ok()?;
@@ -958,7 +958,7 @@ fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
 }
 
 fn query_device_busy_ports(serial: &str, app_uid: Option<u32>) -> std::collections::HashSet<u16> {
-    let Ok(out) = Command::new("adb")
+    let Ok(out) = adb_command()
         .args(["-s", serial, "shell", "cat /proc/net/tcp /proc/net/tcp6"])
         .output()
     else {
@@ -1030,7 +1030,7 @@ fn adb_forward_present(existing: &str, serial: &str, port: u16) -> bool {
 
 fn ensure_forward(existing: &str, serial: &str, port: u16) {
     if !adb_forward_present(existing, serial, port) {
-        let _ = Command::new("adb")
+        let _ = adb_command()
             .args([
                 "-s",
                 serial,
@@ -1043,7 +1043,7 @@ fn ensure_forward(existing: &str, serial: &str, port: u16) {
 }
 
 fn detect_cluster_package(serial: &str) -> String {
-    if let Ok(out) = Command::new("adb")
+    if let Ok(out) = adb_command()
         .args(["-s", serial, "shell", "pm", "list", "packages"])
         .output()
     {
@@ -1063,10 +1063,10 @@ fn detect_cluster_package(serial: &str) -> String {
 /// and trusting the list leaves the app unable to reach the master while the entry
 /// still "looks present".
 fn ensure_adb_reverse(serial: &str, master_port: u16) {
-    let _ = Command::new("adb")
+    let _ = adb_command()
         .args(["-s", serial, "reverse", "--remove", "tcp:3000"])
         .output();
-    let _ = Command::new("adb")
+    let _ = adb_command()
         .args([
             "-s",
             serial,
@@ -1086,7 +1086,7 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         return Vec::new();
     }
     let base_port = adb_base_port();
-    let existing = Command::new("adb")
+    let existing = adb_command()
         .args(["forward", "--list"])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1144,7 +1144,7 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
     let cluster_secret = std::env::var("CLUSTER_SECRET").unwrap_or_default();
     let package = detect_cluster_package(serial);
     let component = format!("{}/{}", package, RPC_CONTROL_ACTIVITY);
-    let _ = Command::new("adb")
+    let _ = adb_command()
         .args(["-s", serial, "shell", "am", "force-stop", &package])
         .output();
     let mut start_args = vec![
@@ -1191,7 +1191,7 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
             }
         }
     }
-    let _ = Command::new("adb").args(&start_args).output();
+    let _ = adb_command().args(&start_args).output();
 }
 
 pub fn ensure_adb_connect_on_port(master_port: u16) -> Vec<AdbTunnelMapping> {
@@ -1200,13 +1200,6 @@ pub fn ensure_adb_connect_on_port(master_port: u16) -> Vec<AdbTunnelMapping> {
         launch_adb_worker(&mapping.serial, mapping.control_port);
     }
     mappings
-}
-
-/// One-shot, idempotent ADB bring-up: for every attached device, ensure the
-/// `adb reverse` to the master, assign a unique host port pair, and (re)launch
-/// the worker activity with that port so each phone binds a distinct N.
-pub fn ensure_adb_connect() -> Vec<AdbTunnelMapping> {
-    ensure_adb_connect_on_port(3000)
 }
 
 pub fn parse_link_transport_label(link_type: &str) -> LinkTransport {
@@ -1559,7 +1552,7 @@ mod tests {
         assert_eq!(refreshed.bandwidth_mbps, initial.bandwidth_mbps);
         assert_eq!(refreshed.heartbeat_age_s, 0);
 
-        // Out-of-range available_ram_mb clamps to [reported_safe.max(1.0), total_ram_mb].
+        // Out-of-range available_ram_mb clamps to [1.0, total_ram_mb].
         let mut overflow_req = base_req.clone();
         overflow_req.available_ram_mb = 99_999.0;
         let clamped_hi = registry
@@ -1574,8 +1567,8 @@ mod tests {
         let clamped_safe = registry
             .register_and_verify(underflow_req)
             .await
-            .expect("underflow heartbeat should honor safe_cap_mb floor");
-        assert_eq!(clamped_safe.available_ram_mb, 2048.0);
+            .expect("underflow heartbeat should clamp to positive available RAM");
+        assert_eq!(clamped_safe.available_ram_mb, 256.0);
 
         let mut zero_req = base_req.clone();
         zero_req.available_ram_mb = 0.0;
@@ -1583,7 +1576,7 @@ mod tests {
             .register_and_verify(zero_req)
             .await
             .expect("zero available_ram_mb should not drop to 0");
-        assert_eq!(preserved_non_zero.available_ram_mb, 2048.0);
+        assert_eq!(preserved_non_zero.available_ram_mb, 256.0);
 
         // Mismatched port or unverified worker ID must still fail instead of using fallback.
         let mut wrong_port = base_req.clone();
