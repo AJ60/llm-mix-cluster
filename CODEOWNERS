@@ -1,0 +1,22 @@
+# Code owners for Silica Cluster
+# These reviewers are automatically requested for pull requests
+
+# Documentation
+/docs/           @AJ60
+AGENTS.md        @AJ60
+HANDOVER.md      @AJ60
+CHANGELOG.md     @AJ60
+SECURITY.md      @AJ60
+
+# Security
+silica-core/src/auth.rs          @AJ60
+silica-core/src/device_tokens.rs @AJ60
+silica-core/src/discovery.rs     @AJ60
+app/src/main/java/com/example/service/RpcService.kt @AJ60
+
+# Build / CI
+.github/workflows/ci.yml         @AJ60
+rust-toolchain.toml              @AJ60
+
+# Default owner for everything else
+*                                  @AJ60

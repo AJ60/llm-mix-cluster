@@ -1,0 +1,50 @@
+version: 2
+updates:
+  # Rust dependencies (silica-core)
+  - package-ecosystem: "cargo"
+    directory: "/silica-core"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+    groups:
+      rust-core:
+        patterns:
+          - "axum"
+          - "tokio"
+          - "serde"
+          - "reqwest"
+          - "sha2"
+          - "getrandom"
+          - "tower-http"
+          - "rust-embed"
+          - "prometheus"
+          - "tracing-subscriber"
+        update-policy: "everything"
+
+  # Node.js dependencies
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 10
+    groups:
+      node-core:
+        patterns:
+          - "tsx"
+          - "vite"
+          - "typescript"
+          - "react"
+        update-policy: "everything"
+
+  # GitHub Actions
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+
+  # Android Gradle
+  - package-ecosystem: "gradle"
+    directory: "/app"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5

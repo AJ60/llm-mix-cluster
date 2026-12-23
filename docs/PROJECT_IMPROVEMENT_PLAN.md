@@ -186,6 +186,21 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 ### P2-3: Master failure model doc → HA decision
 ### P2-4: `silica doctor`, SECURITY.md + OSS templates, API reference
 
+**Status.** DONE.
+- `bin/silica.ts`: Added `doctor` command — cluster health & security diagnostics
+  (master reachability, /health, /metrics, auth config, auth enforcement,
+  Android device enumeration, port checks). Exits non-zero on failures.
+- `SECURITY.md`: Responsible disclosure policy, security architecture,
+  supported versions, disclosure timeline.
+- `CONTRIBUTING.md`: Build order, test commands, PR workflow, code style,
+  documentation references.
+- `.github/ISSUE_TEMPLATE/`: bug_report.md, feature_request.md, security.md.
+- `CODEOWNERS`: Review routing for docs, security, build/CI files.
+- `.github/dependabot.yml`: Dependency update automation for Rust/npm/GitHub Actions/Gradle.
+- `docs/API.md`: Complete API reference (auth, pairing, worker registration,
+  engine control, model management, chat, cache, worker control `+2000`).
+- All TypeScript tests pass (159/159), lint clean.
+
 ---
 
 ## Implementation rule

@@ -41,6 +41,10 @@ Commands:
   cache <subcommand>   Inspect or manage local flash tensor cache
                        Subcommands: stats, verify <model> <start> <end>, clear
 
+  doctor               Run cluster health & security diagnostics
+                       Flags: --master <url> (default: http://127.0.0.1:3000)
+                              --full          Include network & Android checks
+
   test                 Run end-to-end cluster verification test suite
 
 Examples:
@@ -48,6 +52,8 @@ Examples:
   silica run --master <MASTER_IP>:3000 --name "Workstation-Worker"
   silica status
   silica cache stats
+  silica doctor
+  silica doctor --master http://192.168.1.50:3000 --full
 ========================================================================
 `;
 
@@ -310,6 +316,150 @@ async function handleCache(args: string[]) {
   }
 }
 
+async function handleDoctor(args: string[]) {
+  const flags = parseArgs(args);
+  const master = String(flags.master || 'http://127.0.0.1:3000');
+  const full = Boolean(flags.full);
+  let failures = 0;
+  let warnings = 0;
+  let passes = 0;
+
+  function check(name: string, ok: boolean, detail?: string) {
+    if (ok) {
+      passes++;
+      console.log(`  [OK] ${name}`);
+    } else {
+      failures++;
+      console.log(`  [FAIL] ${name}${detail ? ` - ${detail}` : ''}`);
+    }
+  }
+  function warn(name: string, detail?: string) {
+    warnings++;
+    console.log(`  [WARN] ${name}${detail ? ` - ${detail}` : ''}`);
+  }
+
+  console.log('\n========================================================================');
+  console.log(` SILICA DOCTOR - Cluster Health & Security Diagnostics`);
+  console.log(` Master: ${master}`);
+  console.log('========================================================================\n');
+
+  // 1. clusterd binary check
+  const binaryCandidates = [
+    path.resolve(__dirname, '..', 'silica-core', 'target', 'release', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
+    path.resolve(__dirname, '..', 'silica-core', 'target', 'debug', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
+  ];
+  const binaryPath = binaryCandidates.find((candidate) => fs.existsSync(candidate));
+  check('clusterd binary present', !!binaryPath, binaryPath ? binaryPath : 'not found');
+
+  // 2. Master reachability
+  let masterReachable = false;
+  let healthData: any = null;
+  try {
+    const res = await fetch(`${master.replace(/\/+$/, '')}/health`, { headers: authHeaders() });
+    masterReachable = res.ok;
+    if (res.ok) healthData = await res.json();
+  } catch { /* master not reachable */ }
+  check('Master reachable (HTTP 200 /health)', masterReachable);
+
+  if (masterReachable) {
+    check('Master version reported', !!healthData?.version, healthData?.version ?? 'missing');
+    check('Master runtime is rust-clusterd', healthData?.runtime === 'rust-clusterd', healthData?.runtime ?? 'missing');
+    check('RPC protocol v11 advertised', healthData?.rpcProtocolVersion === 11, String(healthData?.rpcProtocolVersion ?? 'missing'));
+    check('Engine status reported', typeof healthData?.engineRunning === 'boolean', String(healthData?.engineRunning ?? 'missing'));
+    check('Draining state reported', typeof healthData?.draining === 'boolean', String(healthData?.draining ?? 'missing'));
+  }
+
+  // 3. Metrics endpoint
+  let metricsReachable = false;
+  try {
+    const res = await fetch(`${master.replace(/\/+$/, '')}/metrics`, { headers: authHeaders() });
+    metricsReachable = res.ok;
+  } catch { /* metrics not reachable */ }
+  check('/metrics endpoint available', metricsReachable);
+
+  // 4. Auth configuration
+  const apiToken = process.env.CLUSTER_API_TOKEN?.trim();
+  const clusterSecret = process.env.CLUSTER_SECRET?.trim();
+  const isDefaultSecret = !clusterSecret || clusterSecret === 'clusterd-default-hmac-key';
+  check('CLUSTER_API_TOKEN set', !!apiToken, apiToken ? '(present)' : 'not set');
+  if (masterReachable && healthData) {
+    const bindIsLoopback = master.includes('127.0.0.1') || master.includes('localhost');
+    if (!bindIsLoopback && !apiToken) {
+      failures++;
+      console.log('  [FAIL] CLUSTER_API_TOKEN required for non-loopback master');
+    } else if (!bindIsLoopback && apiToken) {
+      passes++;
+      console.log('  [OK] CLUSTER_API_TOKEN set for non-loopback master');
+    }
+  }
+  if (isDefaultSecret) {
+    warnings++;
+    console.log('  [WARN] CLUSTER_SECRET is default or empty - non-loopback binds will be refused');
+  } else {
+    passes++;
+    console.log('  [OK] CLUSTER_SECRET is configured (non-default)');
+  }
+
+  // 5. Auth enforcement (if master reachable)
+  if (masterReachable && apiToken) {
+    try {
+      const res = await fetch(`${master.replace(/\/+$/, '')}/api/pairing/devices`, {
+        headers: { Authorization: `Bearer ${apiToken}`, Accept: 'application/json' },
+      });
+      check('Admin token can list devices', res.ok, res.ok ? '' : `HTTP ${res.status}`);
+    } catch {
+      failures++;
+      console.log('  [FAIL] Admin token device list request failed');
+    }
+  }
+
+  // 6. Full checks: network & Android
+  if (full) {
+    console.log('\n--- Full diagnostics ---');
+
+    // ADB availability
+    const adbPath = resolveBinaryOnPath(['adb']);
+    check('ADB available on PATH', !!adbPath, adbPath ? adbPath : 'not found');
+
+    // Android devices
+    if (adbPath) {
+      try {
+        const { execSync } = await import('child_process');
+        const out = execSync(`${adbPath} devices`, { encoding: 'utf8', timeout: 5000 });
+        const lines = out.trim().split('\n').slice(1);
+        const devices = lines.filter((l: string) => l.trim().endsWith('device')).map((l: string) => l.split(/\s+/)[0]);
+        check(`Android devices found (${devices.length})`, devices.length > 0, devices.length ? devices.join(', ') : 'none');
+        if (devices.length > 0) {
+          passes++;
+          console.log(`  [INFO] Use -PsilicaRequireWorkerControlAuth=false only as one-release escape hatch`);
+        }
+      } catch {
+        warn('ADB device enumeration failed');
+      }
+    }
+
+    // Port checks
+    const net = await import('net');
+    for (const port of [3000, 50055, 51055, 52055]) {
+      const s = new net.Socket();
+      const result = await new Promise<boolean>((resolve) => {
+        s.setTimeout(1000);
+        s.once('connect', () => { s.destroy(); resolve(true); });
+        s.once('error', () => resolve(false));
+        s.once('timeout', () => { s.destroy(); resolve(false); });
+        s.connect(port, '127.0.0.1');
+      });
+      check(`Port ${port} listening on 127.0.0.1`, result);
+    }
+  }
+
+  console.log('\n========================================================================');
+  console.log(` SUMMARY: ${passes} passed, ${warnings} warned, ${failures} failed`);
+  console.log('========================================================================\n');
+
+  process.exit(failures > 0 ? 1 : 0);
+}
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
 
@@ -325,6 +475,9 @@ async function main() {
       break;
     case 'cache':
       await handleCache(rest);
+      break;
+    case 'doctor':
+      await handleDoctor(rest);
       break;
     case 'test': {
       const child = spawn('npm', ['test'], { stdio: 'inherit', shell: true });
