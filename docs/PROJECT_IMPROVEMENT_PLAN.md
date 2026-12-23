@@ -134,6 +134,13 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 - Tests: `metrics::tests::metrics_gather_returns_prometheus_text`. 162/162 Rust tests, fmt/clippy clean.
 - Note: ring-buffer log API not yet added (eventLogs exists on Android side; master-side ring buffer deferred).
 ### P1-2: O2 — `/health` readiness split (`ready: bool`, `degraded_reasons[]`)
+
+**Status.** DONE.
+- `silica-core/src/routes/cluster.rs`: `health_handler` now returns `status: "ok"` (process up), `ready: bool` (engine running + not draining), `verifiedWorkers` count, and `degradedReasons` array (engine not running, engine draining, no verified workers when registrations exist).
+- `silica-core/src/discovery.rs`: added `WorkerRegistry::worker_count()`.
+- `silica-core/src/routes/cluster.rs`: uses `worker_count()` + `active_verified_workers()` for degraded reasons.
+- TS test unchanged (`health.status === 'ok'` still holds since handler responds 200).
+- 162/162 Rust tests, 159/159 TS tests, fmt/clippy clean.
 ### P1-3: O3 — `DeviceRecord` schema version + migration path
 ### P1-4: O4 — worker min/max supported protocol-version enforcement on register
 ### P1-5: A1 — `RpcService.kt` decomposition round 2 (intent parsing, control auth, notify blob)

@@ -20,9 +20,26 @@ use std::time::Duration;
 
 pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let eng = state.engine.status().await;
+    let workers = state.registry.active_verified_workers().await;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    if !eng.running {
+        degraded_reasons.push("engine not running".to_string());
+    }
+    if eng.draining {
+        degraded_reasons.push("engine draining".to_string());
+    }
+    // If any node has registered but none is verified, the master cannot serve
+    // distributed requests yet.
+    if state.registry.worker_count().await > 0 && workers.is_empty() {
+        degraded_reasons.push("no verified workers".to_string());
+    }
+    // `status: "ok"` means the HTTP handler responds (process is up).
+    // `ready` reflects whether the master can serve distributed requests.
+    let ready = eng.running && !eng.draining;
     Json(serde_json::json!({
         "ok": true,
         "status": "ok",
+        "ready": ready,
         "service": "Silica Cluster",
         "version": env!("CARGO_PKG_VERSION"),
         "runtime": "rust-clusterd",
@@ -32,6 +49,8 @@ pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse 
         "engineRunning": eng.running,
         "draining": eng.draining,
         "activeTurns": eng.active_turns,
+        "verifiedWorkers": workers.len(),
+        "degradedReasons": degraded_reasons,
     }))
 }
 

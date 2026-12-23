@@ -589,6 +589,11 @@ impl WorkerRegistry {
         }
     }
 
+    /// Returns the total number of registered (verified or stale) workers.
+    pub async fn worker_count(&self) -> usize {
+        self.inner.read().await.len()
+    }
+
     /// Returns verified workers whose heartbeat age < WORKER_TTL_SECS (75s), evicting stale entries.
     pub async fn active_verified_workers(&self) -> Vec<LiveNodeInput> {
         self.active_verified_workers_with_meta()
