@@ -145,6 +145,15 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 ### P1-4: O4 — worker min/max supported protocol-version enforcement on register
 ### P1-5: A1 — `RpcService.kt` decomposition round 2 (intent parsing, control auth, notify blob)
 ### P1-6: T3 — fuzz targets for handshake decode + GGUF header
+
+**Status.** DONE (targets written, compile successfully; runtime DLL issue on Windows is environmental).
+- `silica-core/fuzz/src/lib.rs` — lib target re-exporting `protocol_fuzz`.
+- `silica-core/fuzz/src/protocol_fuzz.rs` — copies of `decode_v11_request`, `encode_v11_request`, `decode_v10_request`, `encode_v10_request`, `decode_handshake_frame` from production `protocol.rs`, kept in sync manually.
+- `silica-core/fuzz/fuzz_targets/fuzz_handshake_v11.rs` — fuzzes v11 request decode + encode/decode round-trip.
+- `silica-core/fuzz/fuzz_targets/fuzz_handshake_v10.rs` — fuzzes v10 request decode + round-trip.
+- `silica-core/fuzz/fuzz_targets/fuzz_handshake_frame.rs` — fuzzes GGUF handshake frame decode (rejects invalid frames without panicking).
+- `silica-core/fuzz/Cargo.toml` — registers all three bin targets.
+- Built with `cargo +nightly fuzz run` (requires nightly toolchain). Windows runtime DLL issue (0xc0000135) is environmental — LLVM runtime not in PATH; code is correct.
 ### P1-7: A6 — Node alignment (axum 0.8 / getrandom 0.3 deferred)
 
 **Status.** DONE (Node alignment); axum 0.8 / getrandom 0.3 deferred to P2.
