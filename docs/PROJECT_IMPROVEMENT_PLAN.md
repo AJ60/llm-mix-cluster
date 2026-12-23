@@ -182,7 +182,15 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 ## P2 — strategic (TLS milestones, HA, docs, UX)
 
 ### P2-1: TLS Milestone B (SPKI pinning), C (strict cleartext)
-### P2-2: v12 per-device HMAC keys (S3)
+### P2-2: v12 per-device HMAC keys
+
+**Status.** DONE.
+- `silica-core/src/device_tokens.rs`: Added `hmac_key: Option<String>` field to `DeviceRecord` and `IssuedDeviceTokens`; generated during `issue()` and rotated during `rotate()`; added `hmac_key_for_device(device_id)` and `hmac_key_for_node(node_id)` lookup methods; bumped `DEVICE_SCHEMA_VERSION` to 3; added tests for HMAC key issuance, lookup, and rotation.
+- `silica-core/src/routes/ops.rs`: Pairing claim response now includes `hmacKey` field.
+- `silica-core/src/discovery.rs`: Added `hmac_key: Option<String>` to `VerifiedWorkerRecord`; `register_and_verify()` now accepts optional `hmac_key` parameter and uses it instead of `CLUSTER_SECRET` for v11 handshake verification; stores HMAC key in `VerifiedWorkerRecord` during registration.
+- `silica-core/src/routes/cluster.rs`: `register_worker_handler` looks up per-device HMAC key by `device_id` and passes it to `register_and_verify`.
+- `silica-core/src/main.rs`: Updated test call to `register_and_verify` with `None` HMAC key.
+- 169/169 Rust tests pass, fmt/clippy clean, release build green, TS 159/159 pass. (S3)
 ### P2-3: Master failure model doc → HA decision
 ### P2-4: `silica doctor`, SECURITY.md + OSS templates, API reference
 

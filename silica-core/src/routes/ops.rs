@@ -610,6 +610,7 @@ pub async fn pairing_claim_handler(
     let device = issued.record;
     let device_token = issued.device_token;
     let worker_control_token = issued.worker_control_token;
+    let hmac_key = issued.hmac_key;
 
     let mut body = serde_json::json!({
         "ok": true,
@@ -620,6 +621,7 @@ pub async fn pairing_claim_handler(
         "deviceId": device.device_id,
         "deviceToken": device_token,
         "workerControlToken": worker_control_token,
+        "hmacKey": hmac_key,
         "scope": device.scope,
         "label": device.label,
     });

@@ -184,6 +184,10 @@ pub struct VerifiedWorkerRecord {
     pub backend_type: Option<String>,
     pub last_seen: Instant,
     pub last_bw_probe: Instant,
+    /// Per-device HMAC key for v11 handshake authentication, or None when the
+    /// worker uses the shared CLUSTER_SECRET (legacy).
+    #[allow(dead_code)]
+    pub hmac_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -200,10 +204,13 @@ impl WorkerRegistry {
         }
     }
 
-    /// Registers or refreshes a worker ONLY after verifying its 32-byte GGUF/RPC v9 handshake.
+    /// Registers or refreshes a worker ONLY after verifying its 32-byte GGUF/RPC v11 handshake.
+    /// When `hmac_key` is provided (per-device key from pairing), it is used instead of the
+    /// shared `CLUSTER_SECRET` for handshake authentication.
     pub async fn register_and_verify(
         &self,
         req: WorkerRegisterRequest,
+        hmac_key: Option<String>,
     ) -> Result<LiveNodeInput, String> {
         // Fail fast on unsupported protocol versions before any probe work.
         if let Some(ver) = req.protocol_version {
@@ -232,7 +239,11 @@ impl WorkerRegistry {
             ));
         }
         let sock_addr = SocketAddr::new(ip, port);
-        enforce_non_loopback_secret_policy(sock_addr, &self.cluster_secret)?;
+        // Use per-device HMAC key when available, fall back to shared CLUSTER_SECRET.
+        let probe_secret = hmac_key
+            .clone()
+            .unwrap_or_else(|| self.cluster_secret.clone());
+        enforce_non_loopback_secret_policy(sock_addr, &probe_secret)?;
 
         let browser_worker = req.worker_kind.as_deref() == Some("browser")
             || req.os_type.eq_ignore_ascii_case("webgpu");
@@ -289,7 +300,7 @@ impl WorkerRegistry {
                 let bg_registry = self.clone();
                 let bg_worker_id = req.id.trim().to_string();
                 let bg_ip = req.ip.clone();
-                let bg_secret = self.cluster_secret.clone();
+                let bg_secret = probe_secret.clone();
                 tokio::spawn(async move {
                     if let Ok(Ok(measured_mbps)) = tokio::task::spawn_blocking(move || {
                         probe_worker_bandwidth(sock_addr, &bg_secret, probe_timeout)
@@ -309,7 +320,7 @@ impl WorkerRegistry {
                     }
                 });
             }
-            let secret = self.cluster_secret.clone();
+            let secret = probe_secret.clone();
             let probe_res = tokio::task::spawn_blocking(move || {
                 probe_worker_handshake(sock_addr, &secret, probe_timeout).or_else(|_| {
                     std::thread::sleep(Duration::from_millis(120));
@@ -367,7 +378,7 @@ impl WorkerRegistry {
                 }
             }
         } else {
-            let secret = self.cluster_secret.clone();
+            let secret = probe_secret.clone();
             tokio::task::spawn_blocking(move || {
                 probe_worker_link_quality(sock_addr, &secret, probe_timeout)
             })
@@ -582,6 +593,7 @@ impl WorkerRegistry {
                 backend_type: req.backend_type.filter(|s| !s.trim().is_empty()),
                 last_seen: Instant::now(),
                 last_bw_probe: bw_probe_ts,
+                hmac_key: hmac_key.clone(),
             },
         );
         Ok(stored_node)
@@ -1271,10 +1283,13 @@ mod tests {
         let registry = WorkerRegistry::new("secret".to_string());
         let mut first = browser_request("worker-a", 50055);
         first.ip = "10.0.0.5".to_string();
-        assert!(registry.register_and_verify(first).await.is_ok());
+        assert!(registry.register_and_verify(first, None).await.is_ok());
         let mut second = browser_request("worker-a", 50055);
         second.ip = "10.0.0.6".to_string();
-        let error = registry.register_and_verify(second).await.unwrap_err();
+        let error = registry
+            .register_and_verify(second, None)
+            .await
+            .unwrap_err();
         assert!(error.contains("already registered"));
     }
 
@@ -1282,11 +1297,11 @@ mod tests {
     async fn allows_loopback_endpoint_move_for_same_worker_id() {
         let registry = WorkerRegistry::new("secret".to_string());
         assert!(registry
-            .register_and_verify(browser_request("adb-worker", 50055))
+            .register_and_verify(browser_request("adb-worker", 50055), None)
             .await
             .is_ok());
         assert!(registry
-            .register_and_verify(browser_request("adb-worker", 50056))
+            .register_and_verify(browser_request("adb-worker", 50056), None)
             .await
             .is_ok());
         let nodes = registry.active_verified_workers().await;
@@ -1302,11 +1317,11 @@ mod tests {
         let registry = WorkerRegistry::new("secret".to_string());
         let mut first = browser_request("lan-worker", 50058);
         first.ip = "192.168.1.12".to_string();
-        assert!(registry.register_and_verify(first).await.is_ok());
+        assert!(registry.register_and_verify(first, None).await.is_ok());
 
         let mut moved = browser_request("lan-worker", 50056);
         moved.ip = "192.168.1.12".to_string();
-        assert!(registry.register_and_verify(moved).await.is_ok());
+        assert!(registry.register_and_verify(moved, None).await.is_ok());
 
         let nodes = registry.active_verified_workers().await;
         let node = nodes
@@ -1325,7 +1340,7 @@ mod tests {
         missing.native_rpc_ready = Some(true);
         missing.ggml_rpc_opcode_ready = Some(true);
         missing.ggml_rpc_port = None;
-        let node = registry.register_and_verify(missing).await.unwrap();
+        let node = registry.register_and_verify(missing, None).await.unwrap();
         assert!(!node.native_rpc_ready);
         assert_eq!(node.ggml_rpc_port, None);
 
@@ -1334,7 +1349,7 @@ mod tests {
         ready.native_rpc_ready = Some(true);
         ready.ggml_rpc_opcode_ready = Some(true);
         ready.ggml_rpc_port = Some(51056);
-        let node = registry.register_and_verify(ready).await.unwrap();
+        let node = registry.register_and_verify(ready, None).await.unwrap();
         assert!(node.native_rpc_ready);
         assert_eq!(node.ggml_rpc_port, Some(51056));
     }
@@ -1345,7 +1360,7 @@ mod tests {
         let mut req = browser_request("browser-handshake", 50057);
         req.native_rpc_ready = Some(true);
         let node = registry
-            .register_and_verify(req)
+            .register_and_verify(req, None)
             .await
             .expect("registration should succeed");
         assert!(!node.native_rpc_ready);
@@ -1356,7 +1371,7 @@ mod tests {
         let registry = WorkerRegistry::new("secret".to_string());
         for id in ["worker-z", "worker-a", "worker-m"] {
             assert!(registry
-                .register_and_verify(browser_request(id, 50055))
+                .register_and_verify(browser_request(id, 50055), None)
                 .await
                 .is_ok());
         }
@@ -1445,7 +1460,7 @@ mod tests {
             ..Default::default()
         };
         let node = registry
-            .register_and_verify(req.clone())
+            .register_and_verify(req.clone(), None)
             .await
             .expect("verified registration");
         assert!(node.rtt_p95_ms >= 48.0, "got rtt {}", node.rtt_p95_ms);
@@ -1455,7 +1470,7 @@ mod tests {
         req.rtt_ms = Some(0.0);
         req.pkt_loss_pct = Some(0.0);
         let recovered = registry
-            .register_and_verify(req)
+            .register_and_verify(req, None)
             .await
             .expect("recovered registration");
         assert!(recovered.rtt_p95_ms > 0.0);
@@ -1530,7 +1545,7 @@ mod tests {
         };
 
         let initial = registry
-            .register_and_verify(base_req.clone())
+            .register_and_verify(base_req.clone(), None)
             .await
             .expect("initial verified registration");
         assert!(initial.bandwidth_mbps > 0.0);
@@ -1550,7 +1565,7 @@ mod tests {
         updated_req.pkt_loss_pct = Some(1.8);
         updated_req.rtt_ms = Some(19.5);
         let refreshed = registry
-            .register_and_verify(updated_req)
+            .register_and_verify(updated_req, None)
             .await
             .expect("busy-probe heartbeat fallback should succeed");
         assert_eq!(refreshed.available_ram_mb, 6000.0);
@@ -1567,7 +1582,7 @@ mod tests {
         let mut overflow_req = base_req.clone();
         overflow_req.available_ram_mb = 99_999.0;
         let clamped_hi = registry
-            .register_and_verify(overflow_req)
+            .register_and_verify(overflow_req, None)
             .await
             .expect("overflow heartbeat should clamp");
         assert_eq!(clamped_hi.available_ram_mb, 12288.0);
@@ -1576,7 +1591,7 @@ mod tests {
         underflow_req.safe_cap_mb = Some(2048.0);
         underflow_req.available_ram_mb = 256.0;
         let clamped_safe = registry
-            .register_and_verify(underflow_req)
+            .register_and_verify(underflow_req, None)
             .await
             .expect("underflow heartbeat should clamp to positive available RAM");
         assert_eq!(clamped_safe.available_ram_mb, 256.0);
@@ -1584,7 +1599,7 @@ mod tests {
         let mut zero_req = base_req.clone();
         zero_req.available_ram_mb = 0.0;
         let preserved_non_zero = registry
-            .register_and_verify(zero_req)
+            .register_and_verify(zero_req, None)
             .await
             .expect("zero available_ram_mb should not drop to 0");
         assert_eq!(preserved_non_zero.available_ram_mb, 256.0);
@@ -1592,11 +1607,14 @@ mod tests {
         // Mismatched port or unverified worker ID must still fail instead of using fallback.
         let mut wrong_port = base_req.clone();
         wrong_port.rpc_port = Some(unused_port);
-        assert!(registry.register_and_verify(wrong_port).await.is_err());
+        assert!(registry
+            .register_and_verify(wrong_port, None)
+            .await
+            .is_err());
 
         let mut unknown = base_req;
         unknown.id = "unverified-worker".to_string();
-        assert!(registry.register_and_verify(unknown).await.is_err());
+        assert!(registry.register_and_verify(unknown, None).await.is_err());
     }
 
     #[test]
@@ -1655,13 +1673,19 @@ mod tests {
         // v10 is too old; master speaks v11 only.
         let mut old_req = browser_request("old-worker", 50055);
         old_req.protocol_version = Some(10);
-        let err = registry.register_and_verify(old_req).await.unwrap_err();
+        let err = registry
+            .register_and_verify(old_req, None)
+            .await
+            .unwrap_err();
         assert!(err.contains("Unsupported worker protocol version 10"));
 
         // v12 is too new; master does not support it yet.
         let mut new_req = browser_request("new-worker", 50056);
         new_req.protocol_version = Some(12);
-        let err = registry.register_and_verify(new_req).await.unwrap_err();
+        let err = registry
+            .register_and_verify(new_req, None)
+            .await
+            .unwrap_err();
         assert!(err.contains("Unsupported worker protocol version 12"));
     }
 
@@ -1671,7 +1695,7 @@ mod tests {
 
         let mut v11_req = browser_request("v11-worker", 50055);
         v11_req.protocol_version = Some(11);
-        assert!(registry.register_and_verify(v11_req).await.is_ok());
+        assert!(registry.register_and_verify(v11_req, None).await.is_ok());
     }
 
     #[tokio::test]
@@ -1681,6 +1705,6 @@ mod tests {
         // Old clients that do not declare a protocol version are still accepted.
         let mut no_ver = browser_request("legacy-worker", 50055);
         no_ver.protocol_version = None;
-        assert!(registry.register_and_verify(no_ver).await.is_ok());
+        assert!(registry.register_and_verify(no_ver, None).await.is_ok());
     }
 }

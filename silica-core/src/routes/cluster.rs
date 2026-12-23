@@ -379,7 +379,14 @@ pub async fn register_worker_handler(
     }
     let requested_id = req.id.clone();
     let previous = state.registry.get_worker(requested_id.trim()).await;
-    match state.registry.register_and_verify(req).await {
+    // Look up per-device HMAC key by device_id; falls back to CLUSTER_SECRET if
+    // the device was paired before per-device HMAC keys were introduced.
+    let hmac_key = if let Some(device_id) = identity.device_id.as_deref() {
+        state.device_tokens.hmac_key_for_device(device_id).await
+    } else {
+        None
+    };
+    match state.registry.register_and_verify(req, hmac_key).await {
         Ok(node) => {
             // Associate the authenticated paired device token with this node id
             // so outbound worker-control calls can present the device's

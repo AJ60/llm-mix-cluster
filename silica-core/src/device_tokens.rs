@@ -24,9 +24,9 @@ pub const DEVICE_TOKEN_PREFIX: &str = "sil_dev_";
 pub const WORKER_CONTROL_TOKEN_PREFIX: &str = "sil_wctl_";
 pub const DEVICE_SCOPE: &str = "device";
 pub const ADMIN_SCOPE: &str = "admin";
-/// On-disk format changed (Vec -> HashMap keyed by token hash, plus
-/// `revoked_at_s`); old files are rejected and the registry starts empty.
-pub const DEVICE_SCHEMA_VERSION: u32 = 2;
+/// On-disk format changed (per-device HMAC key field added); old files are
+/// rejected and the registry starts empty.
+pub const DEVICE_SCHEMA_VERSION: u32 = 3;
 /// Last-seen writes are debounced to once per minute per device.
 const LAST_SEEN_PERSIST_INTERVAL_S: u64 = 60;
 const MAX_LABEL_CHARS: usize = 64;
@@ -52,6 +52,11 @@ pub struct DeviceRecord {
     /// value to authenticate outbound calls. Never exposed via management APIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_control_token: Option<String>,
+    /// Per-device HMAC key derived during pairing claim, used for v11
+    /// handshake authentication instead of the shared `CLUSTER_SECRET`.
+    /// Compromising one phone cannot forge handshakes for another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_key: Option<String>,
     pub created_at_s: u64,
     pub last_used_at_s: u64,
     #[serde(default)]
@@ -238,6 +243,8 @@ pub struct IssuedDeviceTokens {
     pub record: DeviceRecord,
     pub device_token: String,
     pub worker_control_token: String,
+    /// Per-device HMAC key for v11 handshake authentication.
+    pub hmac_key: String,
 }
 
 #[derive(Clone)]
@@ -411,6 +418,7 @@ impl DeviceTokenStore {
     ) -> Result<IssuedDeviceTokens, String> {
         let token = generate_token(DEVICE_TOKEN_PREFIX)?;
         let worker_control_token = generate_token(WORKER_CONTROL_TOKEN_PREFIX)?;
+        let hmac_key = generate_token("sil_hmac_")?;
         let device_id = generate_device_id()?;
         let now = now_epoch_s();
         let token_hash = token_fingerprint(&token);
@@ -425,6 +433,7 @@ impl DeviceTokenStore {
             node_id: node_id.map(|s| s.to_string()),
             token_hash: token_hash.clone(),
             worker_control_token: Some(worker_control_token.clone()),
+            hmac_key: Some(hmac_key.clone()),
             created_at_s: now,
             last_used_at_s: now,
             revoked: false,
@@ -456,6 +465,7 @@ impl DeviceTokenStore {
             record,
             device_token: token,
             worker_control_token,
+            hmac_key,
         })
     }
 
@@ -549,6 +559,7 @@ impl DeviceTokenStore {
     pub async fn rotate(&self, device_id: &str) -> Result<Option<IssuedDeviceTokens>, String> {
         let new_token = generate_token(DEVICE_TOKEN_PREFIX)?;
         let new_worker_control_token = generate_token(WORKER_CONTROL_TOKEN_PREFIX)?;
+        let new_hmac_key = generate_token("sil_hmac_")?;
         let new_hash = token_fingerprint(&new_token);
         let now = now_epoch_s();
         let record = {
@@ -568,6 +579,7 @@ impl DeviceTokenStore {
                 node_id: old_rec.node_id.clone(),
                 token_hash: new_hash.clone(),
                 worker_control_token: Some(new_worker_control_token.clone()),
+                hmac_key: Some(new_hmac_key.clone()),
                 created_at_s: old_rec.created_at_s,
                 last_used_at_s: now,
                 revoked: false,
@@ -581,6 +593,7 @@ impl DeviceTokenStore {
             record,
             device_token: new_token,
             worker_control_token: new_worker_control_token,
+            hmac_key: new_hmac_key,
         }))
     }
 
@@ -642,6 +655,41 @@ impl DeviceTokenStore {
                         .is_some_and(|t| !t.trim().is_empty())
             })
             .and_then(|r| r.worker_control_token.clone())
+    }
+
+    /// Returns the per-device HMAC key for the device with `device_id`, or
+    /// None when the device has no HMAC key (legacy/unpaired device).
+    pub async fn hmac_key_for_device(&self, device_id: &str) -> Option<String> {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read().await;
+        guard
+            .devices
+            .values()
+            .find(|r| !r.revoked && r.device_id == device_id)
+            .and_then(|r| r.hmac_key.clone())
+    }
+
+    /// Returns the per-device HMAC key for the device currently bound to
+    /// `node_id`, or None when the node has no active paired device token.
+    #[allow(dead_code)]
+    pub async fn hmac_key_for_node(&self, node_id: &str) -> Option<String> {
+        let node = node_id.trim();
+        if node.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read().await;
+        guard
+            .devices
+            .values()
+            .find(|r| {
+                !r.revoked
+                    && r.node_id.as_deref() == Some(node)
+                    && r.hmac_key.as_deref().is_some_and(|t| !t.trim().is_empty())
+            })
+            .and_then(|r| r.hmac_key.clone())
     }
 }
 
@@ -859,5 +907,66 @@ mod tests {
             .await
             .expect("issue");
         assert!(issued.record.device_id.starts_with("dev_"));
+    }
+
+    #[tokio::test]
+    async fn issued_records_have_hmac_key() {
+        let store = DeviceTokenStore::in_memory();
+        let issued = store
+            .issue("hmac-test", DEVICE_SCOPE, Some("node-hmac"))
+            .await
+            .expect("issue");
+        assert!(issued.hmac_key.starts_with("sil_hmac_"));
+        assert_ne!(issued.hmac_key, issued.device_token);
+        assert_ne!(issued.hmac_key, issued.worker_control_token);
+
+        // Lookup by device_id
+        let looked_up = store
+            .hmac_key_for_device(&issued.record.device_id)
+            .await
+            .expect("hmac key lookup by device_id");
+        assert_eq!(looked_up, issued.hmac_key);
+
+        // Bind node then lookup by node_id
+        store
+            .bind_node(&issued.record.device_id, "node-hmac")
+            .await
+            .expect("bind");
+        let by_node = store
+            .hmac_key_for_node("node-hmac")
+            .await
+            .expect("hmac key lookup by node_id");
+        assert_eq!(by_node, issued.hmac_key);
+
+        // Unknown device/node returns None
+        assert!(store.hmac_key_for_device("dev-unknown").await.is_none());
+        assert!(store.hmac_key_for_node("node-unknown").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rotate_changes_hmac_key() {
+        let store = DeviceTokenStore::in_memory();
+        let issued = store
+            .issue("rotate-hmac", DEVICE_SCOPE, Some("node-rotate"))
+            .await
+            .expect("issue");
+        let old_hmac = issued.hmac_key.clone();
+        let rotated = store
+            .rotate(&issued.record.device_id)
+            .await
+            .expect("rotate")
+            .expect("existing device");
+        assert_ne!(rotated.hmac_key, old_hmac);
+        assert_ne!(rotated.hmac_key, issued.hmac_key);
+
+        // Old HMAC key no longer matches lookup
+        let looked_up = store
+            .hmac_key_for_device(&issued.record.device_id)
+            .await
+            .expect("new hmac key lookup");
+        assert_ne!(looked_up, old_hmac);
+
+        // New HMAC key works
+        assert_eq!(looked_up, rotated.hmac_key);
     }
 }

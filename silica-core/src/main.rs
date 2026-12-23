@@ -1285,7 +1285,7 @@ mod tests {
         };
         let registered = state
             .registry
-            .register_and_verify(req)
+            .register_and_verify(req, None)
             .await
             .expect("register");
         assert_eq!(registered.os, NodeOs::Linux);
