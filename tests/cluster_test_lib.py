@@ -273,15 +273,16 @@ def provision_worker_tokens(
     label: str | None = None,
     timeout: float = 8.0,
     max_attempts: int = 3,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     """Issue a one-time pairing code and claim per-device worker tokens.
 
-    Returns ``(device_token, worker_control_token)`` for headless worker
-    launch. ``admin_token`` is the master's static ``CLUSTER_API_TOKEN`` when
-    LAN auth is enabled; loopback masters without a token allow the QR
-    endpoint unauthenticated. The claim endpoint itself is public but
-    rate-limited to 10 claims/min per source IP (wall-clock minute bucket),
-    so 429 responses wait out the window and retry.
+    Returns ``(device_token, worker_control_token, hmac_key)`` for headless
+    worker launch (``hmac_key`` is ``""`` if an older master omits it).
+    ``admin_token`` is the master's static ``CLUSTER_API_TOKEN`` when LAN auth
+    is enabled; loopback masters without a token allow the QR endpoint
+    unauthenticated. The claim endpoint itself is public but rate-limited to
+    10 claims/min per source IP (wall-clock minute bucket), so 429 responses
+    wait out the window and retry.
     """
     base = base_url.rstrip("/")
     headers: dict[str, str] = {}
@@ -321,12 +322,13 @@ def provision_worker_tokens(
         )
     device_token = str(claim.get("deviceToken") or "").strip()
     worker_control_token = str(claim.get("workerControlToken") or "").strip()
+    hmac_key = str(claim.get("hmacKey") or "").strip()
     if not device_token or not worker_control_token:
         raise RuntimeError(
             "Pairing claim response is missing per-device tokens "
             f"(keys: {sorted(claim)})"
         )
-    return device_token, worker_control_token
+    return device_token, worker_control_token, hmac_key
 
 
 def build_synthetic_gguf_v3(

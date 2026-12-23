@@ -1,9 +1,13 @@
-//! Per-device bearer token registry with hashed-at-rest tokens.
+//! Per-device bearer token registry with hashed device tokens at rest.
 //!
-//! Tokens are issued once by `/api/pairing/claim`, stored as SHA-256 hashes in
-//! `devices.json` under the per-user config/data directory, and can be revoked
-//! or rotated without affecting other paired devices. The static
-//! `CLUSTER_API_TOKEN` remains the admin credential.
+//! Credentials are issued once by `/api/pairing/claim` and stored in
+//! `devices.json` under the per-user config/data directory (mode `0600` on
+//! Unix). Each device's bearer token is stored only as a SHA-256 `token_hash`
+//! digest; `worker_control_token` and `hmac_key` are stored in plaintext on
+//! disk (protected by file permissions) because the master must present or use
+//! the raw values for outbound worker-control bearer auth and v11 HMAC
+//! handshake probing. Devices can be revoked or rotated without affecting other
+//! paired devices. The static `CLUSTER_API_TOKEN` remains the admin credential.
 //!
 //! The registry is keyed by token hash so bearer verification is O(1) and runs
 //! under a read lock. Device-scoped mutations (revoke/rotate/bind) are rare and
@@ -16,16 +20,21 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+
+static NEXT_DEVICES_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const DEVICE_TOKEN_PREFIX: &str = "sil_dev_";
 pub const WORKER_CONTROL_TOKEN_PREFIX: &str = "sil_wctl_";
 pub const DEVICE_SCOPE: &str = "device";
 pub const ADMIN_SCOPE: &str = "admin";
-/// On-disk format changed (per-device HMAC key field added); old files are
-/// rejected and the registry starts empty.
+/// Schema v3 adds the optional per-device `hmac_key` field. Schema v2 files
+/// load cleanly with `hmac_key: None`, and schema v1 (`Vec<DeviceRecord>`)
+/// files are migrated to the `HashMap` layout. Files with a version newer than
+/// `DEVICE_SCHEMA_VERSION` are rejected and the registry starts empty.
 pub const DEVICE_SCHEMA_VERSION: u32 = 3;
 /// Last-seen writes are debounced to once per minute per device.
 const LAST_SEEN_PERSIST_INTERVAL_S: u64 = 60;
@@ -250,6 +259,7 @@ pub struct IssuedDeviceTokens {
 #[derive(Clone)]
 pub struct DeviceTokenStore {
     inner: Arc<RwLock<DeviceFile>>,
+    save_lock: Arc<Mutex<()>>,
     path: Option<PathBuf>,
 }
 
@@ -263,21 +273,22 @@ impl DeviceTokenStore {
     pub fn in_memory() -> Self {
         Self {
             inner: Arc::new(RwLock::new(DeviceFile::default())),
+            save_lock: Arc::new(Mutex::new(())),
             path: None,
         }
     }
 
-    /// Loads hashed device records from disk. A corrupt file or a file written
-    /// by a newer schema version is logged and treated as empty (tokens can be
-    /// re-issued through pairing). Schema v1 (`Vec<DeviceRecord>`) files are
-    /// migrated to the current v2 format (`HashMap<String, DeviceRecord>`).
+    /// Loads device records from disk. A corrupt file or a file written by a
+    /// newer schema version (> `DEVICE_SCHEMA_VERSION`) is logged and treated
+    /// as empty (tokens can be re-issued through pairing). Schema v2 files are
+    /// accepted with `hmac_key: None`, and schema v1 (`Vec<DeviceRecord>`)
+    /// files are migrated to the `HashMap<String, DeviceRecord>` layout.
     pub fn load_or_default(path: PathBuf) -> Self {
         let data = match fs::read_to_string(&path) {
             Ok(raw) => {
-                // First try the current schema (v2 HashMap-based format).
+                // First try the HashMap-based schema (v2/v3).
                 match serde_json::from_str::<DeviceFile>(&raw) {
                     Ok(file) => {
-                        eprintln!("DEBUG DeviceFile OK, devices={}", file.devices.len());
                         if file.schema_version > DEVICE_SCHEMA_VERSION {
                             tracing::warn!(
                                 "Device token registry {} is from a newer schema ({} > {}); starting with an empty registry",
@@ -293,13 +304,13 @@ impl DeviceTokenStore {
                     Err(_) => match serde_json::from_str::<DeviceFileV1>(&raw) {
                         Ok(v1) => {
                             tracing::info!(
-                                "Migrating device token registry {} from schema v1 to v2",
-                                path.display()
+                                "Migrating device token registry {} from schema v1 to v{}",
+                                path.display(),
+                                DEVICE_SCHEMA_VERSION
                             );
                             migrate_v1_to_v2(v1)
                         }
                         Err(err) => {
-                            eprintln!("DEBUG V1 failed: {}", err);
                             tracing::warn!(
                                 "Failed to parse device token registry {}: {}; starting with an empty registry",
                                 path.display(),
@@ -322,6 +333,7 @@ impl DeviceTokenStore {
         };
         Self {
             inner: Arc::new(RwLock::new(data)),
+            save_lock: Arc::new(Mutex::new(())),
             path: Some(path),
         }
     }
@@ -333,14 +345,36 @@ impl DeviceTokenStore {
                     .map_err(|e| format!("create_dir_all(devices) failed: {e}"))?;
             }
         }
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), now_epoch_s()));
+        let seq = NEXT_DEVICES_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!(
+            "json.{}.{}.{}.tmp",
+            std::process::id(),
+            now_epoch_s(),
+            seq
+        ));
         let serialized = serde_json::to_string_pretty(file)
             .map_err(|e| format!("serialize devices failed: {e}"))?;
-        fs::write(&tmp, serialized).map_err(|e| format!("write devices failed: {e}"))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("open devices temp file failed: {e}"))?;
+            if let Err(e) = f.write_all(serialized.as_bytes()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("write devices failed: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(e) = fs::write(&tmp, serialized) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("write devices failed: {e}"));
+            }
         }
         if let Err(err) = fs::rename(&tmp, path) {
             if path.exists() {
@@ -358,6 +392,8 @@ impl DeviceTokenStore {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
+        // Lock order is always save_lock -> inner so snapshots hit disk in order.
+        let _save_guard = self.save_lock.lock().await;
         let snapshot = self.inner.read().await.clone();
         tokio::task::spawn_blocking(move || Self::write_file(&path, &snapshot))
             .await
@@ -493,22 +529,33 @@ impl DeviceTokenStore {
             let changed = now.saturating_sub(rec.last_used_at_s) >= LAST_SEEN_PERSIST_INTERVAL_S;
             (rec.clone(), changed)
         };
-        // Phase 2: write lock — update last_used_at_s only if needed.
+        // Phase 2: serialize persistence and re-check revocation & debounce under write lock.
         if changed {
-            let mut guard = self.inner.write().await;
-            if let Some(rec) = guard.devices.get_mut(&candidate_hash) {
-                if !rec.revoked {
-                    rec.last_used_at_s = now;
+            let _save_guard = self.save_lock.lock().await;
+            let (updated_record, snapshot_opt) = {
+                let mut guard = self.inner.write().await;
+                let rec = match guard.devices.get_mut(&candidate_hash) {
+                    Some(r) if !r.revoked => r,
+                    _ => return None,
+                };
+                if now.saturating_sub(rec.last_used_at_s) < LAST_SEEN_PERSIST_INTERVAL_S {
+                    return Some(rec.clone());
                 }
-            }
-            let snapshot = guard.clone();
-            drop(guard);
-            let Some(path) = self.path.clone() else {
-                return Some(record);
+                rec.last_used_at_s = now;
+                let updated = rec.clone();
+                let snapshot = if self.path.is_some() {
+                    Some(guard.clone())
+                } else {
+                    None
+                };
+                (updated, snapshot)
             };
-            tokio::task::spawn_blocking(move || Self::write_file(&path, &snapshot))
-                .await
-                .ok();
+            if let (Some(path), Some(snapshot)) = (self.path.clone(), snapshot_opt) {
+                tokio::task::spawn_blocking(move || Self::write_file(&path, &snapshot))
+                    .await
+                    .ok();
+            }
+            return Some(updated_record);
         }
         Some(record)
     }
@@ -531,27 +578,37 @@ impl DeviceTokenStore {
     }
 
     pub async fn revoke(&self, device_id: &str) -> Result<bool, String> {
-        let (found, _now) = {
+        let rollback = {
             let mut guard = self.inner.write().await;
             let now = now_epoch_s();
             Self::prune_revoked(&mut guard, now);
-            let found = match guard.devices.values().find(|r| r.device_id == device_id) {
+            match guard.devices.values().find(|r| r.device_id == device_id) {
                 Some(rec) => {
                     let hash = rec.token_hash.clone();
+                    let prev = (rec.revoked, rec.revoked_at_s);
                     if let Some(rec) = guard.devices.get_mut(&hash) {
                         rec.revoked = true;
                         rec.revoked_at_s = Some(now);
                     }
-                    true
+                    Some((hash, prev))
                 }
-                None => false,
-            };
-            (found, now)
+                None => None,
+            }
         };
-        if found {
-            self.persist().await?;
+        let Some((hash, (prev_revoked, prev_revoked_at_s))) = rollback else {
+            return Ok(false);
+        };
+        if let Err(err) = self.persist().await {
+            let mut guard = self.inner.write().await;
+            if let Some(rec) = guard.devices.get_mut(&hash) {
+                if rec.device_id == device_id {
+                    rec.revoked = prev_revoked;
+                    rec.revoked_at_s = prev_revoked_at_s;
+                }
+            }
+            return Err(err);
         }
-        Ok(found)
+        Ok(true)
     }
 
     /// Rotates the token for an existing device id. Returns the new raw tokens
@@ -562,9 +619,9 @@ impl DeviceTokenStore {
         let new_hmac_key = generate_token("sil_hmac_")?;
         let new_hash = token_fingerprint(&new_token);
         let now = now_epoch_s();
-        let record = {
+        let (old_hash, old_rec, record) = {
             let mut guard = self.inner.write().await;
-            // Capture the old record (for its non-credential fields) before removal.
+            // Capture the old record (for rollback and non-credential fields) before removal.
             let old_rec = match guard.devices.values().find(|r| r.device_id == device_id) {
                 Some(r) => r.clone(),
                 None => return Ok(None),
@@ -586,9 +643,20 @@ impl DeviceTokenStore {
                 revoked_at_s: None,
             };
             guard.devices.insert(new_hash.clone(), new_record.clone());
-            new_record
+            (old_hash, old_rec, new_record)
         };
-        self.persist().await?;
+        if let Err(err) = self.persist().await {
+            let mut guard = self.inner.write().await;
+            if guard
+                .devices
+                .get(&new_hash)
+                .is_some_and(|r| r.device_id == device_id)
+            {
+                guard.devices.remove(&new_hash);
+                guard.devices.entry(old_hash).or_insert(old_rec);
+            }
+            return Err(err);
+        }
         Ok(Some(IssuedDeviceTokens {
             record,
             device_token: new_token,
@@ -657,8 +725,23 @@ impl DeviceTokenStore {
             .and_then(|r| r.worker_control_token.clone())
     }
 
+    /// Returns the device id of the active (non-revoked) paired device bound to
+    /// `node_id`, or None when the node has no active owner.
+    pub async fn owner_device_id_for_node(&self, node_id: &str) -> Option<String> {
+        let node = node_id.trim();
+        if node.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read().await;
+        guard
+            .devices
+            .values()
+            .find(|r| !r.revoked && r.node_id.as_deref() == Some(node))
+            .map(|r| r.device_id.clone())
+    }
+
     /// Returns the per-device HMAC key for the device with `device_id`, or
-    /// None when the device has no HMAC key (legacy/unpaired device).
+    /// None when the device has no non-empty HMAC key (legacy/unpaired device).
     pub async fn hmac_key_for_device(&self, device_id: &str) -> Option<String> {
         let device_id = device_id.trim();
         if device_id.is_empty() {
@@ -668,13 +751,16 @@ impl DeviceTokenStore {
         guard
             .devices
             .values()
-            .find(|r| !r.revoked && r.device_id == device_id)
+            .find(|r| {
+                !r.revoked
+                    && r.device_id == device_id
+                    && r.hmac_key.as_deref().is_some_and(|t| !t.trim().is_empty())
+            })
             .and_then(|r| r.hmac_key.clone())
     }
 
     /// Returns the per-device HMAC key for the device currently bound to
     /// `node_id`, or None when the node has no active paired device token.
-    #[allow(dead_code)]
     pub async fn hmac_key_for_node(&self, node_id: &str) -> Option<String> {
         let node = node_id.trim();
         if node.is_empty() {

@@ -145,8 +145,8 @@ class WorkerRuntimeSupervisor(
         val ticket = generation.incrementAndGet()
         return mutex.withLock {
             if (isStale(ticket)) return@withLock
-            runCatching { ops.quiesce() }
-            runCatching { ops.teardown(reason) }
+            runSafe { ops.quiesce() }
+            runSafe { ops.teardown(reason) }
             publish(ticket, SupervisorState(SupervisorPhase.Idle, detail = reason, sinceEpochMs = clock()))
         }
     }
@@ -179,7 +179,7 @@ class WorkerRuntimeSupervisor(
     suspend fun onTransportChange() {
         mutex.withLock {
             if (_state.value.phase != SupervisorPhase.Running) return@withLock
-            runCatching { ops.register() }
+            runSafe { ops.register() }
         }
     }
 
@@ -233,10 +233,10 @@ class WorkerRuntimeSupervisor(
             attempt++
 
             publish(ticket, phase(SupervisorPhase.Quiescing, masterHostPort, attempt, triggerReason, now))
-            runCatching { ops.quiesce() }
+            runSafe { ops.quiesce() }
 
             publish(ticket, phase(SupervisorPhase.Stopping, masterHostPort, attempt, triggerReason, now))
-            runCatching { ops.teardown("supervisor teardown (attempt $attempt)") }
+            runSafe { ops.teardown("supervisor teardown (attempt $attempt)") }
 
             // Single-runtime guard: never bind over a live process.
             if (ops.isAlive()) {
@@ -250,7 +250,7 @@ class WorkerRuntimeSupervisor(
             }
 
             publish(ticket, phase(SupervisorPhase.Binding, masterHostPort, attempt, triggerReason, clock()))
-            val bind = runCatching { ops.bind() }
+            val bind = runSafe { ops.bind() }
                 .getOrElse { BindOutcome.Failed(it.message ?: "bind threw") }
             if (bind is BindOutcome.Failed) {
                 lastError = bind.reason
@@ -266,10 +266,20 @@ class WorkerRuntimeSupervisor(
             if (isStale(ticket)) return _state.value.phase == SupervisorPhase.Running
 
             publish(ticket, phase(SupervisorPhase.Registering, masterHostPort, attempt, triggerReason, clock()))
-            runCatching { ops.register() }
+            val registerRes = runSafe { ops.register() }
+            if (registerRes.isFailure) {
+                lastError = registerRes.exceptionOrNull()?.message ?: "register failed"
+                if (isStale(ticket)) return _state.value.phase == SupervisorPhase.Running
+                if (!bounded) {
+                    publish(ticket, SupervisorState(SupervisorPhase.Idle, masterHostPort, attempt, lastError, clock()))
+                    return false
+                }
+                sleep(backoffFor(attempt))
+                continue
+            }
 
             publish(ticket, phase(SupervisorPhase.Heartbeating, masterHostPort, attempt, triggerReason, clock()))
-            runCatching { ops.resumeHeartbeat() }
+            runSafe { ops.resumeHeartbeat() }
 
             publish(ticket, phase(SupervisorPhase.Running, masterHostPort, attempt, null, clock()))
             return true
@@ -295,17 +305,27 @@ class WorkerRuntimeSupervisor(
         val previous = _state.value
         _state.value = newState
         if (previous.phase != newState.phase || previous.detail != newState.detail || previous.attempt != newState.attempt) {
-            runCatching { onStateChange(newState) }
+            try {
+                onStateChange(newState)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Observability callback must never break the supervisor state machine.
+            }
         }
     }
 
     private fun isStale(ticket: Long): Boolean = generation.get() != ticket
 
-    private suspend fun safeDefer(): String? = try {
-        ops.deferReason()
+    private inline fun <T> runSafe(block: () -> T): Result<T> = try {
+        Result.success(block())
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
-        null
+    } catch (e: Exception) {
+        Result.failure(e)
     }
+
+    private suspend fun safeDefer(): String? = runSafe {
+        ops.deferReason()
+    }.getOrNull()
 }

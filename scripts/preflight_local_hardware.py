@@ -80,14 +80,22 @@ def main():
     else:
         runtime = version.get("runtime", health.get("runtime", "unknown")) if st_v == 200 else health.get("runtime", "unknown")
         proto_v = health.get("rpcProtocolVersion") or 11
-        print(f"[PASS] Master Online       : {health.get('service')} ({runtime}, protocol v{proto_v})")
+        ready = health.get("ready")
+        verified_cnt = health.get("verifiedWorkers")
+        degraded = health.get("degradedReasons") or []
+        print(
+            f"[PASS] Master Online       : {health.get('service')} ({runtime}, protocol v{proto_v}, "
+            f"ready={ready}, verifiedWorkers={verified_cnt})"
+        )
+        if degraded:
+            print(f"[INFO] Health Degraded     : {', '.join(str(r) for r in degraded)}")
 
-    # 2. Beacon v9/v11 (Rust clusterd advertises protocolVersion=11, handshakeVersion=11)
+    # 2. Beacon v11 (Rust clusterd advertises protocolVersion=11, handshakeVersion=11 only)
     st_b, beacon = http_json(base_url, "/api/cluster/beacon", token)
     proto_ver = beacon.get("protocolVersion")
     hs_ver = beacon.get("handshakeVersion") or proto_ver
-    if st_b != 200 or proto_ver not in (9, 10, 11) or not beacon.get("ok"):
-        failures.append(f"/api/cluster/beacon invalid: HTTP {st_b} {beacon}")
+    if st_b != 200 or proto_ver != 11 or not beacon.get("ok"):
+        failures.append(f"/api/cluster/beacon invalid (expected protocolVersion=11): HTTP {st_b} {beacon}")
     else:
         print(f"[PASS] Discovery Beacon    : RPC v{proto_ver} (handshake v{hs_ver}) on masterPort={beacon.get('masterPort')}")
 

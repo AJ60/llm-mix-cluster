@@ -25,6 +25,7 @@ class MasterRegistrationLoopTest {
               "deviceId": "dev_abc",
               "deviceToken": "sil_dev_per_device",
               "workerControlToken": "sil_wctl_per_device",
+              "hmacKey": "hmac_per_device_key",
               "scope": "device"
             }
             """.trimIndent()
@@ -32,6 +33,7 @@ class MasterRegistrationLoopTest {
         assertTrue(result.ok)
         assertEquals("sil_dev_per_device", result.apiToken)
         assertEquals("sil_wctl_per_device", result.workerControlToken)
+        assertEquals("hmac_per_device_key", result.hmacKey)
         assertEquals("192.168.1.25:3000", result.endpoint)
         assertEquals(50055, result.rpcPort)
         assertNull(result.clusterSecret)

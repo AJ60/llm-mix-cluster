@@ -7,6 +7,15 @@ use crate::memory_policy::{
     SAFE_RAM_PERCENT_DEFAULT,
 };
 
+/// Returns true when a node's reported VRAM comes from a unified/integrated GPU
+/// sharing system RAM (APU / Apple Silicon / iGPU-only host), so VRAM and RAM
+/// caps must not be double-counted.
+pub(super) fn is_uma_node(node: &LiveNodeInput) -> bool {
+    node.vram_total_mb > 0.0
+        && !node.local_gpus.is_empty()
+        && !node.local_gpus.iter().any(|g| g.is_discrete)
+}
+
 /// Evaluates non-root safe physical memory cap:
 /// - Android: <= `safe_ram_percent_override` (clamped 25..=50, default 45) of physical MemTotal,
 ///   <= 80% MemAvailable minus reserve, AND <= MemAvailable - 512 MB (0 when avail <= 768 MB).
@@ -88,7 +97,12 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             } else {
                 0.0
             };
-            (ram_cap, vram_cap)
+            if is_uma_node(node) {
+                let capped_vram = vram_cap.min(ram_cap);
+                ((ram_cap - capped_vram).max(0.0), capped_vram)
+            } else {
+                (ram_cap, vram_cap)
+            }
         }
         NodeOs::Linux | NodeOs::EdgeArm | NodeOs::WebGPU => {
             let ram_cap = desktop_safe_ram_cap_mb(node.os, node.total_ram_mb, eff_avail_mb);
@@ -98,7 +112,12 @@ pub fn compute_safe_caps(node: &LiveNodeInput) -> (f64, f64, ThermalState) {
             } else {
                 0.0
             };
-            (ram_cap, vram_cap)
+            if is_uma_node(node) {
+                let capped_vram = vram_cap.min(ram_cap);
+                ((ram_cap - capped_vram).max(0.0), capped_vram)
+            } else {
+                (ram_cap, vram_cap)
+            }
         }
     };
 

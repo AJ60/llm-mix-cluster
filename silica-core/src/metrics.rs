@@ -1,9 +1,9 @@
 //! Prometheus metrics for the Silica master.
 //!
-//! Metrics are registered in the global Prometheus registry and exposed via the
-//! `/metrics` HTTP endpoint in Prometheus text format.
+//! Metrics are registered in a per-instance Prometheus registry and exposed via
+//! the `/metrics` HTTP endpoint in Prometheus text format.
 
-use prometheus::{register, Histogram, HistogramOpts, IntCounter, IntGauge};
+use prometheus::{Histogram, HistogramOpts, IntCounter, IntGauge, Registry};
 use std::sync::OnceLock;
 
 /// Global metrics registry, initialized once in `main()`.
@@ -16,6 +16,7 @@ static METRICS: OnceLock<Metrics> = OnceLock::new();
 /// kept for future instrumentation and are allowed dead code.
 #[allow(dead_code)]
 pub(crate) struct Metrics {
+    registry: Registry,
     /// Total HTTP requests served.
     pub http_requests_total: IntCounter,
     /// Total HTTP request duration seconds.
@@ -40,59 +41,60 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Create each metric, then register a clone into the global registry.
-        // The local handle is kept so the master can increment/observe it.
+        let registry = Registry::new();
+
         let http_requests_total =
             IntCounter::new("silica_http_requests_total", "Total HTTP requests served")?;
-        register(Box::new(http_requests_total.clone()))?;
+        registry.register(Box::new(http_requests_total.clone()))?;
 
         let http_request_duration_seconds = Histogram::with_opts(HistogramOpts::new(
             "silica_http_request_duration_seconds",
             "HTTP request duration seconds",
         ))?;
-        register(Box::new(http_request_duration_seconds.clone()))?;
+        registry.register(Box::new(http_request_duration_seconds.clone()))?;
 
         let auth_failures_total = IntCounter::new(
             "silica_auth_failures_total",
             "Total authentication/authorization failures",
         )?;
-        register(Box::new(auth_failures_total.clone()))?;
+        registry.register(Box::new(auth_failures_total.clone()))?;
 
         let handshake_failures_total = IntCounter::new(
             "silica_handshake_failures_total",
             "Total rejected v11 handshake probes",
         )?;
-        register(Box::new(handshake_failures_total.clone()))?;
+        registry.register(Box::new(handshake_failures_total.clone()))?;
 
         let worker_registrations_total = IntCounter::new(
             "silica_worker_registrations_total",
             "Total worker registrations accepted",
         )?;
-        register(Box::new(worker_registrations_total.clone()))?;
+        registry.register(Box::new(worker_registrations_total.clone()))?;
 
         let workers_total = IntGauge::new("silica_workers_total", "Currently verified workers")?;
-        register(Box::new(workers_total.clone()))?;
+        registry.register(Box::new(workers_total.clone()))?;
 
         let reloads_total = IntCounter::new("silica_reloads_total", "Total engine reloads")?;
-        register(Box::new(reloads_total.clone()))?;
+        registry.register(Box::new(reloads_total.clone()))?;
 
         let reload_duration_seconds = Histogram::with_opts(HistogramOpts::new(
             "silica_reload_duration_seconds",
             "Engine reload duration seconds",
         ))?;
-        register(Box::new(reload_duration_seconds.clone()))?;
+        registry.register(Box::new(reload_duration_seconds.clone()))?;
 
         let pairing_claims_total =
             IntCounter::new("silica_pairing_claims_total", "Total pairing claims issued")?;
-        register(Box::new(pairing_claims_total.clone()))?;
+        registry.register(Box::new(pairing_claims_total.clone()))?;
 
         let pairing_revocations_total = IntCounter::new(
             "silica_pairing_revocations_total",
             "Total pairing revocations",
         )?;
-        register(Box::new(pairing_revocations_total.clone()))?;
+        registry.register(Box::new(pairing_revocations_total.clone()))?;
 
         Ok(Self {
+            registry,
             http_requests_total,
             http_request_duration_seconds,
             auth_failures_total,
@@ -106,13 +108,19 @@ impl Metrics {
         })
     }
 
-    /// Returns the Prometheus text exposition format for all metrics.
+    /// Returns the Prometheus text exposition format for all metrics in this registry.
     pub fn gather(&self) -> String {
         use prometheus::Encoder;
         let mut buffer = Vec::new();
         let encoder = prometheus::TextEncoder::new();
-        encoder.encode(&prometheus::gather(), &mut buffer).unwrap();
-        String::from_utf8(buffer).unwrap()
+        if let Err(err) = encoder.encode(&self.registry.gather(), &mut buffer) {
+            tracing::warn!("Failed to encode Prometheus metrics: {}", err);
+            return String::new();
+        }
+        String::from_utf8(buffer).unwrap_or_else(|err| {
+            tracing::warn!("Prometheus metrics output was not valid UTF-8: {}", err);
+            String::new()
+        })
     }
 }
 
@@ -125,57 +133,85 @@ pub(crate) fn init() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-/// Returns the global metrics instance (panics if not initialized).
-pub(crate) fn get() -> &'static Metrics {
-    METRICS
-        .get()
-        .expect("metrics not initialized; call metrics::init() first")
+/// Returns the gathered Prometheus text format, or empty string if uninitialized.
+pub(crate) fn gather_text() -> String {
+    METRICS.get().map(Metrics::gather).unwrap_or_default()
 }
 
-/// Increment `http_requests_total`.
-#[allow(dead_code)]
+/// Increment `http_requests_total` (no-op if metrics are uninitialized).
 pub(crate) fn http_requests_total_inc() {
-    get().http_requests_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.http_requests_total.inc();
+    }
 }
 
-/// Increment `auth_failures_total`.
-#[allow(dead_code)]
+/// Observe an HTTP request duration in seconds (no-op if metrics are uninitialized).
+pub(crate) fn http_request_duration_observe(secs: f64) {
+    if secs.is_finite() && secs >= 0.0 {
+        if let Some(m) = METRICS.get() {
+            m.http_request_duration_seconds.observe(secs);
+        }
+    }
+}
+
+/// Increment `auth_failures_total` (no-op if metrics are uninitialized).
 pub(crate) fn auth_failures_total_inc() {
-    get().auth_failures_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.auth_failures_total.inc();
+    }
 }
 
-/// Increment `handshake_failures_total`.
-#[allow(dead_code)]
+/// Increment `handshake_failures_total` (no-op if metrics are uninitialized).
 pub(crate) fn handshake_failures_total_inc() {
-    get().handshake_failures_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.handshake_failures_total.inc();
+    }
 }
 
-/// Increment `worker_registrations_total`.
+/// Increment `worker_registrations_total` (no-op if metrics are uninitialized).
 pub(crate) fn worker_registrations_total_inc() {
-    get().worker_registrations_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.worker_registrations_total.inc();
+    }
 }
 
-/// Set `workers_total` to the given value.
+/// Set `workers_total` to the given value (no-op if metrics are uninitialized).
 pub(crate) fn workers_total_set(val: i64) {
-    get().workers_total.set(val);
+    if let Some(m) = METRICS.get() {
+        m.workers_total.set(val);
+    }
 }
 
-/// Increment `reloads_total`.
+/// Increment `reloads_total` (no-op if metrics are uninitialized).
 #[allow(dead_code)]
 pub(crate) fn reloads_total_inc() {
-    get().reloads_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.reloads_total.inc();
+    }
 }
 
-/// Increment `pairing_claims_total`.
+/// Observe an engine reload duration in seconds (no-op if metrics are uninitialized).
 #[allow(dead_code)]
+pub(crate) fn reload_duration_observe(secs: f64) {
+    if secs.is_finite() && secs >= 0.0 {
+        if let Some(m) = METRICS.get() {
+            m.reload_duration_seconds.observe(secs);
+        }
+    }
+}
+
+/// Increment `pairing_claims_total` (no-op if metrics are uninitialized).
 pub(crate) fn pairing_claims_total_inc() {
-    get().pairing_claims_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.pairing_claims_total.inc();
+    }
 }
 
-/// Increment `pairing_revocations_total`.
-#[allow(dead_code)]
+/// Increment `pairing_revocations_total` (no-op if metrics are uninitialized).
 pub(crate) fn pairing_revocations_total_inc() {
-    get().pairing_revocations_total.inc();
+    if let Some(m) = METRICS.get() {
+        m.pairing_revocations_total.inc();
+    }
 }
 
 #[cfg(test)]
@@ -193,5 +229,15 @@ mod tests {
         assert!(text.contains("silica_worker_registrations_total"));
         assert!(text.contains("silica_workers_total 3"));
         assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn multiple_metrics_instances_do_not_collide() {
+        let a = Metrics::new().expect("first metrics registry");
+        let b = Metrics::new().expect("second metrics registry");
+        a.workers_total.set(2);
+        b.workers_total.set(5);
+        assert!(a.gather().contains("silica_workers_total 2"));
+        assert!(b.gather().contains("silica_workers_total 5"));
     }
 }

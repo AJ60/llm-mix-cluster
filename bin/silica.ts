@@ -153,14 +153,39 @@ async function handleRun(args: string[]) {
   console.log(`[*] RPC Listener     : ${bindHost}:${port} (-c persistent tensor cache enabled)`);
   console.log(`========================================================================`);
 
+  const clusterdCandidates = [
+    path.resolve(__dirname, '..', 'silica-core', 'target', 'release', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
+    path.resolve(__dirname, '..', 'silica-core', 'target', 'debug', process.platform === 'win32' ? 'clusterd.exe' : 'clusterd'),
+  ];
+  const clusterdBin = clusterdCandidates.find((candidate) => fs.existsSync(candidate));
   const foundBin = resolveBinaryOnPath(['ggml-rpc-server', 'rpc-server']);
 
   const cacheStats = getTensorCacheStats();
   console.log(`[Cache] Persistent tensor cache: ${cacheStats.dir}`);
   console.log(`[Cache] Pre-cached shards: ${cacheStats.layerCount} (${cacheStats.totalMb} MB)`);
 
+  if (clusterdBin && !foundBin) {
+    console.log(`[*] Launching clusterd worker mode (${path.basename(clusterdBin)}) against ${master}...`);
+    const workerArgs = ['worker', '--master', master, '--bind', bindHost, '--rpc-port', String(port)];
+    const workerChild = spawn(clusterdBin, workerArgs, {
+      cwd: cacheStats.dir,
+      stdio: 'inherit',
+      env: { ...process.env, CLUSTER_SECRET: secret },
+    });
+    workerChild.on('exit', (code) => process.exit(code ?? 0));
+    process.on('SIGINT', () => {
+      console.log('\n[*] Shutting down worker daemon...');
+      workerChild.kill('SIGTERM');
+    });
+    return;
+  }
+
   let rpcChild: ReturnType<typeof spawn> | null = null;
+  if (clusterdBin) {
+    console.log(`[*] Tip: prefer '${path.basename(clusterdBin)} worker --master ${master} --rpc-port ${port}' for integrated control-plane management.`);
+  }
   if (foundBin) {
+    console.warn(`[WARN] Raw ${path.basename(foundBin)} does NOT expose the v11 HMAC handshake listener; master v11 probes will reject it unless wrapped or paired with a v11 shim.`);
     console.log(`[*] Launching native ${path.basename(foundBin)} on ${bindHost}:${port} with -c cache...`);
     rpcChild = spawn(foundBin, ['-H', bindHost, '-p', String(port), '-t', '4', '-c'], {
       cwd: cacheStats.dir,
@@ -179,11 +204,12 @@ async function handleRun(args: string[]) {
 
   // Register with Master (matches silica-core WorkerRegisterRequest camelCase DTO)
   const registerPayload = {
-    nodeId: `worker-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    id: `worker-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
     label: name,
     osType,
     ip: '127.0.0.1',
     rpcPort: port,
+    protocolVersion: 11,
     linkType: 'Local',
     totalRamMb: Math.round(os.totalmem() / (1024 * 1024)),
     availableRamMb: Math.round(os.freemem() / (1024 * 1024)),
@@ -367,6 +393,11 @@ async function handleDoctor(args: string[]) {
     check('RPC protocol v11 advertised', healthData?.rpcProtocolVersion === 11, String(healthData?.rpcProtocolVersion ?? 'missing'));
     check('Engine status reported', typeof healthData?.engineRunning === 'boolean', String(healthData?.engineRunning ?? 'missing'));
     check('Draining state reported', typeof healthData?.draining === 'boolean', String(healthData?.draining ?? 'missing'));
+    check('Readiness state reported', typeof healthData?.ready === 'boolean', String(healthData?.ready ?? 'missing'));
+    check('Verified workers count reported', typeof healthData?.verifiedWorkers === 'number', String(healthData?.verifiedWorkers ?? 'missing'));
+    if (Array.isArray(healthData?.degradedReasons) && healthData.degradedReasons.length > 0) {
+      warn('Master reports degraded reasons', healthData.degradedReasons.join(', '));
+    }
   }
 
   // 3. Metrics endpoint
@@ -378,19 +409,35 @@ async function handleDoctor(args: string[]) {
   check('/metrics endpoint available', metricsReachable);
 
   // 4. Auth configuration
+  let masterHost = '';
+  let masterPort = 3000;
+  try {
+    const parsedUrl = new URL(master);
+    masterHost = parsedUrl.hostname.toLowerCase();
+    masterPort = parsedUrl.port
+      ? Number(parsedUrl.port)
+      : parsedUrl.protocol === 'https:'
+        ? 443
+        : 80;
+  } catch {
+    warn('Master URL could not be parsed cleanly', master);
+  }
+  const bindIsLoopback =
+    masterHost === '127.0.0.1' ||
+    masterHost === 'localhost' ||
+    masterHost === '::1' ||
+    masterHost === '[::1]';
   const apiToken = process.env.CLUSTER_API_TOKEN?.trim();
   const clusterSecret = process.env.CLUSTER_SECRET?.trim();
   const isDefaultSecret = !clusterSecret || clusterSecret === 'clusterd-default-hmac-key';
-  check('CLUSTER_API_TOKEN set', !!apiToken, apiToken ? '(present)' : 'not set');
-  if (masterReachable && healthData) {
-    const bindIsLoopback = master.includes('127.0.0.1') || master.includes('localhost');
-    if (!bindIsLoopback && !apiToken) {
-      failures++;
-      console.log('  [FAIL] CLUSTER_API_TOKEN required for non-loopback master');
-    } else if (!bindIsLoopback && apiToken) {
-      passes++;
-      console.log('  [OK] CLUSTER_API_TOKEN set for non-loopback master');
-    }
+  if (apiToken) {
+    passes++;
+    console.log('  [OK] CLUSTER_API_TOKEN set');
+  } else if (bindIsLoopback) {
+    console.log('  [INFO] CLUSTER_API_TOKEN not set (allowed for loopback dev)');
+  } else {
+    failures++;
+    console.log('  [FAIL] CLUSTER_API_TOKEN required for non-loopback master');
   }
   if (isDefaultSecret) {
     warnings++;
@@ -424,13 +471,12 @@ async function handleDoctor(args: string[]) {
     // Android devices
     if (adbPath) {
       try {
-        const { execSync } = await import('child_process');
-        const out = execSync(`${adbPath} devices`, { encoding: 'utf8', timeout: 5000 });
+        const { execFileSync } = await import('child_process');
+        const out = execFileSync(adbPath, ['devices'], { encoding: 'utf8', timeout: 5000 });
         const lines = out.trim().split('\n').slice(1);
         const devices = lines.filter((l: string) => l.trim().endsWith('device')).map((l: string) => l.split(/\s+/)[0]);
         check(`Android devices found (${devices.length})`, devices.length > 0, devices.length ? devices.join(', ') : 'none');
         if (devices.length > 0) {
-          passes++;
           console.log(`  [INFO] Use -PsilicaRequireWorkerControlAuth=false only as one-release escape hatch`);
         }
       } catch {
@@ -438,18 +484,25 @@ async function handleDoctor(args: string[]) {
       }
     }
 
-    // Port checks
+    // Port checks (respect parsed --master host/port for master port; worker tunnels are loopback)
     const net = await import('net');
-    for (const port of [3000, 50055, 51055, 52055]) {
+    const targetHost = masterHost ? masterHost.replace(/^\[|\]$/g, '') : '127.0.0.1';
+    const portChecks: Array<{ host: string; port: number }> = [
+      { host: targetHost, port: masterPort },
+      { host: '127.0.0.1', port: 50055 },
+      { host: '127.0.0.1', port: 51055 },
+      { host: '127.0.0.1', port: 52055 },
+    ];
+    for (const target of portChecks) {
       const s = new net.Socket();
       const result = await new Promise<boolean>((resolve) => {
         s.setTimeout(1000);
         s.once('connect', () => { s.destroy(); resolve(true); });
         s.once('error', () => resolve(false));
         s.once('timeout', () => { s.destroy(); resolve(false); });
-        s.connect(port, '127.0.0.1');
+        s.connect(target.port, target.host);
       });
-      check(`Port ${port} listening on 127.0.0.1`, result);
+      check(`Port ${target.port} listening on ${target.host}`, result);
     }
   }
 

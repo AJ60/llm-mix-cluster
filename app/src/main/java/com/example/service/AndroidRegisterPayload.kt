@@ -126,7 +126,8 @@ internal data class AndroidRegisterPayloadInputs(
     val cachedLayerEnd: Int? = null,
     val cachedLayersAllPresent: Boolean? = null,
     val workerVmSwapMb: Double = 0.0,
-    val recentLmkKill: Boolean = false
+    val recentLmkKill: Boolean = false,
+    val protocolVersion: Int = 11
 ) {
     fun toMap(): LinkedHashMap<String, Any?> = LinkedHashMap<String, Any?>().apply {
         put("id", workerId)
@@ -198,6 +199,7 @@ internal data class AndroidRegisterPayloadInputs(
         put("verificationStatus", verificationStatus)
         put("workerVmSwapMb", workerVmSwapMb)
         put("recentLmkKill", recentLmkKill)
+        put("protocolVersion", protocolVersion)
         loadState?.let { put("loadState", it) }
         cachedLayerStart?.let { put("cachedLayerStart", it) }
         cachedLayerEnd?.let { put("cachedLayerEnd", it) }

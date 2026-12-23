@@ -9,29 +9,42 @@ use axum::{
     Json,
 };
 
+use sha2::{Digest, Sha256};
+
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let left = a.get(i).copied().unwrap_or(0);
-        let right = b.get(i).copied().unwrap_or(0);
-        diff |= (left ^ right) as usize;
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (&x, &y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
     }
     diff == 0
 }
 
 fn is_allowed_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().to_ascii_lowercase();
-    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if trimmed.matches(':').count() == 1 {
-        trimmed.split(':').next().unwrap_or("")
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let suffix_ok = suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+        return suffix_ok && addr == "::1";
+    }
+    if trimmed == "::1" {
+        return true;
+    }
+    let host_only = if let Some((addr, port)) = trimmed.split_once(':') {
+        if port.contains(':') || port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+        addr
     } else {
         trimmed.as_str()
     };
-    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+    matches!(host_only, "127.0.0.1" | "localhost")
 }
 
 fn extract_bearer_token(header_val: &str) -> Option<&str> {
@@ -49,7 +62,7 @@ pub fn is_public_path(path: &str) -> bool {
     path == "/health"
         || path == "/api/cluster/beacon"
         || path == "/api/pairing/claim"
-        || (!path.starts_with("/api") && !path.starts_with("/v1"))
+        || (!path.starts_with("/api") && !path.starts_with("/v1") && path != "/metrics")
 }
 
 /// Device-management endpoints require an admin credential (the static
@@ -176,20 +189,20 @@ pub async fn auth_middleware(
 ) -> Response {
     let mut identity = AuthIdentity::default();
     // DNS-rebinding defense for unauthenticated loopback binds: reject browser/HTTP
-    // requests whose Host header is not loopback when the master binds loopback only.
+    // requests with a missing, duplicate, non-UTF-8, or non-loopback Host header.
     if state.api_token.is_none() && is_allowed_loopback_host(&state.bind_host) {
-        if let Some(host_val) = request
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-        {
-            if !is_allowed_loopback_host(host_val) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "ok": false, "error": "Invalid Host header for loopback master" })),
-                )
-                    .into_response();
-            }
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let valid_host = match (hosts.next(), hosts.next()) {
+            (Some(val), None) => val.to_str().ok().is_some_and(is_allowed_loopback_host),
+            _ => false,
+        };
+        if !valid_host {
+            auth_failures_total_inc();
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "Invalid Host header for loopback master" })),
+            )
+                .into_response();
         }
     }
     if let Some(expected) = state.api_token.as_deref() {
@@ -347,7 +360,11 @@ mod tests {
         assert!(is_allowed_loopback_host("127.0.0.1:3000"));
         assert!(is_allowed_loopback_host("localhost:3000"));
         assert!(is_allowed_loopback_host("[::1]:3000"));
+        assert!(is_allowed_loopback_host("[::1]"));
+        assert!(is_allowed_loopback_host("::1"));
         assert!(is_allowed_loopback_host("127.0.0.1"));
+        assert!(!is_allowed_loopback_host("[::1]evil"));
+        assert!(!is_allowed_loopback_host("[::1]:notaport"));
         assert!(!is_allowed_loopback_host("evil.com:3000"));
         assert!(!is_allowed_loopback_host("127.0.0.1.evil.com:3000"));
         assert_eq!(extract_bearer_token("bearer abc123 "), Some("abc123"));
@@ -362,6 +379,7 @@ mod tests {
         assert!(is_public_path("/api/pairing/claim"));
         assert!(is_public_path("/"));
         assert!(is_public_path("/assets/index.js"));
+        assert!(!is_public_path("/metrics"));
         assert!(!is_public_path("/api/cluster/state"));
         assert!(!is_public_path("/v1/models"));
         assert!(is_admin_path("/api/pairing/devices"));

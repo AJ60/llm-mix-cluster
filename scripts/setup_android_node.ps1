@@ -91,7 +91,7 @@ function Get-FreeAdbPort([string]$Serial, [int]$BasePort, [System.Collections.Ge
             return $cand
         }
     }
-    return $BasePort
+    throw "No free ADB port triple found on device $Serial in range $BasePort..$($BasePort + 80)"
 }
 
 $usedPorts = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -123,6 +123,9 @@ for ($i = 0; $i -lt $targets.Count; $i++) {
         "--es", "extra_api_token", $claim.deviceToken,
         "--es", "extra_worker_control_token", $claim.workerControlToken
     )
+    if ($claim.hmacKey) {
+        $argsList += @("--es", "extra_hmac_key", $claim.hmacKey)
+    }
     & adb @argsList | Out-Null
 }
 

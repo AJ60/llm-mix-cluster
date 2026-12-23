@@ -737,6 +737,56 @@ pub fn decode_handshake_frame(raw: &[u8; 32]) -> Result<GgufHandshakeFrame, Stri
     })
 }
 
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+    label: &str,
+) -> Result<(), String> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("Deadline exceeded while writing {}", label))?;
+        let _ = stream.set_write_timeout(Some(rem));
+        match stream.write(&data[written..]) {
+            Ok(0) => {
+                return Err(format!("Peer closed connection while writing {}", label));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed writing {}: {}", label, e)),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    label: &str,
+) -> Result<(), String> {
+    let mut read_len = 0usize;
+    while read_len < buf.len() {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("Deadline exceeded while reading {}", label))?;
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf[read_len..]) {
+            Ok(0) => {
+                return Err(format!("Unexpected EOF while reading {}", label));
+            }
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed reading {}: {}", label, e)),
+        }
+    }
+    Ok(())
+}
+
 fn probe_worker_handshake_version(
     addr: SocketAddr,
     secret: &str,
@@ -744,6 +794,7 @@ fn probe_worker_handshake_version(
     version: u32,
 ) -> Result<(GgufHandshakeFrame, f64), String> {
     let start = Instant::now();
+    let deadline = start + timeout.saturating_mul(2) + Duration::from_secs(2);
     let nonce = random_nonce()?;
     let request = if version == HANDSHAKE_VERSION_V11 {
         encode_v11_request(secret, &nonce)
@@ -755,15 +806,21 @@ fn probe_worker_handshake_version(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    stream
-        .write_all(&request)
-        .map_err(|e| format!("Failed writing v{} handshake: {}", version, e))?;
+    write_all_with_deadline(
+        &mut stream,
+        &request,
+        deadline,
+        &format!("v{} handshake", version),
+    )?;
     let _ = stream.flush();
 
     let mut reply = [0u8; 32];
-    stream
-        .read_exact(&mut reply)
-        .map_err(|e| format!("Failed reading v{} handshake reply: {}", version, e))?;
+    read_exact_with_deadline(
+        &mut stream,
+        &mut reply,
+        deadline,
+        &format!("v{} handshake reply", version),
+    )?;
     let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
     let (verdict, decoded_opt) = if version == HANDSHAKE_VERSION_V11 {
         inspect_v11_reply(secret, &reply, &nonce)
@@ -821,6 +878,7 @@ fn open_authenticated_bandwidth_stream(
     timeout: Duration,
     version: u32,
 ) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + timeout.saturating_mul(2) + Duration::from_secs(2);
     let nonce = random_nonce()?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TCP connect failed to {}: {}", addr, e))?;
@@ -832,13 +890,19 @@ fn open_authenticated_bandwidth_stream(
     } else {
         encode_v10_request(secret, &nonce)
     };
-    stream
-        .write_all(&request)
-        .map_err(|e| format!("Failed writing v{} handshake: {}", version, e))?;
+    write_all_with_deadline(
+        &mut stream,
+        &request,
+        deadline,
+        &format!("v{} handshake", version),
+    )?;
     let mut reply = [0u8; 32];
-    stream
-        .read_exact(&mut reply)
-        .map_err(|e| format!("Failed reading v{} handshake reply: {}", version, e))?;
+    read_exact_with_deadline(
+        &mut stream,
+        &mut reply,
+        deadline,
+        &format!("v{} handshake reply", version),
+    )?;
     let verified = if version == HANDSHAKE_VERSION_V11 {
         verify_v11_reply(secret, &reply, &nonce).is_some()
     } else {
@@ -871,25 +935,22 @@ pub fn probe_worker_bandwidth(
     request.extend_from_slice(&payload);
 
     let start = Instant::now();
-    stream
-        .write_all(&request)
-        .map_err(|e| format!("Failed writing bandwidth probe: {}", e))?;
+    let deadline = start + timeout.saturating_mul(2) + Duration::from_secs(2);
+    write_all_with_deadline(&mut stream, &request, deadline, "bandwidth probe")?;
     let _ = stream.flush();
     let mut magic = [0u8; 4];
-    stream
-        .read_exact(&mut magic)
-        .map_err(|e| format!("Failed reading bandwidth reply: {}", e))?;
+    read_exact_with_deadline(&mut stream, &mut magic, deadline, "bandwidth reply")?;
     if &magic != BANDWIDTH_REPLY_MAGIC {
         return Err("Worker does not support bandwidth echo".to_string());
     }
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+    read_exact_with_deadline(&mut stream, &mut len_buf, deadline, "bandwidth length")?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len != payload.len() {
         return Err("Bandwidth echo length mismatch".to_string());
     }
     let mut echoed = vec![0u8; len];
-    stream.read_exact(&mut echoed).map_err(|e| e.to_string())?;
+    read_exact_with_deadline(&mut stream, &mut echoed, deadline, "bandwidth echo")?;
     if echoed != payload {
         return Err("Bandwidth echo payload mismatch".to_string());
     }

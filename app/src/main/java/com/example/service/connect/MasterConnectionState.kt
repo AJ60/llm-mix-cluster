@@ -98,6 +98,7 @@ data class PairingClaim(
     val httpStatus: Int = 0,
     val error: String? = null,
     val workerControlToken: String? = null,
+    val hmacKey: String? = null,
 )
 
 fun interface PairingClaimer {

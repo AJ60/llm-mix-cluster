@@ -366,25 +366,27 @@ object HardwareProbe {
         val hasI8mm = featuresLine.contains("i8mm")
 
         val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-        val maxFreqs = mutableListOf<Long>()
+        val maxFreqs = MutableList(totalCores) { 0L }
+        var readableCores = 0
         for (coreIdx in 0 until totalCores) {
             val freqFile = File("/sys/devices/system/cpu/cpu$coreIdx/cpufreq/cpuinfo_max_freq")
             val freq = runCatching {
                 if (freqFile.canRead()) freqFile.readText().trim().toLongOrNull() else null
             }.getOrNull()
             if (freq != null && freq > 0L) {
-                maxFreqs.add(freq)
+                maxFreqs[coreIdx] = freq
+                readableCores++
             }
         }
 
         // big.LITTLE-aware affinity: classify which physical cores are "big" so the
         // worker can be pinned to them (falls back to all cores on uniform/unknown).
-        val bigIndices = if (maxFreqs.size >= 2) {
+        val bigIndices = if (readableCores >= 2) {
             CpuScheduler.classifyBigCoreIndices(maxFreqs)
         } else {
             (0 until totalCores).toList()
         }
-        val bigCores = if (maxFreqs.size >= 2) {
+        val bigCores = if (readableCores >= 2) {
             bigIndices.size.coerceIn(1, totalCores)
         } else {
             max(1, totalCores / 2)
@@ -624,17 +626,21 @@ object HardwareProbe {
     }
 
     internal fun measureMemoryBandwidthGbps(): Double {
-        val size = 32 * 1024 * 1024
-        val source = ByteArray(size) { (it and 0xFF).toByte() }
-        val destination = ByteArray(size)
-        val repetitions = 4
-        val started = System.nanoTime()
-        repeat(repetitions) {
-            System.arraycopy(source, 0, destination, 0, size)
+        return try {
+            val size = 4 * 1024 * 1024
+            val source = ByteArray(size) { (it and 0xFF).toByte() }
+            val destination = ByteArray(size)
+            val repetitions = 32
+            val started = System.nanoTime()
+            repeat(repetitions) {
+                System.arraycopy(source, 0, destination, 0, size)
+            }
+            val seconds = (System.nanoTime() - started) / 1_000_000_000.0
+            if (seconds <= 0.0) 0.0
+            else (size.toDouble() * 2.0 * repetitions / 1_000_000_000.0) / seconds
+        } catch (_: OutOfMemoryError) {
+            0.0
         }
-        val seconds = (System.nanoTime() - started) / 1_000_000_000.0
-        if (seconds <= 0.0) return 0.0
-        return (size.toDouble() * 2.0 * repetitions / 1_000_000_000.0) / seconds
     }
 
     internal fun readCpuUsagePct(): Double = runCatching {

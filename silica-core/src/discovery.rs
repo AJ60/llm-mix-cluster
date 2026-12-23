@@ -13,7 +13,7 @@ use crate::protocol::{GgufHandshakeFrame, LinkQuality, WorkerHandshakeStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -53,6 +53,13 @@ pub struct AdbTunnelMapping {
     pub rpc_port: u16,
 }
 
+fn adb_port_triple(control_port: u16) -> Option<(u16, u16, u16)> {
+    let ggml_port = control_port.checked_add(1000)?;
+    let http_port = control_port.checked_add(2000)?;
+    Some((control_port, ggml_port, http_port))
+}
+
+#[cfg(test)]
 fn adb_tunnel_ports(base_port: u16, index: usize) -> (u16, u16) {
     let control_port = base_port.saturating_add(index as u16);
     (control_port, control_port.saturating_add(1000))
@@ -61,8 +68,51 @@ fn adb_tunnel_ports(base_port: u16, index: usize) -> (u16, u16) {
 /// The Android app serves its HTTP worker-control API (`/worker/prepare`, `/worker/load`, ...)
 /// on `rpcPort + 2000`. The USB tunnel must forward that third port or distributed reloads
 /// fail with "prepare unreachable" and silently fall back to master-only inference.
+#[cfg(test)]
 fn adb_http_control_port(control_port: u16) -> u16 {
     control_port.saturating_add(2000)
+}
+
+fn sanitize_f64(value: f64, min: f64, max: f64, default: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn is_verification_rejection(err: &str) -> bool {
+    let upper = err.to_ascii_uppercase();
+    upper.contains("REJECTED_")
+        || upper.contains("INVALID OR REPLAYED")
+        || upper.contains("MAC")
+        || upper.contains("NONCE")
+        || upper.contains("VERSION")
+        || upper.contains("BAD MAGIC")
+        || upper.contains("BAD STATUS")
+}
+
+fn compute_native_rpc_ready(
+    req: &WorkerRegisterRequest,
+    browser_worker: bool,
+    os: NodeOs,
+) -> (bool, Option<u16>) {
+    let opcode_ready = req.ggml_rpc_opcode_ready.unwrap_or_else(|| {
+        req.native_rpc_ready
+            .unwrap_or(!browser_worker && os != NodeOs::Android)
+    });
+    let ggml_port = req.ggml_rpc_port.filter(|port| *port > 0);
+    // An Android node may only be advertised as native-RPC-ready when it also
+    // reports the ggml RPC port. Otherwise the planner would fall back to the
+    // control port and hand llama-server an endpoint that cannot serve tensors.
+    let native_rpc_ready = if os == NodeOs::Android {
+        opcode_ready && req.ggml_rpc_opcode_ready.unwrap_or(false) && ggml_port.is_some()
+    } else if browser_worker {
+        opcode_ready && req.ggml_rpc_opcode_ready.unwrap_or(false)
+    } else {
+        opcode_ready
+    };
+    (native_rpc_ready, ggml_port)
 }
 
 fn is_loopback(ip: &str) -> bool {
@@ -186,7 +236,6 @@ pub struct VerifiedWorkerRecord {
     pub last_bw_probe: Instant,
     /// Per-device HMAC key for v11 handshake authentication, or None when the
     /// worker uses the shared CLUSTER_SECRET (legacy).
-    #[allow(dead_code)]
     pub hmac_key: Option<String>,
 }
 
@@ -212,6 +261,10 @@ impl WorkerRegistry {
         req: WorkerRegisterRequest,
         hmac_key: Option<String>,
     ) -> Result<LiveNodeInput, String> {
+        let worker_id = req.id.trim();
+        if worker_id.is_empty() {
+            return Err("Worker id must not be empty".to_string());
+        }
         // Fail fast on unsupported protocol versions before any probe work.
         if let Some(ver) = req.protocol_version {
             if ver != SUPPORTED_WORKER_PROTOCOL_VERSION {
@@ -263,11 +316,21 @@ impl WorkerRegistry {
         let reported_rtt_ms = req
             .rtt_ms
             .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.clamp(0.0, 60_000.0))
             .unwrap_or(0.0);
         let reported_loss_pct = req
             .pkt_loss_pct
             .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.clamp(0.0, 100.0))
             .unwrap_or(0.0);
+        let os = match req.os_type.to_ascii_lowercase().as_str() {
+            "windows" | "win32" => NodeOs::Windows,
+            "linux" | "macos" | "darwin" | "freebsd" | "openbsd" | "netbsd" => NodeOs::Linux,
+            "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
+            "webgpu" => NodeOs::WebGPU,
+            _ => NodeOs::Android,
+        };
+        let (native_rpc_ready, ggml_port) = compute_native_rpc_ready(&req, browser_worker, os);
 
         let is_loopback_probe = sock_addr.ip().is_loopback();
         let probe_timeout = if is_loopback_probe {
@@ -340,36 +403,75 @@ impl WorkerRegistry {
                     },
                     prev_bw_ts,
                 ),
-                Err(_) => {
+                Err(err) => {
+                    crate::metrics::handshake_failures_total_inc();
+                    // Never fall back to cached verification on auth/protocol mismatch; only
+                    // tolerate transient transport errors (timeout/reset/refused/wouldblock).
+                    if is_verification_rejection(&err) {
+                        return Err(err);
+                    }
                     // An already-verified worker sent a valid HTTP heartbeat while its reverse
                     // TCP probe was transiently busy (e.g. Wi-Fi DTIM sleep or brief RPC restart).
-                    // Refresh last_seen so it does not flicker out of the cluster.
+                    // Refresh last_seen so it does not flicker out of the cluster, provided the
+                    // endpoint and authentication key match.
                     let mut map = self.inner.write().await;
-                    if let Some(rec) = map.get_mut(req.id.trim()) {
-                        if rec.node.ip == req.ip && rec.node.rpc_port == port {
+                    if let Some(rec) = map.get_mut(worker_id) {
+                        if rec.node.ip == req.ip
+                            && rec.node.rpc_port == port
+                            && rec.hmac_key == hmac_key
+                        {
                             rec.last_seen = Instant::now();
                             rec.node.heartbeat_age_s = 0;
                             if req.available_ram_mb.is_finite() && req.available_ram_mb > 0.0 {
                                 let total = rec.node.total_ram_mb.max(1.0);
                                 rec.node.available_ram_mb = req.available_ram_mb.clamp(1.0, total);
                             }
-                            if let Some(vram_free) = req.vram_free_mb {
-                                rec.node.vram_free_mb = vram_free;
+                            if let Some(vram_free) = req.vram_free_mb.filter(|v| v.is_finite()) {
+                                rec.node.vram_free_mb = vram_free.clamp(0.0, 1_048_576.0);
                             }
-                            if let Some(temp_c) = req.temp_c {
-                                rec.node.temp_c = temp_c;
+                            if let Some(temp_c) = req.temp_c.filter(|v| v.is_finite()) {
+                                rec.node.temp_c = temp_c.clamp(-20.0, 150.0);
                             }
-                            if let Some(cpu_pct) = req.cpu_usage_pct {
-                                rec.node.cpu_usage_pct = cpu_pct;
+                            if let Some(cpu_pct) = req.cpu_usage_pct.filter(|v| v.is_finite()) {
+                                rec.node.cpu_usage_pct = cpu_pct.clamp(0.0, 100.0);
                             }
-                            if let Some(gpu_pct) = req.gpu_usage_pct {
-                                rec.node.gpu_usage_pct = gpu_pct;
+                            if let Some(gpu_pct) = req.gpu_usage_pct.filter(|v| v.is_finite()) {
+                                rec.node.gpu_usage_pct = gpu_pct.clamp(0.0, 100.0);
                             }
                             if req.pkt_loss_pct.is_some() {
                                 rec.node.pkt_loss_pct = reported_loss_pct;
                             }
                             if reported_rtt_ms > 0.0 {
                                 rec.node.rtt_p95_ms = reported_rtt_ms;
+                            }
+                            if req.native_rpc_ready.is_some()
+                                || req.ggml_rpc_opcode_ready.is_some()
+                                || req.ggml_rpc_port.is_some()
+                            {
+                                rec.node.native_rpc_ready = native_rpc_ready;
+                                rec.node.ggml_rpc_port =
+                                    if native_rpc_ready { ggml_port } else { None };
+                                if !native_rpc_ready {
+                                    if let Some(ref mut ls) = rec.node.load_state {
+                                        ls.native_rpc_ready = false;
+                                        ls.resident_layers_verified = false;
+                                        if ls.phase == crate::planner::WorkerLoadPhase::Ready
+                                            || ls.phase
+                                                == crate::planner::WorkerLoadPhase::Verifying
+                                        {
+                                            ls.phase = crate::planner::WorkerLoadPhase::Failed;
+                                            ls.verification_status = Some("failed".to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(lmk) = req.recent_lmk_kill {
+                                rec.node.recent_lmk_kill = lmk;
+                            }
+                            if let Some(safe_cap) =
+                                req.safe_cap_mb.filter(|v| v.is_finite() && *v >= 0.0)
+                            {
+                                rec.node.reported_safe_cap_mb = safe_cap.clamp(0.0, 16_777_216.0);
                             }
                             return Ok(rec.node.clone());
                         }
@@ -379,42 +481,24 @@ impl WorkerRegistry {
             }
         } else {
             let secret = probe_secret.clone();
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 probe_worker_link_quality(sock_addr, &secret, probe_timeout)
             })
             .await
             .map_err(|e| format!("Handshake task panicked: {}", e))?
-            .map(|(frame, link)| (frame, link, Instant::now()))?
+            {
+                Ok((frame, link)) => (frame, link, Instant::now()),
+                Err(err) => {
+                    crate::metrics::handshake_failures_total_inc();
+                    return Err(err);
+                }
+            }
         };
 
-        let os = match req.os_type.to_ascii_lowercase().as_str() {
-            "windows" | "win32" => NodeOs::Windows,
-            "linux" | "macos" | "darwin" | "freebsd" | "openbsd" | "netbsd" => NodeOs::Linux,
-            "edge-arm" | "rpi" | "sbc" => NodeOs::EdgeArm,
-            "webgpu" => NodeOs::WebGPU,
-            _ => NodeOs::Android,
-        };
         let transport = if browser_worker {
             LinkTransport::WebGPU
         } else {
             parse_link_transport_label(&req.link_type)
-        };
-
-        let opcode_ready = req.ggml_rpc_opcode_ready.unwrap_or_else(|| {
-            req.native_rpc_ready
-                .unwrap_or(!browser_worker && os != NodeOs::Android)
-        });
-        let ggml_port = req.ggml_rpc_port.filter(|port| *port > 0);
-        // An Android node may only be advertised as native-RPC-ready when it also
-        // reports the ggml RPC port. Otherwise the planner would fall back to the
-        // v10 control port and hand llama-server an endpoint that cannot serve
-        // tensors, causing a hung/empty generation.
-        let native_rpc_ready = if os == NodeOs::Android {
-            opcode_ready && req.ggml_rpc_opcode_ready.unwrap_or(false) && ggml_port.is_some()
-        } else if browser_worker {
-            opcode_ready && req.ggml_rpc_opcode_ready.unwrap_or(false)
-        } else {
-            opcode_ready
         };
 
         let req_is_loopback = is_loopback(&req.ip);
@@ -441,61 +525,84 @@ impl WorkerRegistry {
                 frame.status,
             );
         }
+        let safe_total_ram_mb = sanitize_f64(req.total_ram_mb, 0.0, 16_777_216.0, 0.0);
+        let safe_available_ram_mb = sanitize_f64(req.available_ram_mb, 0.0, 16_777_216.0, 0.0);
+        let safe_reported_cap_mb = req
+            .safe_cap_mb
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.clamp(0.0, 16_777_216.0));
         let node = LiveNodeInput {
-            node_id: req.id.clone(),
+            node_id: worker_id.to_string(),
             label: req.label,
             is_master: false,
             os,
             ip: req.ip,
             rpc_port: port,
             transport,
-            total_ram_mb: if req.total_ram_mb > 0.0 {
-                req.total_ram_mb
+            total_ram_mb: if safe_total_ram_mb > 0.0 {
+                safe_total_ram_mb
             } else {
                 frame.safe_cap_mb as f64 * 2.0
             },
             available_ram_mb: {
-                let reported_safe = req.safe_cap_mb.unwrap_or(frame.safe_cap_mb as f64).max(1.0);
-                let total = if req.total_ram_mb > 0.0 {
-                    req.total_ram_mb
+                let reported_safe = safe_reported_cap_mb
+                    .unwrap_or(frame.safe_cap_mb as f64)
+                    .max(1.0);
+                let total = if safe_total_ram_mb > 0.0 {
+                    safe_total_ram_mb
                 } else {
                     reported_safe * 2.0
                 };
-                let reported_avail = if req.available_ram_mb > 0.0 {
-                    req.available_ram_mb
+                let reported_avail = if safe_available_ram_mb > 0.0 {
+                    safe_available_ram_mb
                 } else {
                     reported_safe
                 };
                 reported_avail.min(total).max(1.0)
             },
-            vram_total_mb: req.vram_total_mb.unwrap_or(0.0),
-            vram_free_mb: req.vram_free_mb.unwrap_or(0.0),
-            mem_bw_gbps: req.mem_bw_gbps.unwrap_or(28.0),
+            vram_total_mb: sanitize_f64(req.vram_total_mb.unwrap_or(0.0), 0.0, 1_048_576.0, 0.0),
+            vram_free_mb: sanitize_f64(req.vram_free_mb.unwrap_or(0.0), 0.0, 1_048_576.0, 0.0),
+            mem_bw_gbps: sanitize_f64(req.mem_bw_gbps.unwrap_or(28.0), 0.1, 100_000.0, 28.0),
             big_cores: req.big_cores.unwrap_or(frame.big_cores).max(1),
             rtt_p95_ms: effective_rtt_p95_ms,
             bandwidth_mbps: if link.bandwidth_mbps > 0.0 {
                 link.bandwidth_mbps
             } else {
-                req.link_bandwidth_mbps.unwrap_or(match transport {
-                    LinkTransport::Thunderbolt4 => 20000.0,
-                    LinkTransport::Ethernet10G => 9400.0,
-                    LinkTransport::Ethernet25G => 2350.0,
-                    LinkTransport::Ethernet1G => 940.0,
-                    LinkTransport::UsbC32 => 3200.0,
-                    LinkTransport::UsbC | LinkTransport::UsbRndis => 480.0,
-                    LinkTransport::Wifi5G => 420.0,
-                    LinkTransport::Wifi24G => 55.0,
-                    _ => 220.0,
-                })
+                sanitize_f64(
+                    req.link_bandwidth_mbps.unwrap_or(match transport {
+                        LinkTransport::Thunderbolt4 => 20000.0,
+                        LinkTransport::Ethernet10G => 9400.0,
+                        LinkTransport::Ethernet25G => 2350.0,
+                        LinkTransport::Ethernet1G => 940.0,
+                        LinkTransport::UsbC32 => 3200.0,
+                        LinkTransport::UsbC | LinkTransport::UsbRndis => 480.0,
+                        LinkTransport::Wifi5G => 420.0,
+                        LinkTransport::Wifi24G => 55.0,
+                        _ => 220.0,
+                    }),
+                    0.0,
+                    1_000_000.0,
+                    220.0,
+                )
             },
             bandwidth_measured: browser_worker || link.bandwidth_mbps > 0.0,
-            pkt_loss_pct: link.pkt_loss_pct.max(reported_loss_pct),
-            temp_c: req.temp_c.unwrap_or(34.0),
-            thermal_headroom: req.thermal_headroom.unwrap_or(0.25),
-            cpu_usage_pct: req.cpu_usage_pct.unwrap_or(0.0),
-            gpu_usage_pct: req.gpu_usage_pct.unwrap_or(0.0),
-            storage_total_mb: req.storage_total_mb.unwrap_or(0.0),
-            storage_free_mb: req.storage_free_mb.unwrap_or(0.0),
+            pkt_loss_pct: sanitize_f64(link.pkt_loss_pct.max(reported_loss_pct), 0.0, 100.0, 0.0),
+            temp_c: sanitize_f64(req.temp_c.unwrap_or(34.0), -20.0, 150.0, 34.0),
+            thermal_headroom: sanitize_f64(req.thermal_headroom.unwrap_or(0.25), 0.0, 1.0, 0.25),
+            cpu_usage_pct: sanitize_f64(req.cpu_usage_pct.unwrap_or(0.0), 0.0, 100.0, 0.0),
+            gpu_usage_pct: sanitize_f64(req.gpu_usage_pct.unwrap_or(0.0), 0.0, 100.0, 0.0),
+            storage_total_mb: sanitize_f64(
+                req.storage_total_mb.unwrap_or(0.0),
+                0.0,
+                1_000_000_000.0,
+                0.0,
+            ),
+            storage_free_mb: sanitize_f64(
+                req.storage_free_mb.unwrap_or(0.0),
+                0.0,
+                1_000_000_000.0,
+                0.0,
+            ),
             disk_read_seq_mbps: req
                 .disk_read_seq_mbps
                 .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1_000_000.0),
@@ -538,13 +645,9 @@ impl WorkerRegistry {
                 .map(crate::planner::clamp_safe_ram_percent),
             worker_vm_swap_mb: req.worker_vm_swap_mb.unwrap_or(0.0).max(0.0),
             recent_lmk_kill: req.recent_lmk_kill.unwrap_or(false),
-            reported_safe_cap_mb: req.safe_cap_mb.unwrap_or(0.0).max(0.0),
+            reported_safe_cap_mb: safe_reported_cap_mb.unwrap_or(0.0),
         };
 
-        let worker_id = req.id.trim();
-        if worker_id.is_empty() {
-            return Err("Worker id must not be empty".to_string());
-        }
         let mut map = self.inner.write().await;
         if let Some(existing) = map.get(worker_id) {
             let same_endpoint =
@@ -602,7 +705,11 @@ impl WorkerRegistry {
     /// Immediately removes a worker (invoked by Android onDestroy/onTaskRemoved or Linux/Win SIGTERM).
     pub async fn unregister(&self, node_id: &str) -> bool {
         let mut map = self.inner.write().await;
-        map.remove(node_id).is_some()
+        let removed = map.remove(node_id).is_some();
+        if removed {
+            crate::metrics::workers_total_set(map.len() as i64);
+        }
+        removed
     }
 
     pub async fn get_worker(&self, node_id: &str) -> Option<LiveNodeInput> {
@@ -620,9 +727,11 @@ impl WorkerRegistry {
         }
     }
 
-    /// Returns the total number of registered (verified or stale) workers.
-    pub async fn worker_count(&self) -> usize {
-        self.inner.read().await.len()
+    /// Returns verified workers whose heartbeat age < WORKER_TTL_SECS (75s), evicting stale entries,
+    /// along with the total registered count after eviction from the same lock acquisition.
+    pub async fn active_verified_workers_and_total(&self) -> (Vec<LiveNodeInput>, usize) {
+        let (items, total) = self.active_verified_workers_with_meta_and_total().await;
+        (items.into_iter().map(|(n, _)| n).collect(), total)
     }
 
     /// Returns verified workers whose heartbeat age < WORKER_TTL_SECS (75s), evicting stale entries.
@@ -636,6 +745,12 @@ impl WorkerRegistry {
 
     /// Returns verified workers together with optional backend_type metadata.
     pub async fn active_verified_workers_with_meta(&self) -> Vec<(LiveNodeInput, Option<String>)> {
+        self.active_verified_workers_with_meta_and_total().await.0
+    }
+
+    async fn active_verified_workers_with_meta_and_total(
+        &self,
+    ) -> (Vec<(LiveNodeInput, Option<String>)>, usize) {
         let now = Instant::now();
         let collect = |map: &BTreeMap<String, VerifiedWorkerRecord>| {
             map.values()
@@ -652,12 +767,16 @@ impl WorkerRegistry {
                 .values()
                 .all(|rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS)
             {
-                return collect(&map);
+                return (collect(&map), map.len());
             }
         }
         let mut map = self.inner.write().await;
+        let before = map.len();
         map.retain(|_, rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS);
-        collect(&map)
+        if map.len() != before {
+            crate::metrics::workers_total_set(map.len() as i64);
+        }
+        (collect(&map), map.len())
     }
 
     /// Re-runs active link-quality & 256 KB BWPR throughput calibration across all
@@ -666,7 +785,11 @@ impl WorkerRegistry {
         let now = Instant::now();
         let targets: Vec<(String, SocketAddr, String, f64, f64, f64, bool)> = {
             let mut map = self.inner.write().await;
+            let before = map.len();
             map.retain(|_, rec| now.duration_since(rec.last_seen).as_secs() < WORKER_TTL_SECS);
+            if map.len() != before {
+                crate::metrics::workers_total_set(map.len() as i64);
+            }
             map.values()
                 .filter_map(|rec| {
                     let ip: IpAddr = rec.node.ip.parse().ok()?;
@@ -674,7 +797,9 @@ impl WorkerRegistry {
                     Some((
                         rec.node.node_id.clone(),
                         addr,
-                        self.cluster_secret.clone(),
+                        rec.hmac_key
+                            .clone()
+                            .unwrap_or_else(|| self.cluster_secret.clone()),
                         rec.node.compute_tflops,
                         rec.node.mem_bw_gbps,
                         rec.node.rtt_p95_ms,
@@ -733,6 +858,7 @@ impl WorkerRegistry {
                     }));
                 }
                 Ok(Err(err)) => {
+                    crate::metrics::handshake_failures_total_inc();
                     results.push(serde_json::json!({
                         "nodeId": node_id,
                         "ok": false,
@@ -866,16 +992,72 @@ where
         .collect()
 }
 
+const ADB_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn adb_command() -> Command {
     let mut cmd = Command::new("adb");
     crate::hardware::apply_no_window(&mut cmd);
     cmd
 }
 
+/// Runs an `adb` command with drained stdout/stderr pipes and a wall-clock timeout
+/// so a stalled ADB daemon can never block a worker thread or deadlock on full pipes.
+fn adb_output_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    status.map(|status| std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Lists attached ADB serials in `adb devices` order (only fully `device` rows),
 /// deduplicating simultaneous USB + Wireless ADB entries for the same device.
 pub fn list_adb_serials() -> Vec<String> {
-    let Ok(out) = adb_command().args(["devices", "-l"]).output() else {
+    let Some(out) = adb_output_with_timeout(adb_command().args(["devices", "-l"]), ADB_CMD_TIMEOUT)
+    else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -893,12 +1075,12 @@ pub fn list_adb_serials() -> Vec<String> {
         })
         .collect();
     deduplicate_adb_targets(raw_targets, |target| {
-        adb_command()
-            .args(["-s", target, "shell", "getprop", "ro.serialno"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        adb_output_with_timeout(
+            adb_command().args(["-s", target, "shell", "getprop", "ro.serialno"]),
+            ADB_CMD_TIMEOUT,
+        )
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     })
 }
 
@@ -972,10 +1154,10 @@ pub fn pick_free_adb_triple(
 }
 
 fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
-    let out = adb_command()
-        .args(["-s", serial, "shell", "dumpsys", "package", package])
-        .output()
-        .ok()?;
+    let out = adb_output_with_timeout(
+        adb_command().args(["-s", serial, "shell", "dumpsys", "package", package]),
+        ADB_CMD_TIMEOUT,
+    )?;
     if !out.status.success() {
         return None;
     }
@@ -994,10 +1176,10 @@ fn query_device_app_uid(serial: &str, package: &str) -> Option<u32> {
 }
 
 fn query_device_busy_ports(serial: &str, app_uid: Option<u32>) -> std::collections::HashSet<u16> {
-    let Ok(out) = adb_command()
-        .args(["-s", serial, "shell", "cat /proc/net/tcp /proc/net/tcp6"])
-        .output()
-    else {
+    let Some(out) = adb_output_with_timeout(
+        adb_command().args(["-s", serial, "shell", "cat /proc/net/tcp /proc/net/tcp6"]),
+        ADB_CMD_TIMEOUT,
+    ) else {
         return std::collections::HashSet::new();
     };
     if !out.status.success() {
@@ -1022,20 +1204,22 @@ pub fn read_adb_tunnels() -> Vec<AdbTunnelMapping> {
     let mut used = std::collections::HashSet::new();
     for s in &serials {
         if let Some(&p) = cached.get(s) {
-            used.insert(p);
-            used.insert(p.saturating_add(1000));
-            used.insert(p.saturating_add(2000));
+            if let Some((c, g, h)) = adb_port_triple(p) {
+                used.insert(c);
+                used.insert(g);
+                used.insert(h);
+            }
         }
     }
     serials
         .into_iter()
         .enumerate()
-        .map(|(index, serial)| {
+        .filter_map(|(index, serial)| {
             let control_port = if let Some(&p) = cached.get(&serial) {
                 p
             } else {
-                let (default_c, _) = adb_tunnel_ports(base_port, index);
-                if used.contains(&default_c) {
+                let default_c = base_port.checked_add(index as u16)?;
+                if used.contains(&default_c) || adb_port_triple(default_c).is_none() {
                     pick_free_adb_triple(
                         base_port,
                         &used,
@@ -1043,16 +1227,20 @@ pub fn read_adb_tunnels() -> Vec<AdbTunnelMapping> {
                         &std::collections::HashSet::new(),
                     )
                 } else {
-                    used.insert(default_c);
+                    if let Some((c, g, h)) = adb_port_triple(default_c) {
+                        used.insert(c);
+                        used.insert(g);
+                        used.insert(h);
+                    }
                     default_c
                 }
             };
-            let rpc_port = control_port.saturating_add(1000);
-            AdbTunnelMapping {
+            let (c, rpc_port, _) = adb_port_triple(control_port)?;
+            Some(AdbTunnelMapping {
                 serial,
-                control_port,
+                control_port: c,
                 rpc_port,
-            }
+            })
         })
         .collect()
 }
@@ -1066,23 +1254,24 @@ fn adb_forward_present(existing: &str, serial: &str, port: u16) -> bool {
 
 fn ensure_forward(existing: &str, serial: &str, port: u16) {
     if !adb_forward_present(existing, serial, port) {
-        let _ = adb_command()
-            .args([
+        let _ = adb_output_with_timeout(
+            adb_command().args([
                 "-s",
                 serial,
                 "forward",
                 &format!("tcp:{}", port),
                 &format!("tcp:{}", port),
-            ])
-            .output();
+            ]),
+            ADB_CMD_TIMEOUT,
+        );
     }
 }
 
 fn detect_cluster_package(serial: &str) -> String {
-    if let Ok(out) = adb_command()
-        .args(["-s", serial, "shell", "pm", "list", "packages"])
-        .output()
-    {
+    if let Some(out) = adb_output_with_timeout(
+        adb_command().args(["-s", serial, "shell", "pm", "list", "packages"]),
+        ADB_CMD_TIMEOUT,
+    ) {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             let pkg = line.trim().strip_prefix("package:").unwrap_or("").trim();
@@ -1099,18 +1288,20 @@ fn detect_cluster_package(serial: &str) -> String {
 /// and trusting the list leaves the app unable to reach the master while the entry
 /// still "looks present".
 fn ensure_adb_reverse(serial: &str, master_port: u16) {
-    let _ = adb_command()
-        .args(["-s", serial, "reverse", "--remove", "tcp:3000"])
-        .output();
-    let _ = adb_command()
-        .args([
+    let _ = adb_output_with_timeout(
+        adb_command().args(["-s", serial, "reverse", "--remove", "tcp:3000"]),
+        ADB_CMD_TIMEOUT,
+    );
+    let _ = adb_output_with_timeout(
+        adb_command().args([
             "-s",
             serial,
             "reverse",
             "tcp:3000",
             &format!("tcp:{}", master_port),
-        ])
-        .output();
+        ]),
+        ADB_CMD_TIMEOUT,
+    );
 }
 
 /// Ensures `adb reverse` and `adb forward` tunnels exist for all attached devices
@@ -1122,11 +1313,10 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         return Vec::new();
     }
     let base_port = adb_base_port();
-    let existing = adb_command()
-        .args(["forward", "--list"])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
+    let existing =
+        adb_output_with_timeout(adb_command().args(["forward", "--list"]), ADB_CMD_TIMEOUT)
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
     let mut used_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
     let mut mappings = Vec::with_capacity(serials.len());
     let mut new_cache: BTreeMap<String, u16> = BTreeMap::new();
@@ -1136,17 +1326,25 @@ pub fn ensure_adb_tunnels_only(master_port: u16) -> Vec<AdbTunnelMapping> {
         let device_busy = query_device_busy_ports(serial, app_uid);
         let mut host_busy = std::collections::HashSet::new();
         for p in base_port..=base_port.saturating_add(80) {
-            for offset in [0u16, 1000, 2000] {
-                let port = p.saturating_add(offset);
+            let Some((c, g, h)) = adb_port_triple(p) else {
+                continue;
+            };
+            for port in [c, g, h] {
                 let already_forwarded_to_self = adb_forward_present(&existing, serial, port);
                 if !already_forwarded_to_self && !is_host_loopback_port_free(port) {
                     host_busy.insert(port);
                 }
             }
         }
-        let control_port = pick_free_adb_triple(base_port, &used_ports, &device_busy, &host_busy);
-        let rpc_port = control_port.saturating_add(1000);
-        let http_port = adb_http_control_port(control_port);
+        let candidate = pick_free_adb_triple(base_port, &used_ports, &device_busy, &host_busy);
+        let Some((control_port, rpc_port, http_port)) = adb_port_triple(candidate) else {
+            tracing::warn!(
+                serial,
+                candidate,
+                "Skipping ADB tunnel setup: port triple overflows u16"
+            );
+            continue;
+        };
         used_ports.insert(control_port);
         used_ports.insert(rpc_port);
         used_ports.insert(http_port);
@@ -1176,13 +1374,13 @@ fn is_safe_adb_extra_value(value: &str) -> bool {
         })
 }
 
-pub fn launch_adb_worker(serial: &str, control_port: u16) {
-    let cluster_secret = std::env::var("CLUSTER_SECRET").unwrap_or_default();
+pub fn launch_adb_worker(serial: &str, control_port: u16, cluster_secret: &str) {
     let package = detect_cluster_package(serial);
     let component = format!("{}/{}", package, RPC_CONTROL_ACTIVITY);
-    let _ = adb_command()
-        .args(["-s", serial, "shell", "am", "force-stop", &package])
-        .output();
+    let _ = adb_output_with_timeout(
+        adb_command().args(["-s", serial, "shell", "am", "force-stop", &package]),
+        ADB_CMD_TIMEOUT,
+    );
     let mut start_args = vec![
         "-s".to_string(),
         serial.to_string(),
@@ -1200,11 +1398,11 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
     ];
     // `adb shell` joins arguments into a remote /system/bin/sh string on Android.
     // Refuse shell metacharacters instead of allowing remote command injection.
-    if !is_default_cluster_secret(&cluster_secret) {
-        if is_safe_adb_extra_value(&cluster_secret) {
+    if !is_default_cluster_secret(cluster_secret) {
+        if is_safe_adb_extra_value(cluster_secret) {
             start_args.push("--es".to_string());
             start_args.push("extra_cluster_secret".to_string());
-            start_args.push(cluster_secret);
+            start_args.push(cluster_secret.to_string());
         } else {
             tracing::warn!(
                 serial,
@@ -1214,13 +1412,13 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
     }
     // Never forward the master's CLUSTER_API_TOKEN to a worker via ADB intent;
     // worker-control auth uses the per-device workerControlToken from pairing.
-    let _ = adb_command().args(&start_args).output();
+    let _ = adb_output_with_timeout(adb_command().args(&start_args), ADB_CMD_TIMEOUT);
 }
 
-pub fn ensure_adb_connect_on_port(master_port: u16) -> Vec<AdbTunnelMapping> {
+pub fn ensure_adb_connect_on_port(master_port: u16, cluster_secret: &str) -> Vec<AdbTunnelMapping> {
     let mappings = ensure_adb_tunnels_only(master_port);
     for mapping in &mappings {
-        launch_adb_worker(&mapping.serial, mapping.control_port);
+        launch_adb_worker(&mapping.serial, mapping.control_port, cluster_secret);
     }
     mappings
 }

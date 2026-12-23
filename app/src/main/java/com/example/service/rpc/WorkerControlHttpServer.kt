@@ -18,8 +18,11 @@ object WorkerControlHttpServer {
         val method: String,
         val path: String,
         val headers: Map<String, String>,
-        val bodyText: String
+        val bodyText: String,
+        val payloadTooLarge: Boolean = false
     )
+
+    const val MAX_BODY_BYTES = 65536
 
     fun isWorkerControlAuthorized(
         isLoopbackPeer: Boolean,
@@ -72,7 +75,11 @@ object WorkerControlHttpServer {
                 headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
             }
         }
-        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 65536) ?: 0
+        val declaredLength = headers["content-length"]?.toLongOrNull() ?: 0L
+        if (declaredLength > MAX_BODY_BYTES.toLong()) {
+            return ParsedHttpRequest(method, path, headers, "", payloadTooLarge = true)
+        }
+        val contentLength = declaredLength.toInt().coerceAtLeast(0)
         val bodyBytes = ByteArray(contentLength)
         var readTotal = 0
         while (readTotal < contentLength) {
@@ -91,6 +98,7 @@ object WorkerControlHttpServer {
             401 -> "Unauthorized"
             404 -> "Not Found"
             409 -> "Conflict"
+            413 -> "Payload Too Large"
             422 -> "Unprocessable Entity"
             503 -> "Service Unavailable"
             507 -> "Insufficient Storage"

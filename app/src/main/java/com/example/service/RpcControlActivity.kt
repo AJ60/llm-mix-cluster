@@ -62,10 +62,13 @@ class RpcControlActivity : Activity() {
         } else {
             null
         }
+        val androidAppReferrerHost = referrer
+            ?.takeIf { it.scheme.equals("android-app", ignoreCase = true) }
+            ?.host
         val launchedPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            runCatching { launchedFromPackage }.getOrNull() ?: callingPackage ?: referrer?.host
+            runCatching { launchedFromPackage }.getOrNull() ?: callingPackage ?: androidAppReferrerHost
         } else {
-            callingPackage ?: referrer?.host
+            callingPackage ?: androidAppReferrerHost
         }
         if (!isTrustedLauncher(launchedUid, launchedPkg, Process.myUid(), packageName)) {
             Log.w(TAG, "Rejected untrusted RpcControlActivity caller: uid=$launchedUid pkg=$launchedPkg")
@@ -92,17 +95,20 @@ class RpcControlActivity : Activity() {
             return
         }
 
-        val rawSecret = incoming.getStringExtra(RpcService.EXTRA_CLUSTER_SECRET)
-        val clusterSecret = if (rawSecret != null) {
-            if (!isValidClusterSecret(rawSecret)) {
-                Log.w(TAG, "Rejected invalid extra_cluster_secret format/length")
-                finish()
-                return
-            }
-            rawSecret
-        } else {
-            "clusterd-default-hmac-key"
+        val rawHmacKey = incoming.getStringExtra(RpcService.EXTRA_HMAC_KEY)?.takeIf { it.isNotBlank() }
+        if (rawHmacKey != null && !isValidClusterSecret(rawHmacKey)) {
+            Log.w(TAG, "Rejected invalid extra_hmac_key format/length")
+            finish()
+            return
         }
+
+        val rawSecret = incoming.getStringExtra(RpcService.EXTRA_CLUSTER_SECRET)?.takeIf { it.isNotBlank() }
+        if (rawSecret != null && !isValidClusterSecret(rawSecret)) {
+            Log.w(TAG, "Rejected invalid extra_cluster_secret format/length")
+            finish()
+            return
+        }
+        val effectiveSecret = rawHmacKey ?: rawSecret
 
         val rawApiToken = incoming.getStringExtra(RpcService.EXTRA_API_TOKEN)?.takeIf { it.isNotBlank() }
         if (rawApiToken != null && !isValidClusterSecret(rawApiToken)) {
@@ -124,7 +130,9 @@ class RpcControlActivity : Activity() {
             if (rawQrUri != null) {
                 putExtra(RpcService.EXTRA_QR_URI, rawQrUri)
             }
-            putExtra(RpcService.EXTRA_CLUSTER_SECRET, clusterSecret)
+            if (effectiveSecret != null) {
+                putExtra(RpcService.EXTRA_CLUSTER_SECRET, effectiveSecret)
+            }
             if (rawApiToken != null) {
                 putExtra(RpcService.EXTRA_API_TOKEN, rawApiToken)
             }

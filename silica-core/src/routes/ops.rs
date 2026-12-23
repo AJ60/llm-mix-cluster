@@ -98,25 +98,26 @@ pub async fn history_record_handler(
     State(state): State<AppState>,
     Json(obs): Json<RunObservation>,
 ) -> impl IntoResponse {
-    let mut store = state.learning.history.write().await;
-    if store.profiles.len() >= 256 {
-        if let Some(key) = store.profiles.keys().next().cloned() {
-            store.profiles.remove(&key);
+    let save_lock = state.learning.history_save_lock.clone();
+    let _guard = save_lock.lock().await;
+    let (updated, snapshot) = {
+        let mut store = state.learning.history.write().await;
+        if store.profiles.len() >= 256 {
+            if let Some(key) = store.profiles.keys().next().cloned() {
+                store.profiles.remove(&key);
+            }
         }
-    }
-    let updated = store.record_run(obs);
-    let snapshot = store.clone();
-    drop(store);
+        let updated = store.record_run(obs);
+        (updated, store.clone())
+    };
     let path = ClusterHistoryStore::default_path();
-    tokio::spawn(async move {
-        let saved = tokio::task::spawn_blocking(move || snapshot.save(&path))
-            .await
-            .map_err(|e| format!("History save task failed: {}", e))
-            .and_then(|result| result);
-        if let Err(error) = saved {
-            tracing::warn!("Background cluster_history.json save failed: {}", error);
-        }
-    });
+    let saved = tokio::task::spawn_blocking(move || snapshot.save(&path))
+        .await
+        .map_err(|e| format!("History save task failed: {}", e))
+        .and_then(|result| result);
+    if let Err(error) = saved {
+        tracing::warn!("Background cluster_history.json save failed: {}", error);
+    }
     Json(serde_json::json!({ "ok": true, "profile": updated }))
 }
 
@@ -323,61 +324,88 @@ pub const PAIRING_CLAIM_RATE_LIMIT_PER_MIN: u32 = 30;
 /// the hard backstop.
 pub const PAIRING_CLAIM_RATE_LIMIT_PER_IP_PER_MIN: u32 = 10;
 
-static PAIRING_CLAIM_WINDOW: std::sync::OnceLock<std::sync::Mutex<(u64, u32)>> =
-    std::sync::OnceLock::new();
+const PAIRING_CLAIM_WINDOW_SECS: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PAIRING_CLAIM_TRACKED_IPS: usize = 256;
 
-static PAIRING_CLAIM_WINDOWS_BY_IP: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<IpAddr, (u64, u32)>>,
+static PAIRING_CLAIM_WINDOW: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
 > = std::sync::OnceLock::new();
 
-/// Returns true when the current 60s window is exhausted. Consumes one slot
-/// when allowed. Window state is process-global (single-master design).
+static PAIRING_CLAIM_WINDOWS_BY_IP: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<IpAddr, std::collections::VecDeque<std::time::Instant>>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn prune_sliding_window(
+    dq: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) {
+    while let Some(&front) = dq.front() {
+        if now.saturating_duration_since(front) >= PAIRING_CLAIM_WINDOW_SECS {
+            dq.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Returns true when the current 60s sliding window is exhausted. Consumes one
+/// slot when allowed. Window state is process-global (single-master design).
 #[cfg(test)]
 pub fn pairing_claim_rate_limited() -> bool {
-    let window =
-        PAIRING_CLAIM_WINDOW.get_or_init(|| std::sync::Mutex::new((chrono_like_now() / 60, 0u32)));
+    let now = std::time::Instant::now();
+    let window = PAIRING_CLAIM_WINDOW
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
     let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
-    let current_minute = chrono_like_now() / 60;
-    if guard.0 != current_minute {
-        guard.0 = current_minute;
-        guard.1 = 0;
-    }
-    if guard.1 >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN {
+    prune_sliding_window(&mut guard, now);
+    if guard.len() >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN as usize {
         return true;
     }
-    guard.1 += 1;
+    guard.push_back(now);
     false
 }
 
-/// Consumes one per-IP slot and one global slot. Returns true when either the
-/// per-IP bucket or the global backstop is exhausted for the current window.
+/// Consumes one per-IP slot and one global slot in a 60s sliding window.
+/// Returns true when either the per-IP bucket or the global backstop is exhausted.
 pub fn pairing_claim_rate_limited_for(ip: IpAddr) -> bool {
-    let current_minute = chrono_like_now() / 60;
-    let window = PAIRING_CLAIM_WINDOW.get_or_init(|| std::sync::Mutex::new((current_minute, 0u32)));
+    let now = std::time::Instant::now();
+    let window = PAIRING_CLAIM_WINDOW
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
     // Lock order is always global -> per-IP so the two buckets are updated
     // atomically and concurrent callers cannot overshoot the global backstop.
     let mut global = window.lock().unwrap_or_else(|e| e.into_inner());
-    if global.0 != current_minute {
-        *global = (current_minute, 0);
-    }
-    if global.1 >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN {
+    prune_sliding_window(&mut global, now);
+    if global.len() >= PAIRING_CLAIM_RATE_LIMIT_PER_MIN as usize {
         return true;
     }
     let per_ip = PAIRING_CLAIM_WINDOWS_BY_IP
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut map = per_ip.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() > 256 {
-        map.retain(|_, (minute, _)| *minute == current_minute);
+    if map.len() >= MAX_PAIRING_CLAIM_TRACKED_IPS && !map.contains_key(&ip) {
+        map.retain(|_, dq| {
+            prune_sliding_window(dq, now);
+            !dq.is_empty()
+        });
+        while map.len() >= MAX_PAIRING_CLAIM_TRACKED_IPS {
+            if let Some(oldest_ip) = map
+                .iter()
+                .min_by_key(|(_, dq)| dq.back().copied())
+                .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_ip);
+            } else {
+                break;
+            }
+        }
     }
-    let entry = map.entry(ip).or_insert((current_minute, 0));
-    if entry.0 != current_minute {
-        *entry = (current_minute, 0);
-    }
-    if entry.1 >= PAIRING_CLAIM_RATE_LIMIT_PER_IP_PER_MIN {
+    let entry = map.entry(ip).or_default();
+    prune_sliding_window(entry, now);
+    if entry.len() >= PAIRING_CLAIM_RATE_LIMIT_PER_IP_PER_MIN as usize {
         return true;
     }
-    entry.1 += 1;
-    global.1 += 1;
+    entry.push_back(now);
+    global.push_back(now);
     false
 }
 
@@ -395,8 +423,7 @@ pub fn lock_pairing_claim_tests() -> std::sync::MutexGuard<'static, ()> {
 pub fn reset_pairing_claim_rate_limiter() {
     if let Some(window) = PAIRING_CLAIM_WINDOW.get() {
         let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = chrono_like_now() / 60;
-        guard.1 = 0;
+        guard.clear();
     }
     if let Some(by_ip) = PAIRING_CLAIM_WINDOWS_BY_IP.get() {
         let mut map = by_ip.lock().unwrap_or_else(|e| e.into_inner());
@@ -588,14 +615,21 @@ pub async fn pairing_claim_handler(
         .get("label")
         .or_else(|| payload.get("deviceLabel"))
         .and_then(|v| v.as_str());
-    let node_id = payload.get("nodeId").and_then(|v| v.as_str());
+    // Do not bind untrusted client-supplied nodeId at claim time; node binding
+    // happens only after authenticated worker registration + handshake verification.
     let issued = match state
         .device_tokens
-        .issue(label.unwrap_or("paired-device"), DEVICE_SCOPE, node_id)
+        .issue(label.unwrap_or("paired-device"), DEVICE_SCOPE, None)
         .await
     {
         Ok(issued) => issued,
         Err(err) => {
+            // Roll back consumed flag so a transient persistence/CSPRNG error
+            // does not burn the user's single-use pairing code.
+            let mut store = state.pairing_codes.write().await;
+            if let Some(ticket) = store.get_mut(&code) {
+                ticket.consumed = false;
+            }
             tracing::error!("Failed to issue per-device pairing token: {}", err);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -607,6 +641,7 @@ pub async fn pairing_claim_handler(
                 .into_response();
         }
     };
+    crate::metrics::pairing_claims_total_inc();
     let device = issued.record;
     let device_token = issued.device_token;
     let worker_control_token = issued.worker_control_token;
@@ -660,8 +695,11 @@ pub async fn revoke_pairing_device_handler(
         .and_then(|record| record.node_id);
     match state.device_tokens.revoke(&device_id).await {
         Ok(true) => {
+            crate::metrics::pairing_revocations_total_inc();
             if let Some(node_id) = node_id {
                 state.registry.unregister(&node_id).await;
+                let (_, total) = state.registry.active_verified_workers_and_total().await;
+                crate::metrics::workers_total_set(total as i64);
                 crate::state::invalidate_snapshot_cache(&state).await;
             }
             (
@@ -706,7 +744,8 @@ pub async fn rotate_pairing_device_handler(
                 "ok": true,
                 "device": issued.record.public_view(),
                 "deviceToken": issued.device_token,
-                "workerControlToken": issued.worker_control_token
+                "workerControlToken": issued.worker_control_token,
+                "hmacKey": issued.hmac_key
             })),
         )
             .into_response(),
@@ -781,24 +820,65 @@ pub async fn upstream_test_handler(
             Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
         )
         && matches!(parsed.port_or_known_default(), Some(8080 | 11434));
-    let valid = if local_upstream {
-        parsed
+    let (valid, probe_resp) = if local_upstream {
+        let resp = state
+            .http_client
+            .get(parsed.as_str())
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await;
+        (parsed, resp)
     } else {
-        match tools::validate_public_http_url(url) {
-            Ok(u) => u,
+        let target = match tools::resolve_and_validate_public_url(url).await {
+            Ok(t) => t,
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({ "ok": false, "error": e })),
                 )
             }
+        };
+        let pinned_client = match reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&target.bare_host, &target.pinned_addrs)
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Pinned client build failed: {}", e)
+                    })),
+                )
+            }
+        };
+        let resp = pinned_client.get(target.url.as_str()).send().await;
+        (target.url, resp)
+    };
+    let status = match probe_resp {
+        Ok(resp) => resp.status().as_u16(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "url": valid.to_string(),
+                    "error": format!("Upstream probe failed: {}", e)
+                })),
+            )
         }
     };
+    let ok = (200..400).contains(&status);
     let apply = payload
         .get("apply")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if apply {
+    if apply && ok {
         state
             .engine
             .set_external_upstream(Some(valid.to_string()), None)
@@ -806,8 +886,12 @@ pub async fn upstream_test_handler(
         sync_upstream_pool_from_state(&state).await;
     }
     (
-        StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "url": valid.to_string(), "status": 200 })),
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_GATEWAY
+        },
+        Json(serde_json::json!({ "ok": ok, "url": valid.to_string(), "status": status })),
     )
 }
 

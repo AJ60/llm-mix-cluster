@@ -154,14 +154,26 @@ pub(super) fn estimate_and_auto_prune(
         };
         let master_pool_mb =
             allocations[master_idx].safe_cap_mb + allocations[master_idx].vram_safe_mb;
-        let master_total_phys_mb = evaluated[master_idx].0.total_ram_mb + master_vram_total;
+        let master_total_phys_mb = if super::caps::is_uma_node(evaluated[master_idx].0) {
+            evaluated[master_idx].0.total_ram_mb
+        } else {
+            evaluated[master_idx].0.total_ram_mb + master_vram_total
+        };
+        let total_worker_layers: u32 = worker_indices
+            .iter()
+            .map(|&i| allocations[i].layer_count)
+            .sum();
+        let tiny_cpu_rpc_tail = all_workers_cpu_only
+            && total_worker_layers > 0
+            && (total_worker_layers <= 2
+                || (total_worker_layers as f64 / total_layers.max(1) as f64) < 0.10);
         let solo_small_fits =
             master_fast_tier_mb >= total_model_need_mb * 1.15 && card.file_size_mb <= 3500.0;
         let solo_mmap_nvme_beats_usb = !use_no_mmap
             && has_discrete_gpu
             && (all_workers_cpu_only || low_vram_large_moe_master)
             && master_total_phys_mb >= total_model_need_mb * 1.05
-            && master_pool_mb >= total_model_need_mb * 0.85;
+            && (master_pool_mb >= total_model_need_mb * 0.85 || tiny_cpu_rpc_tail);
         if solo_small_fits || solo_mmap_nvme_beats_usb {
             let mut solo_allocs = allocations.clone();
             solo_allocs[master_idx].layer_count = total_layers;
@@ -181,14 +193,17 @@ pub(super) fn estimate_and_auto_prune(
                 solo_allocs[wi].handoff_count = 0;
                 solo_allocs[wi].estimated_handoff_ms = 0.0;
                 solo_allocs[wi].tensor_split_pct = 0.0;
+                solo_allocs[wi].pruned = true;
                 solo_allocs[wi].prune_reason = Some(if solo_small_fits {
                     "Auto-pruned for speed (Master fast tier fits solo)".to_string()
+                } else if tiny_cpu_rpc_tail {
+                    "Auto-pruned tiny CPU RPC tail (preserves Flash Attention, -ncmoe, and cache reuse on Master; select ShardedRpcLayer to force split)".to_string()
                 } else {
                     "Auto-pruned slow CPU RPC workers (Master CUDA+mmap streams faster; select ShardedRpcLayer to force split)".to_string()
                 });
             }
             let (solo_tps, solo_stage) = estimate_pipeline(&solo_allocs);
-            let speedup_gate = if solo_small_fits {
+            let speedup_gate = if solo_small_fits || tiny_cpu_rpc_tail {
                 estimated_cluster_tok_per_sec < solo_tps * 0.95
             } else {
                 estimated_cluster_tok_per_sec * 2.0 < solo_tps

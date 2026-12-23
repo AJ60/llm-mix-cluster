@@ -4,12 +4,21 @@
 //! - Other BSD/Unix: `sysctl`, `hostname`, `df -kP .`, and `llama-server --list-devices`.
 
 use super::{
-    apply_uma_vram_fallback, probe_llama_local_devices, query_unix_storage_mb, HostHardwareSnapshot,
+    apply_uma_vram_fallback, probe_llama_local_devices, query_unix_storage_mb, wait_with_timeout,
+    HostHardwareSnapshot,
 };
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 fn run_trimmed(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).output().ok()?;
+    let out = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|child| wait_with_timeout(child, Duration::from_secs(3)))?;
     if !out.status.success() {
         return None;
     }
@@ -18,6 +27,35 @@ fn run_trimmed(cmd: &str, args: &[&str]) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+pub(crate) fn query_unix_available_ram_mb() -> f64 {
+    if cfg!(target_os = "macos") {
+        let total_ram_mb = run_trimmed("sysctl", &["-n", "hw.memsize"])
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|b| b as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        run_trimmed("vm_stat", &[])
+            .map(|out| parse_macos_vm_stat_available_mb(&out, total_ram_mb))
+            .filter(|v| *v > 0.0)
+            .unwrap_or_else(|| (total_ram_mb * 0.5).max(0.0))
+    } else {
+        let total_ram_mb = run_trimmed("sysctl", &["-n", "hw.physmem"])
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|b| b as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        run_trimmed("sysctl", &["-n", "hw.usermem"])
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|b| {
+                let avail = b as f64 / (1024.0 * 1024.0);
+                if total_ram_mb > 0.0 {
+                    avail.clamp(0.0, total_ram_mb)
+                } else {
+                    avail.max(0.0)
+                }
+            })
+            .unwrap_or_else(|| (total_ram_mb * 0.5).max(0.0))
     }
 }
 

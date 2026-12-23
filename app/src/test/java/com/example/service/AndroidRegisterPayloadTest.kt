@@ -198,6 +198,7 @@ class AndroidRegisterPayloadTest {
         assertEquals(45, map["safeRamPercentOverride"])
         assertEquals(12.0, map["workerVmSwapMb"])
         assertEquals(false, map["recentLmkKill"])
+        assertEquals(11, map["protocolVersion"])
         assertTrue(map["loadState"] is Map<*, *>)
         assertTrue("no register field may be null on the wire", map.values.none { it == null })
     }

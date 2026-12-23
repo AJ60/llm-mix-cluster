@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Cleartext is denied everywhere except loopback. LAN workers require TLS
-         (Milestone B/C, docs/TLS_AND_SCOPED_TOKENS.md) until then. -->
-    <base-config cleartextTrafficPermitted="false">
+    <!-- Cleartext HTTP is currently permitted because clusterd does not ship a TLS
+         server yet. LAN TLS is pending Milestones B/C (docs/TLS_AND_SCOPED_TOKENS.md). -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

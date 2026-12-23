@@ -93,12 +93,20 @@ try {
     $serials = $serials | Select-Object -First 10
     Write-Host "  [OK] Found $($serials.Count) device(s): $($serials -join ', ')" -ForegroundColor Green
 
-    # 5. Provision each device
-    Write-Host "`n[3/4] Installing APK & Provisioning Dual-Port USB ADB Tunnels..." -ForegroundColor Yellow
+    # 5. Verify Master is reachable before touching phones or calling pairing endpoints
+    $masterBaseUrl = "http://127.0.0.1:$MasterPort"
+    Write-Host "`n[3/4] Checking Master reachability ($masterBaseUrl/health)..." -ForegroundColor Yellow
+    try {
+        $null = Invoke-RestMethod -Uri "$masterBaseUrl/health" -TimeoutSec 5
+    } catch {
+        throw "Master is not reachable at $masterBaseUrl/health. Start Master first with .\scripts\deploy_windows_master.ps1"
+    }
+
+    # 6. Provision each device
+    Write-Host "Installing APK & Provisioning Triple-Port USB ADB Tunnels..." -ForegroundColor Yellow
     $pkg = "com.aistudio.clusterlab.kxmpzq"
     $activity = "$pkg/com.example.service.RpcControlActivity"
     $clusterSecret = if ($env:CLUSTER_SECRET) { $env:CLUSTER_SECRET } else { "clusterd-default-hmac-key" }
-    $masterBaseUrl = "http://127.0.0.1:$MasterPort"
 
     function Invoke-SilicaPairingClaim([string]$Label) {
         $headers = @{ Accept = "application/json" }
@@ -155,7 +163,7 @@ try {
                 return $cand
             }
         }
-        return $BasePort
+        throw "No free ADB port triple found on device $Serial in range $BasePort..$($BasePort + 80)"
     }
 
     $usedPorts = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -164,7 +172,7 @@ try {
         $controlPort = Get-FreeAdbPortTriple $serial $BaseRpcPort $usedPorts
         $ggmlRpcPort = $controlPort + 1000
         $httpControlPort = $controlPort + 2000
-        Write-Host "  -> [$($i + 1)/$($serials.Count)] Device $serial (v10 :$controlPort, ggml-rpc :$ggmlRpcPort, http :$httpControlPort)" -ForegroundColor Cyan
+        Write-Host "  -> [$($i + 1)/$($serials.Count)] Device $serial (v11 :$controlPort, ggml-rpc :$ggmlRpcPort, http :$httpControlPort)" -ForegroundColor Cyan
 
         # Disable Android 12+ Phantom Process Killer
         & $adbCmd -s $serial shell "/system/bin/settings put global settings_enable_monitor_phantom_procs false" 2>&1 | Out-Null
@@ -172,7 +180,7 @@ try {
         # Install APK (--no-streaming prevents Windows ADB hangs)
         & $adbCmd -s $serial install -r --no-streaming $apkPath | Out-Null
 
-        # Configure reverse tunnel for Master API and forward tunnels for v10 + ggml RPC + HTTP control
+        # Configure reverse tunnel for Master API and forward tunnels for v11 + ggml RPC + HTTP control
         & $adbCmd -s $serial reverse "tcp:$MasterPort" "tcp:$MasterPort" | Out-Null
         & $adbCmd -s $serial forward "tcp:$controlPort" "tcp:$controlPort" | Out-Null
         & $adbCmd -s $serial forward "tcp:$ggmlRpcPort" "tcp:$ggmlRpcPort" | Out-Null
@@ -187,6 +195,9 @@ try {
             "--es", "extra_api_token", $claim.deviceToken,
             "--es", "extra_worker_control_token", $claim.workerControlToken
         )
+        if ($claim.hmacKey) {
+            $secretArgs += @("--es", "extra_hmac_key", $claim.hmacKey)
+        }
         if ($HandshakeOnly) {
             & $adbCmd -s $serial shell am start -n $activity `
                 --ei extra_rpc_port $controlPort `

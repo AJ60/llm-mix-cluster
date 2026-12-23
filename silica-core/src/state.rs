@@ -347,7 +347,8 @@ pub struct WebGpuQueuedTask {
 type WebGpuReplyTx = tokio::sync::oneshot::Sender<Result<String, String>>;
 type WebGpuPendingQueue =
     Arc<tokio::sync::Mutex<std::collections::VecDeque<(WebGpuQueuedTask, WebGpuReplyTx)>>>;
-type WebGpuInflightMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, WebGpuReplyTx>>>;
+type WebGpuInflightMap =
+    Arc<tokio::sync::Mutex<std::collections::HashMap<String, (Option<String>, WebGpuReplyTx)>>>;
 
 #[derive(Clone, Default)]
 pub struct WebGpuTaskQueue {
@@ -389,26 +390,54 @@ impl WebGpuTaskQueue {
         }
     }
 
-    pub async fn poll_next(&self) -> Option<WebGpuQueuedTask> {
+    pub async fn poll_next_for(&self, owner_device_id: Option<String>) -> Option<WebGpuQueuedTask> {
         let mut q = self.pending.lock().await;
         while let Some((task, tx)) = q.pop_front() {
             if task.created_at.elapsed() > Duration::from_secs(30) {
                 let _ = tx.send(Err("WebGPU task expired before pickup".to_string()));
                 continue;
             }
-            self.inflight.lock().await.insert(task.task_id.clone(), tx);
+            self.inflight
+                .lock()
+                .await
+                .insert(task.task_id.clone(), (owner_device_id, tx));
             return Some(task);
         }
         None
     }
 
-    pub async fn complete(&self, task_id: &str, result: Result<String, String>) -> bool {
-        if let Some(tx) = self.inflight.lock().await.remove(task_id) {
-            let _ = tx.send(result);
-            true
-        } else {
-            false
+    #[cfg(test)]
+    pub async fn poll_next(&self) -> Option<WebGpuQueuedTask> {
+        self.poll_next_for(None).await
+    }
+
+    pub async fn complete_for(
+        &self,
+        task_id: &str,
+        caller_device_id: Option<&str>,
+        result: Result<String, String>,
+    ) -> Result<bool, &'static str> {
+        let mut inflight = self.inflight.lock().await;
+        if let Some(caller) = caller_device_id {
+            if let Some((owner, _)) = inflight.get(task_id) {
+                if owner.as_deref() != Some(caller) {
+                    return Err("forbidden");
+                }
+            }
         }
+        if let Some((_, tx)) = inflight.remove(task_id) {
+            let _ = tx.send(result);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn complete(&self, task_id: &str, result: Result<String, String>) -> bool {
+        self.complete_for(task_id, None, result)
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -492,6 +521,7 @@ pub struct LearningState {
     pub last_history_save_epoch_s: Arc<AtomicU64>,
     pub history_save_lock: Arc<tokio::sync::Mutex<()>>,
     pub chat_sessions: Arc<RwLock<ChatSessionStore>>,
+    pub chat_sessions_save_lock: Arc<tokio::sync::Mutex<()>>,
     pub benchmarks: Arc<RwLock<Vec<serde_json::Value>>>,
 }
 
@@ -505,6 +535,7 @@ impl LearningState {
             last_history_save_epoch_s: Arc::new(AtomicU64::new(0)),
             history_save_lock: Arc::new(tokio::sync::Mutex::new(())),
             chat_sessions: Arc::new(RwLock::new(chat_sessions)),
+            chat_sessions_save_lock: Arc::new(tokio::sync::Mutex::new(())),
             benchmarks: Arc::new(RwLock::new(Vec::new())),
         }
     }
@@ -589,9 +620,11 @@ pub async fn save_cluster_state(state: &AppState) {
         },
     };
     if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+        static NEXT_STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_STATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || {
             let path = cluster_state_path();
-            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
             if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
                 if path.exists() {
                     let _ = std::fs::remove_file(&path);
@@ -702,12 +735,25 @@ pub fn canonical_load_config_key(key: &str) -> &str {
 pub fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> ModelLoadConfig {
     let mut value = serde_json::to_value(base).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(target), Some(patch_object)) = (value.as_object_mut(), patch.as_object()) {
+        let patch_touches_manual_split = patch_object
+            .keys()
+            .any(|k| matches!(canonical_load_config_key(k), "manualTensorSplit"));
+        let patch_sets_auto = patch_object
+            .iter()
+            .find(|(k, _)| canonical_load_config_key(k) == "executionTopology")
+            .and_then(|(_, v)| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("auto"));
         for (key, item) in patch_object {
             let canonical = canonical_load_config_key(key);
             if canonical != key {
                 target.remove(key);
             }
             target.insert(canonical.to_string(), item.clone());
+        }
+        // Switching back to Auto without supplying a manual split must clear any
+        // leftover manualTensorSplit from an earlier ShardedRpcLayer reload.
+        if patch_sets_auto && !patch_touches_manual_split {
+            target.insert("manualTensorSplit".to_string(), serde_json::Value::Null);
         }
     }
     serde_json::from_value(value).unwrap_or_else(|err| {

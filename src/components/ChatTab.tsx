@@ -114,10 +114,14 @@ const STARTER_PROMPTS = [
 const CodeBlock: React.FC<{ code: string; language?: string }> = ({ code, language }) => {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
   };
 
   return (
@@ -1148,53 +1152,60 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
           if (followUpRes.ok && followUpRes.body) {
             const fReader = followUpRes.body.getReader();
-            let fBuffer = '';
+            const fDecoder = new TextDecoder();
+            const fParser = createSseStreamParser();
             let synthAnswer = rawAnswer ? `${rawAnswer}\n\n` : '';
+
+            const applyFollowUpEvents = (events: SseJsonEvent<OpenAiSsePayload>[]): boolean => {
+              for (const ev of events) {
+                if (ev.kind === 'done') {
+                  sawDone = true;
+                  return true;
+                }
+                if (ev.kind !== 'json' || !ev.payload) continue;
+                const d = ev.payload.choices?.[0]?.delta;
+                if (d?.content) {
+                  synthAnswer += d.content;
+                  tokenCount += 1;
+                  const elapsedSec = (performance.now() - (firstTokenTime ?? requestStart)) / 1000;
+                  const tokPerSec = elapsedSec > 0 ? Number((tokenCount / elapsedSec).toFixed(1)) : 0;
+
+                  setLiveMetrics((prev) => ({
+                    ...prev,
+                    tokPerSec,
+                    totalTokens: tokenCount,
+                  }));
+
+                  setMessages((prev) =>
+                    prev.map((turn) =>
+                      turn.id === assistantTurnId
+                        ? {
+                            ...turn,
+                            content: synthAnswer,
+                            totalTokens: tokenCount,
+                            tokPerSec,
+                          }
+                        : turn
+                    )
+                  );
+                }
+              }
+              return false;
+            };
 
             while (true) {
               const { value, done } = await fReader.read();
-              if (done) break;
-
-              fBuffer += decoder.decode(value, { stream: true });
-              const fLines = fBuffer.split('\n');
-              fBuffer = fLines.pop() || '';
-
-              for (const line of fLines) {
-                const tr = line.trim();
-                if (!tr || tr.startsWith(':') || tr === 'data: [DONE]') continue;
-                if (tr.startsWith('data: ')) {
-                  try {
-                    const parsed = JSON.parse(tr.slice(6));
-                    const d = parsed.choices?.[0]?.delta;
-                    if (d?.content) {
-                      synthAnswer += d.content;
-                      tokenCount += 1;
-                      const elapsedSec = (performance.now() - (firstTokenTime ?? requestStart)) / 1000;
-                      const tokPerSec = elapsedSec > 0 ? Number((tokenCount / elapsedSec).toFixed(1)) : 0;
-
-                      setLiveMetrics((prev) => ({
-                        ...prev,
-                        tokPerSec,
-                        totalTokens: tokenCount,
-                      }));
-
-                      setMessages((prev) =>
-                        prev.map((turn) =>
-                          turn.id === assistantTurnId
-                            ? {
-                                ...turn,
-                                content: synthAnswer,
-                                totalTokens: tokenCount,
-                                tokPerSec,
-                              }
-                            : turn
-                        )
-                      );
-                    }
-                  } catch {
-                    // ignore
-                  }
+              if (done) {
+                const tail = fDecoder.decode();
+                if (tail && applyFollowUpEvents(fParser.pushJson<OpenAiSsePayload>(tail))) {
+                  break;
                 }
+                applyFollowUpEvents(fParser.flushJson<OpenAiSsePayload>());
+                break;
+              }
+              const chunkText = fDecoder.decode(value, { stream: true });
+              if (applyFollowUpEvents(fParser.pushJson<OpenAiSsePayload>(chunkText))) {
+                break;
               }
             }
           }

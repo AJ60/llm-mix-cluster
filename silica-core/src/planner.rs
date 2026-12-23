@@ -355,6 +355,48 @@ pub fn compute_cluster_plan(
         requested_context,
     } = pool::assess_pool(nodes_input, card, cfg);
 
+    if evaluated.is_empty() || active_indices.is_empty() {
+        let msg = "No eligible live nodes available to host the model".to_string();
+        let layer_weight_mb: f64 = card
+            .per_layer_profiles
+            .iter()
+            .map(|l| l.total_weight_mb)
+            .sum();
+        return ClusterPlanOutput {
+            total_safe_pool_mb: 0.0,
+            total_model_need_mb,
+            effective_context: base_context.min(requested_context).max(4096),
+            kv_cache_total_mb: 0.0,
+            kv_per_layer_mb: 0.0,
+            layer_weight_mb,
+            estimated_handoff_ms: 0.0,
+            use_no_mmap,
+            mmap_streaming: !use_no_mmap,
+            auto_nkvo: false,
+            master_mmproj_path: card.mmproj_path.clone(),
+            tensor_split: Vec::new(),
+            tensor_split_csv: String::new(),
+            rpc_endpoints_csv: None,
+            device_list_arg: None,
+            tier_allocations: Vec::new(),
+            fits_safely: false,
+            does_not_fit_reason: Some(msg.clone()),
+            overflow_mb: total_model_need_mb.round(),
+            degraded_fallback: false,
+            degraded_reason: None,
+            model_fingerprint: compute_model_fingerprint(card),
+            engine_fingerprint: String::new(),
+            topology_fingerprint: String::new(),
+            worker_endpoints: Vec::new(),
+            invariant_errors: vec![msg.clone()],
+            estimated_cluster_tok_per_sec: 0.0,
+            lazy_engram_mb: card.lazy_engram_mb,
+            nodes: allocations,
+            cli_args: Vec::new(),
+            plan_explanation: format!("Does Not Fit: {}", msg),
+        };
+    }
+
     // Re-clamp the effective context to the memory that survived pruning. Context is
     // selected before pruning above only to decide whether slow workers are needed;
     // the final KV footprint must fit the final active pool.
@@ -375,10 +417,16 @@ pub fn compute_cluster_plan(
         .map(str::trim)
         .filter(|s| !s.is_empty() && (cfg.flash_attn || s.eq_ignore_ascii_case("f16")))
         .unwrap_or(&cfg.kv_cache_quant);
+    let profiled_kv_bpe = card
+        .profiled_kv_quant
+        .as_deref()
+        .map(crate::gguf::kv_bytes_per_elem)
+        .unwrap_or_else(|| crate::gguf::kv_bytes_per_elem(&cfg.kv_cache_quant))
+        .max(0.125);
     let asym_kv_ratio = {
         let kb = crate::gguf::kv_bytes_per_elem(&cfg.kv_cache_quant).max(0.125);
         let vb = crate::gguf::kv_bytes_per_elem(kv_v_quant).max(0.125);
-        ((kb + vb) * 0.5) / kb
+        ((kb + vb) * 0.5) / profiled_kv_bpe
     };
     let mut effective_context = 4096u32;
     for ctx in [4096u32, 8192, 16384, 32768, 65536, 131072, 262144]
@@ -793,7 +841,7 @@ pub fn compute_cluster_plan(
     // The context is read-only plan state; the function appends flags to `cli_args`
     // in the historical order and returns the effective thread count for the engine
     // fingerprint below.
-    let effective_threads = tuning::emit_tuning_cli(
+    let (effective_threads, effective_batch, effective_ubatch) = tuning::emit_tuning_cli(
         tuning::TuningCliCtx {
             card,
             cfg,
@@ -825,8 +873,8 @@ pub fn compute_cluster_plan(
         cfg.moe_cpu_offload,
         cfg.gpu_offload_layers,
         effective_threads,
-        cfg.batch_size,
-        cfg.ubatch_size,
+        effective_batch,
+        effective_ubatch,
         use_no_mmap
     ));
     let topology_fingerprint = short_sha256_hex(

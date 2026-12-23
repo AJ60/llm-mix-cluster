@@ -31,7 +31,7 @@ pub(super) struct TuningCliCtx<'a> {
 }
 
 /// Appends the tuning/performance flags to `cli_args` in the historical order and
-/// returns the effective thread count (the engine fingerprint hashes it).
+/// returns `(effective_threads, effective_batch, effective_ubatch)` for engine fingerprinting.
 pub(super) fn emit_tuning_cli(
     TuningCliCtx {
         card,
@@ -52,7 +52,7 @@ pub(super) fn emit_tuning_cli(
         master_local_gpus,
     }: TuningCliCtx<'_>,
     cli_args: &mut Vec<String>,
-) -> Option<u32> {
+) -> (Option<u32>, u32, u32) {
     let active_dev_str = device_list_arg.unwrap_or("");
     let pure_cuda_dgpu = !active_dev_str.is_empty()
         && active_dev_str.starts_with("CUDA")
@@ -75,9 +75,11 @@ pub(super) fn emit_tuning_cli(
         && rpc_endpoints_csv.is_none()
         && card.arch_mode == ModelArchMode::MoE
         && card.file_size_mb >= 9000.0
+        && cfg.ubatch_size_auto_vulkan
     {
         // Promote Vulkan's -ub 16 safety default to -ub 512 on pure CUDA dGPU where FlashAttention
         // handles full microbatches cleanly (measured 90-144 tok/s prefill vs -ub 16 stalls).
+        // Explicit user `ubatch_size == 16` overrides leave `ubatch_size_auto_vulkan == false`.
         if let Some(pos) = cli_args.iter().position(|a| a == "-ub") {
             if let Some(val) = cli_args.get_mut(pos + 1) {
                 if val.as_str() == "16" {
@@ -86,6 +88,16 @@ pub(super) fn emit_tuning_cli(
             }
         }
     }
+    let effective_batch = cli_args
+        .windows(2)
+        .find(|w| w[0] == "-b")
+        .and_then(|w| w[1].parse::<u32>().ok())
+        .unwrap_or(cfg.batch_size);
+    let effective_ubatch = cli_args
+        .windows(2)
+        .find(|w| w[0] == "-ub")
+        .and_then(|w| w[1].parse::<u32>().ok())
+        .unwrap_or(cfg.ubatch_size);
 
     let effective_threads = cfg.threads.or_else(|| {
         let cores = master_big_cores;
@@ -210,7 +222,9 @@ pub(super) fn emit_tuning_cli(
             None
         };
 
-    if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE {
+    let master_only_or_low_vram_moe =
+        rpc_endpoints_csv.is_none() || (master_vram_total > 0.0 && master_vram_total <= 4300.0);
+    if cfg.moe_cpu_offload && card.arch_mode == ModelArchMode::MoE && master_only_or_low_vram_moe {
         let hot_moe_layers = if pure_cuda_dgpu
             && rpc_endpoints_csv.is_none()
             && !effective_mtp_active
@@ -368,5 +382,5 @@ pub(super) fn emit_tuning_cli(
         }
     }
 
-    effective_threads
+    (effective_threads, effective_batch, effective_ubatch)
 }

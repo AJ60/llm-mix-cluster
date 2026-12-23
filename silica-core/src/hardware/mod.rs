@@ -163,21 +163,48 @@ pub(crate) fn wait_with_timeout(
     mut child: std::process::Child,
     timeout: Duration,
 ) -> Option<std::process::Output> {
+    use std::io::Read;
+    // Drain stdout and stderr concurrently so children emitting >64 KB cannot deadlock on a full pipe.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
-            Err(_) => return None,
+            Err(_) => break None,
         }
-    }
+    }?;
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Resolves the preferred `llama-server` executable path across Windows, macOS,
@@ -263,34 +290,52 @@ pub fn resolve_llama_server_binary(
 /// print `cuda` in `--version`; check sibling `ggml-cuda` backend libs and fall
 /// back to `--list-devices` as well.
 pub fn binary_has_cuda_support(binary: &str) -> bool {
+    let mtime = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
+    type CudaCacheMap = Mutex<HashMap<(String, Option<std::time::SystemTime>), bool>>;
+    static CACHE: OnceLock<CudaCacheMap> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (binary.to_string(), mtime);
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+    let mut supported = false;
     if let Some(parent) = std::path::Path::new(binary).parent() {
         for lib in ["ggml-cuda.dll", "libggml-cuda.so", "libggml-cuda.dylib"] {
             if parent.join(lib).is_file() {
-                return true;
+                supported = true;
+                break;
             }
         }
     }
-    for flag in ["--version", "--list-devices"] {
-        let mut cmd = Command::new(binary);
-        cmd.arg(flag)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply_no_window(&mut cmd);
-        let out = cmd
-            .spawn()
-            .ok()
-            .and_then(|child| wait_with_timeout(child, LIST_DEVICES_TIMEOUT));
-        if let Some(o) = out {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let combined = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
-            if combined.contains("cuda") || combined.contains("cublas") {
-                return true;
+    if !supported {
+        for flag in ["--version", "--list-devices"] {
+            let mut cmd = Command::new(binary);
+            cmd.arg(flag)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_no_window(&mut cmd);
+            let out = cmd
+                .spawn()
+                .ok()
+                .and_then(|child| wait_with_timeout(child, LIST_DEVICES_TIMEOUT));
+            if let Some(o) = out {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let combined = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
+                if combined.contains("cuda") || combined.contains("cublas") {
+                    supported = true;
+                    break;
+                }
             }
         }
     }
-    false
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, supported);
+    }
+    supported
 }
 
 #[cfg(target_os = "windows")]
@@ -586,6 +631,27 @@ pub fn calibrate_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
 pub fn cached_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
     static CACHE: OnceLock<(f64, u32)> = OnceLock::new();
     *CACHE.get_or_init(|| calibrate_cpu_compute_tflops(big_cores))
+}
+
+/// Lightweight available-RAM query that avoids spawning PowerShell, `nvidia-smi`,
+/// or CPU-usage sleep intervals.
+pub(crate) fn query_available_ram_mb() -> f64 {
+    #[cfg(target_os = "windows")]
+    {
+        windows::query_windows_ram_mb().1
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_proc_meminfo().1
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unix::query_unix_available_ram_mb()
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        0.0
+    }
 }
 
 pub fn probe_real_host_hardware() -> HostHardwareSnapshot {

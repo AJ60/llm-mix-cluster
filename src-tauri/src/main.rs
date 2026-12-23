@@ -13,8 +13,15 @@ use tauri::{
     Manager,
 };
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_HEALTH_RESPONSE_BYTES: usize = 64 * 1024;
@@ -78,9 +85,36 @@ fn parse_health_response(reply: &str) -> bool {
     status_ok && reply.contains("Silica Cluster")
 }
 
-fn wait_healthy(port: u16, timeout: Duration) -> bool {
+fn resolve_clusterd_port(raw: Option<&str>) -> Result<u16, String> {
+    let Some(val) = raw else {
+        return Ok(3000);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(3000);
+    }
+    let parsed: u16 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid SILICA_CLUSTERD_PORT value: {:?}", val))?;
+    if parsed == 0 {
+        return Err("SILICA_CLUSTERD_PORT=0 is not supported (ephemeral port cannot be pinned for WebView navigation)".to_string());
+    }
+    Ok(parsed)
+}
+
+fn wait_healthy<F>(port: u16, timeout: Duration, mut child_exited: F) -> bool
+where
+    F: FnMut() -> Option<std::process::ExitStatus>,
+{
     let start = Instant::now();
     while start.elapsed() < timeout {
+        if let Some(status) = child_exited() {
+            eprintln!(
+                "[silica-desktop] clusterd exited early with status {} before becoming healthy on 127.0.0.1:{}",
+                status, port
+            );
+            return false;
+        }
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -96,6 +130,14 @@ fn wait_healthy(port: u16, timeout: Duration) -> bool {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                         Err(_) => break,
                     }
+                }
+                // Re-check child liveness so a pre-existing server cannot mask a failed spawn.
+                if let Some(status) = child_exited() {
+                    eprintln!(
+                        "[silica-desktop] clusterd exited early with status {} while probing 127.0.0.1:{}",
+                        status, port
+                    );
+                    return false;
                 }
                 let reply = String::from_utf8_lossy(&buf);
                 if parse_health_response(&reply) {
@@ -140,6 +182,11 @@ fn spawn_clusterd(
         .arg("--port")
         .arg(port.to_string())
         .stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        // Put clusterd in its own process group so shutdown can signal llama-server grandchildren too.
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -159,6 +206,27 @@ fn spawn_clusterd(
 }
 
 fn terminate_sidecar(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = -(child.id() as i32);
+        unsafe {
+            // SIGTERM the whole process group first so clusterd and llama-server exit gracefully.
+            let _ = kill(pgid, 15);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        unsafe {
+            // SIGKILL fallback if any process in the group ignored SIGTERM.
+            let _ = kill(pgid, 9);
+        }
+        let _ = child.wait();
+        return;
+    }
     #[cfg(windows)]
     {
         // `Child::kill` only terminates clusterd; any llama-server grandchild
@@ -171,8 +239,11 @@ fn terminate_sidecar(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn main() {
@@ -180,18 +251,24 @@ fn main() {
     // A second launch fails to bind and exits before spawning a duplicate sidecar.
     let _instance_guard = match TcpListener::bind(("127.0.0.1", 39123)) {
         Ok(listener) => listener,
-        Err(_) => {
+        Err(err) => {
             eprintln!(
-                "[silica-desktop] another Silica Cluster desktop instance is already running"
+                "[silica-desktop] could not bind single-instance lock on 127.0.0.1:39123 ({}); \
+                 another Silica Cluster desktop instance may already be running or another process holds port 39123",
+                err
             );
             return;
         }
     };
 
-    let port: u16 = std::env::var("SILICA_CLUSTERD_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3000);
+    let raw_port = std::env::var("SILICA_CLUSTERD_PORT").ok();
+    let port = match resolve_clusterd_port(raw_port.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[silica-desktop] {}", err);
+            std::process::exit(1);
+        }
+    };
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -242,7 +319,12 @@ fn main() {
                 let log_display = log_path.display().to_string();
                 // Wait for the engine off the main thread so the window/tray paint immediately.
                 std::thread::spawn(move || {
-                    let healthy = wait_healthy(port, Duration::from_secs(20));
+                    let probe_handle = handle.clone();
+                    let healthy = wait_healthy(port, Duration::from_secs(20), || {
+                        let state = probe_handle.state::<Sidecar>();
+                        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_mut().and_then(|c| c.try_wait().ok().flatten())
+                    });
                     if !healthy {
                         let _ = status_item.set_text(format!(
                             "Engine unhealthy — 127.0.0.1:{}",
@@ -313,5 +395,14 @@ mod tests {
             assert!(res.is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_clusterd_port_rejects_zero_and_invalid_values() {
+        assert_eq!(resolve_clusterd_port(None).unwrap(), 3000);
+        assert_eq!(resolve_clusterd_port(Some("")).unwrap(), 3000);
+        assert_eq!(resolve_clusterd_port(Some("4321")).unwrap(), 4321);
+        assert!(resolve_clusterd_port(Some("0")).is_err());
+        assert!(resolve_clusterd_port(Some("not-a-port")).is_err());
     }
 }

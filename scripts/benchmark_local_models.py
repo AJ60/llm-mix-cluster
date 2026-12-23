@@ -218,7 +218,7 @@ def start_workers(handshake_only=False, serials=None):
         # Headless workers authenticate data-plane calls with a per-device token
         # and guard +2000 worker-control with its paired control token; never
         # forward the master admin token to the device.
-        device_token, worker_control_token = provision_worker_tokens(
+        device_token, worker_control_token, hmac_key = provision_worker_tokens(
             BASE_URL,
             admin_token=API_TOKEN or None,
             label=f"android:{serial}",
@@ -231,6 +231,8 @@ def start_workers(handshake_only=False, serials=None):
             "extra_worker_control_token",
             worker_control_token,
         ]
+        if hmac_key:
+            extra_auth += ["--es", "extra_hmac_key", hmac_key]
         if handshake_only:
             adb(
                 serial,

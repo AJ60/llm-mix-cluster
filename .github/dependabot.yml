@@ -21,6 +21,20 @@ updates:
           - "tracing-subscriber"
         update-policy: "everything"
 
+  # Rust dependencies (silica-core fuzz targets)
+  - package-ecosystem: "cargo"
+    directory: "/silica-core/fuzz"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+
+  # Rust dependencies (Tauri desktop shell)
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
+
   # Node.js dependencies
   - package-ecosystem: "npm"
     directory: "/"

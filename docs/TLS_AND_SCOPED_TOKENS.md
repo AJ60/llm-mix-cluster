@@ -40,10 +40,7 @@ from the proposals in §2-§3 where noted):
   per-device tokens via the pairing flow (shared helper
   `cluster_test_lib.provision_worker_tokens`) instead of forwarding
   `CLUSTER_API_TOKEN` to devices.
-- **Not yet done (Milestones B-D):** TLS + SPKI pinning, per-device v12 HMAC
-  keys, fine-grained scopes beyond `device`/`admin`. Android cleartext is now
-  restricted to loopback only (`network_security_config.xml`); LAN workers
-  require TLS (Milestone C).
+- **Not yet done (Milestones B-D):** TLS + SPKI pinning, full v12 per-device HMAC rollout (server issues `hmacKey` on `/api/pairing/claim`), fine-grained scopes beyond `device`/`admin`. Android cleartext traffic is temporarily restored pending Milestones B/C so LAN HTTP pairing/control continues working until TLS lands.
 
 ## 1. Why This Change Is Needed
 
@@ -51,7 +48,7 @@ Today, LAN mode relies on:
 - Plaintext HTTP between master, workers (`+2000` control API, `/api/models/:fp/blob`), and Web UI.
 - A single shared `CLUSTER_API_TOKEN` (full master privileges) and a single shared `CLUSTER_SECRET` (HMAC key for all workers).
 - Single-use pairing (`/api/pairing/claim`) returning both raw secrets over cleartext HTTP.
-- `cleartextTrafficPermitted="false"` by default in `app/src/main/res/xml/network_security_config.xml`; cleartext is allowed only for `127.0.0.1`/`localhost` (loopback dev). LAN workers require TLS (Milestone C).
+- Android cleartext traffic in `app/src/main/res/xml/network_security_config.xml` is temporarily restored pending Milestones B/C; restricting cleartext to `127.0.0.1`/`localhost` only is gated on LAN TLS landing (Milestone C).
 
 Consequences:
 1. Anyone on the same Wi-Fi LAN can sniff `CLUSTER_API_TOKEN` / `CLUSTER_SECRET` in transit.

@@ -63,8 +63,7 @@ class AndroidKeystoreSecretProtector : SecretProtector {
         }
     }
 
-    @Synchronized
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(KEY_LOCK) {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
@@ -78,10 +77,11 @@ class AndroidKeystoreSecretProtector : SecretProtector {
                 .setKeySize(256)
                 .build()
         )
-        return generator.generateKey()
+        generator.generateKey()
     }
 
     companion object {
+        private val KEY_LOCK = Any()
         private const val TAG = "SilicaSecret"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "silica_cluster_secret_key_v1"

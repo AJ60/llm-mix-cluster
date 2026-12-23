@@ -100,16 +100,26 @@ export const ApiHarnessConnectPage: React.FC<ApiHarnessConnectPageProps> = ({
   });
   const [pairingQr, setPairingQr] = useState<WifiDirectQrPayload | null>(null);
   const [loadingQr, setLoadingQr] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
   const [nowEpochS, setNowEpochS] = useState(() => Math.floor(Date.now() / 1000));
 
   const fetchPairingQr = async () => {
     setLoadingQr(true);
+    setQrError(null);
     try {
       const res = await apiFetch('/api/network/wifi-direct/qr');
-      if (res.ok) {
-        const data = (await res.json()) as { qr?: WifiDirectQrPayload };
-        if (data.qr) setPairingQr(data.qr);
+      if (!res.ok) {
+        setQrError(`Failed to generate pairing QR (HTTP ${res.status}).`);
+        return;
       }
+      const data = (await res.json()) as { qr?: WifiDirectQrPayload; error?: string };
+      if (!data.qr) {
+        setQrError(data.error || 'Coordinator returned an empty pairing QR response.');
+        return;
+      }
+      setPairingQr(data.qr);
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : 'Unable to reach coordinator for pairing QR.');
     } finally {
       setLoadingQr(false);
     }
@@ -736,6 +746,18 @@ opencode --provider openai --model "${activeModel.id}"`,
                 </code>
               </div>
             </div>
+          </div>
+        ) : qrError ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
+            <span>{qrError}</span>
+            <button
+              type="button"
+              onClick={() => void fetchPairingQr()}
+              disabled={loadingQr}
+              className="px-2.5 py-1 rounded border border-rose-500/40 bg-[var(--surface-1)] text-[var(--text-primary)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            >
+              Retry
+            </button>
           </div>
         ) : (
           <div className="text-xs text-[var(--text-muted)]">

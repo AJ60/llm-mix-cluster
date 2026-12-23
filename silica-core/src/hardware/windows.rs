@@ -71,7 +71,7 @@ impl Drop for WindowsJobGuard {
     }
 }
 
-fn query_windows_ram_mb() -> (f64, f64) {
+pub(crate) fn query_windows_ram_mb() -> (f64, f64) {
     unsafe {
         let mut status: MEMORYSTATUSEX = zeroed();
         status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
@@ -85,7 +85,7 @@ fn query_windows_ram_mb() -> (f64, f64) {
     }
 }
 
-fn probe_nvidia_gpu() -> Option<(String, f64, f64, f64, f64)> {
+fn probe_nvidia_gpus() -> Vec<(String, f64, f64, f64, f64)> {
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu",
@@ -95,29 +95,38 @@ fn probe_nvidia_gpu() -> Option<(String, f64, f64, f64, f64)> {
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
     super::apply_no_window(&mut cmd);
-    let out = cmd
+    let Some(out) = cmd
         .spawn()
         .ok()
-        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)))?;
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)))
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
-    let line = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .to_string();
-    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    if parts.len() < 5 {
-        return None;
+    let mut gpus = Vec::new();
+    for raw in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let (Ok(total_mb), Ok(free_mb)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) else {
+            continue;
+        };
+        gpus.push((
+            parts[0].to_string(),
+            total_mb,
+            free_mb,
+            parts[3].parse::<f64>().unwrap_or(0.0),
+            parts[4].parse::<f64>().unwrap_or(0.0),
+        ));
     }
-    Some((
-        parts[0].to_string(),
-        parts[1].parse::<f64>().ok()?,
-        parts[2].parse::<f64>().ok()?,
-        parts[3].parse::<f64>().unwrap_or(0.0),
-        parts[4].parse::<f64>().unwrap_or(0.0),
-    ))
+    gpus
 }
 
 fn filetime_ticks(value: &FILETIME) -> u64 {
@@ -234,15 +243,33 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
     let (storage_total_mb, storage_free_mb) = query_windows_storage_mb();
     let cpu_usage_pct = query_windows_cpu_usage_pct();
     let cpu_temp_c = query_windows_cpu_temp_c();
-    let local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
-    let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) =
-        match probe_nvidia_gpu() {
-            Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
-            None => match local_gpus.first() {
-                Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
-                None => (None, 0.0, 0.0, 0.0, 0.0),
-            },
-        };
+    let mut local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
+    let nvidia_gpus = probe_nvidia_gpus();
+    if local_gpus.is_empty() && !nvidia_gpus.is_empty() {
+        local_gpus = nvidia_gpus
+            .iter()
+            .enumerate()
+            .map(|(i, (name, tot, free, _, _))| super::LocalGpuDevice {
+                dev_id: format!("CUDA{}", i),
+                name: name.clone(),
+                is_discrete: true,
+                total_mb: *tot,
+                free_mb: *free,
+            })
+            .collect();
+    }
+    let best_nvidia = nvidia_gpus.iter().max_by(|a, b| {
+        a.2.partial_cmp(&b.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) = match best_nvidia {
+        Some((name, tot, free, temp, util)) => (Some(name.clone()), *tot, *free, *temp, *util),
+        None => match local_gpus.first() {
+            Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
+            None => (None, 0.0, 0.0, 0.0, 0.0),
+        },
+    };
     // UMA/APU devices share system memory and often report 0 dedicated VRAM. Fall back to a
     // fraction of system RAM so the planner treats them as GPU workers.
     let (vram_total_mb, vram_free_mb) = super::apply_uma_vram_fallback(

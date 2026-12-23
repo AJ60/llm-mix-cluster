@@ -19,7 +19,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.x
@@ -80,7 +80,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 22 (for rust-embed dist assets)
+      - name: Setup Node.js 24 (for rust-embed dist assets)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.x
@@ -118,8 +118,11 @@ jobs:
         working-directory: src-tauri
         run: cargo audit
 
-      - name: Verify v10 protocol vectors and loopback proxy bypass (Python)
+      - name: Verify v10/v11 protocol vectors and loopback proxy bypass (Python)
         run: python3 -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass -v
+
+      - name: Check fuzz targets compile
+        run: cargo check --locked --manifest-path silica-core/fuzz/Cargo.toml
 
       - name: Build release clusterd binary & run Rust tests
         working-directory: silica-core
@@ -137,7 +140,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.x
@@ -145,11 +148,7 @@ jobs:
       - name: Install frontend dependencies & build dist
         shell: bash
         run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            npm install
-          else
-            npm ci
-          fi
+          npm ci
           npm run lint
           npm run build:client
 
@@ -280,7 +279,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.x
@@ -350,7 +349,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.x
@@ -450,7 +449,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.x
@@ -544,10 +543,24 @@ jobs:
 
       - name: Generate checksums
         run: |
+          set -euo pipefail
+          bundles=()
+          while IFS= read -r -d '' f; do
+            bundles+=("$f")
+          done < <(find src-tauri/target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.tar.gz' \) -print0)
+          dist_files=()
+          while IFS= read -r -d '' f; do
+            dist_files+=("$f")
+          done < <(find dist -type f -print0)
+          if [ ${#bundles[@]} -eq 0 ] || [ ${#dist_files[@]} -eq 0 ]; then
+            echo "Missing expected bundle or dist/ artifacts for SHA256SUMS" >&2
+            exit 1
+          fi
           sha256sum \
             silica-core/target/release/clusterd \
             app/build/outputs/apk/release/app-release.apk \
-            $(find src-tauri/target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.tar.gz' \) 2>/dev/null) \
+            "${bundles[@]}" \
+            "${dist_files[@]}" \
             > SHA256SUMS
 
       - name: Upload release artifacts

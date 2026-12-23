@@ -10,7 +10,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-fn read_proc_meminfo() -> (f64, f64) {
+pub(crate) fn read_proc_meminfo() -> (f64, f64) {
     let Ok(content) = fs::read_to_string("/proc/meminfo") else {
         return (0.0, 0.0);
     };
@@ -79,8 +79,8 @@ fn detect_big_core_count(total_cores: u32) -> u32 {
     big.max(1)
 }
 
-fn probe_nvidia_gpu() -> Option<(String, f64, f64, f64, f64)> {
-    let out = Command::new("nvidia-smi")
+fn probe_nvidia_gpus() -> Vec<(String, f64, f64, f64, f64)> {
+    let Some(out) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu",
             "--format=csv,noheader,nounits",
@@ -90,25 +90,35 @@ fn probe_nvidia_gpu() -> Option<(String, f64, f64, f64, f64)> {
         .stderr(Stdio::null())
         .spawn()
         .ok()
-        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)))?;
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)))
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
-    let line = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .to_string();
-    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    if parts.len() < 5 {
-        return None;
+    let mut gpus = Vec::new();
+    for raw in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let (Ok(total_mb), Ok(free_mb)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) else {
+            continue;
+        };
+        gpus.push((
+            parts[0].to_string(),
+            total_mb,
+            free_mb,
+            parts[3].parse::<f64>().unwrap_or(0.0),
+            parts[4].parse::<f64>().unwrap_or(0.0),
+        ));
     }
-    let name = parts[0].to_string();
-    let total_mb = parts[1].parse::<f64>().ok()?;
-    let free_mb = parts[2].parse::<f64>().ok()?;
-    let temp_c = parts[3].parse::<f64>().unwrap_or(0.0);
-    let util_pct = parts[4].parse::<f64>().unwrap_or(0.0);
-    Some((name, total_mb, free_mb, temp_c, util_pct))
+    gpus
 }
 
 fn probe_rpi_vcgencmd() -> (bool, Option<f64>, Option<String>) {
@@ -119,8 +129,13 @@ fn probe_rpi_vcgencmd() -> (bool, Option<f64>, Option<String>) {
     }
     let temp = Command::new("vcgencmd")
         .arg("measure_temp")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(2)))
+        .filter(|o| o.status.success())
         .and_then(|o| {
             let s = String::from_utf8_lossy(&o.stdout);
             s.split('=')
@@ -133,8 +148,13 @@ fn probe_rpi_vcgencmd() -> (bool, Option<f64>, Option<String>) {
         });
     let throttled = Command::new("vcgencmd")
         .arg("get_throttled")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()
+        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(2)))
+        .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     (true, temp, throttled)
 }
@@ -259,19 +279,37 @@ pub fn probe_linux_hardware() -> HostHardwareSnapshot {
         })
         .unwrap_or_else(|| "linux-node".to_string());
 
-    let local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
+    let mut local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
+    let nvidia_gpus = probe_nvidia_gpus();
+    if local_gpus.is_empty() && !nvidia_gpus.is_empty() {
+        local_gpus = nvidia_gpus
+            .iter()
+            .enumerate()
+            .map(|(i, (name, tot, free, _, _))| super::LocalGpuDevice {
+                dev_id: format!("CUDA{}", i),
+                name: name.clone(),
+                is_discrete: true,
+                total_mb: *tot,
+                free_mb: *free,
+            })
+            .collect();
+    }
+    let best_nvidia = nvidia_gpus.iter().max_by(|a, b| {
+        a.2.partial_cmp(&b.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
     let first_dev_name = local_gpus.first().map(|d| d.name.as_str());
-    let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) =
-        match probe_nvidia_gpu() {
+    let (gpu_name, vram_total_mb, vram_free_mb, gpu_temp_c, gpu_usage_pct) = match best_nvidia {
+        Some((name, tot, free, temp, util)) => (Some(name.clone()), *tot, *free, *temp, *util),
+        None => match probe_amd_drm_gpu(first_dev_name) {
             Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
-            None => match probe_amd_drm_gpu(first_dev_name) {
-                Some((name, tot, free, temp, util)) => (Some(name), tot, free, temp, util),
-                None => match local_gpus.first() {
-                    Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
-                    None => (None, 0.0, 0.0, 0.0, 0.0),
-                },
+            None => match local_gpus.first() {
+                Some(dev) => (Some(dev.name.clone()), dev.total_mb, dev.free_mb, 0.0, 0.0),
+                None => (None, 0.0, 0.0, 0.0, 0.0),
             },
-        };
+        },
+    };
     // UMA/APU devices (e.g. AMD Radeon 780M) share system memory and often report 0 dedicated
     // VRAM. Fall back to a fraction of system RAM so the planner treats them as GPU workers
     // instead of silently degrading them to the CPU/NEON path.

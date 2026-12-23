@@ -706,15 +706,42 @@ export function App() {
         }
 
         if (data.jobId && data.status === 'running') {
-          let job: { status: string; pct: number; message: string } | null = null;
+          let job: {
+            status: string;
+            pct: number;
+            message: string;
+            degradedFallback?: boolean;
+            degradedReason?: string | null;
+          } | null = null;
+          let abortError: string | null = null;
           for (let attempt = 0; attempt < 600; attempt += 1) {
             await new Promise((resolve) => window.setTimeout(resolve, 250));
             const jobRes = await apiFetch(`/api/engine/jobs/${encodeURIComponent(data.jobId)}`);
+            if (jobRes.status === 401 || jobRes.status === 403 || jobRes.status === 404) {
+              abortError = `Reload job polling aborted (HTTP ${jobRes.status}).`;
+              break;
+            }
             if (!jobRes.ok) continue;
             const jobData = (await jobRes.json()) as {
-              job?: { status: string; pct: number; message: string };
+              degradedFallback?: boolean;
+              degradedReason?: string | null;
+              job?: {
+                status: string;
+                pct: number;
+                message: string;
+                degradedFallback?: boolean;
+                degradedReason?: string | null;
+              };
             };
-            job = jobData.job ?? null;
+            if (jobData.job) {
+              job = {
+                ...jobData.job,
+                degradedFallback: jobData.job.degradedFallback ?? jobData.degradedFallback,
+                degradedReason: jobData.job.degradedReason ?? jobData.degradedReason,
+              };
+            } else {
+              job = null;
+            }
             if (job) {
               setEngineStatus((prev) => ({
                 ...prev,
@@ -724,19 +751,33 @@ export function App() {
               if (job.status !== 'running') break;
             }
           }
-          if (!job || job.status !== 'ok') {
-            const message = job?.message || 'Model reload did not complete.';
+          if (abortError || !job || job.status !== 'ok') {
+            const message = abortError || job?.message || 'Model reload did not complete.';
             toast('error', message);
             return { ok: false, message };
           }
+          let snapDegraded = Boolean(job.degradedFallback || data.degradedFallback);
+          let snapDegradedReason: string | null | undefined =
+            job.degradedReason ?? data.degradedReason;
           const stateRes = await apiFetch('/api/cluster/state');
           if (stateRes.ok) {
-            applyServerSnapshot((await stateRes.json()) as RuntimeClusterSnapshot, 'action');
+            const snap = (await stateRes.json()) as RuntimeClusterSnapshot;
+            applyServerSnapshot(snap, 'action');
+            if (snap.plan?.degradedFallback || snap.engineStatus?.rpcFallbackActive) {
+              snapDegraded = true;
+              snapDegradedReason =
+                snapDegradedReason ||
+                snap.plan?.degradedReason ||
+                snap.engineStatus?.rpcFallbackReason;
+            }
           }
           markConfigDirty(false);
           setEngineStatus((prev) => ({ ...prev, reloadProgressPct: 100 }));
-          toast('success', job.message);
-          return { ok: true, message: job.message };
+          const finalMessage = snapDegraded
+            ? `Degraded Fallback active: ${snapDegradedReason || job.message || 'Running on Master only after worker rollback.'}`
+            : job.message;
+          toast(snapDegraded ? 'error' : 'success', finalMessage);
+          return { ok: true, message: finalMessage };
         }
 
         if (data.snapshot) applyServerSnapshot(data.snapshot, 'action');
@@ -758,13 +799,20 @@ export function App() {
   const handleStopEngine = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
     try {
       const res = await apiFetch('/api/engine/stop', { method: 'POST' });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        error?: string;
         message?: string;
         snapshot?: RuntimeClusterSnapshot;
       };
       if (data.snapshot) {
         applyServerSnapshot(data.snapshot, 'action');
+      }
+      if (!res.ok || data.ok === false) {
+        const message =
+          data.error || data.message || `Failed to stop engine (HTTP ${res.status}).`;
+        toast('error', message);
+        return { ok: false, message };
       }
       const message = data.message || 'Engine stopped cleanly.';
       toast('success', message);

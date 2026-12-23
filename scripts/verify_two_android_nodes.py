@@ -291,7 +291,8 @@ def launch_android_worker(
     admin_token: str | None = None,
     master_port: int = MASTER_PORT,
     secret: str = SECRET,
-) -> tuple[str, str]:
+    existing_creds: tuple[str, str, str] | None = None,
+) -> tuple[str, str, str]:
     adb(serial, "reverse", f"tcp:{master_port}", f"tcp:{master_port}")
     adb(serial, "forward", f"tcp:{host_port}", f"tcp:{host_port}")
     # HTTP worker-control API (/worker/prepare, /worker/load) lives at rpcPort + 2000.
@@ -320,11 +321,14 @@ def launch_android_worker(
     # Headless workers authenticate data-plane calls with a per-device token
     # and guard +2000 worker-control with its paired control token; never
     # forward the master admin token to the device.
-    device_token, worker_control_token = provision_worker_tokens(
-        base_url,
-        admin_token=admin_token,
-        label=f"android:{serial}",
-    )
+    if existing_creds is not None:
+        device_token, worker_control_token, hmac_key = existing_creds
+    else:
+        device_token, worker_control_token, hmac_key = provision_worker_tokens(
+            base_url,
+            admin_token=admin_token,
+            label=f"android:{serial}",
+        )
     start_cmd += [
         "--es",
         "extra_api_token",
@@ -333,8 +337,10 @@ def launch_android_worker(
         "extra_worker_control_token",
         worker_control_token,
     ]
+    if hmac_key:
+        start_cmd += ["--es", "extra_hmac_key", hmac_key]
     adb(*start_cmd)
-    return device_token, worker_control_token
+    return device_token, worker_control_token, hmac_key
 
 
 def verify_ggml_rpc_list_devices(
@@ -394,6 +400,7 @@ def run_fault_tests(
     baseline_state: dict,
     api_token: str | None = None,
     assigned_ports: list[int] | None = None,
+    worker_creds: dict[str, tuple[str, str, str]] | None = None,
 ) -> None:
     print("\nRunning two-Android fault-injection & parity suite...")
     baseline_workers = baseline_state.get("verifiedWorkers", [])
@@ -478,31 +485,48 @@ def run_fault_tests(
     adb(serials[0], "forward", "--remove", f"tcp:{port_base + 2000}", check=False)
     if native_rpc:
         adb(serials[0], "forward", "--remove", f"tcp:{port_base + 1000}", check=False)
-    launch_android_worker(
+    _, _, reassigned_hmac = launch_android_worker(
         serials[0],
         reassigned_port,
         native_rpc,
         base_url=base_url,
         admin_token=api_token,
         secret=secret,
+        existing_creds=(worker_creds or {}).get(serials[0]),
     )
-    wait_handshake_ok(reassigned_port, secret)
+    wait_handshake_ok(reassigned_port, reassigned_hmac or secret)
     wait_workers(base_url, len(serials), api_token=api_token)
+    move_deadline = time.time() + 25.0
+    while True:
+        _, move_hw = api_json(f"{base_url}/api/cluster/hardware", api_token=api_token)
+        ports_seen = {
+            int(w.get("rpcPort") or w.get("rpc_port") or 0)
+            for w in move_hw.get("verifiedWorkers", [])
+            if not (w.get("is_master") or w.get("isMaster"))
+        }
+        if reassigned_port in ports_seen:
+            break
+        if time.time() > move_deadline:
+            raise RuntimeError(
+                f"fault-test 3 failed: reassigned port {reassigned_port} never registered in {ports_seen}"
+            )
+        time.sleep(1.0)
     print(f"  [PASS] 3/5 ADB port reassignment recovery ({serials[0]} -> {reassigned_port})")
 
     # 4. Transient disconnect & reconnect recovery on device 1
     dev1_port = assigned_ports[1] if assigned_ports and len(assigned_ports) > 1 else port_base + 1
     adb(serials[1], "shell", "am", "force-stop", PACKAGE)
     wait_tcp_closed(dev1_port, timeout=8.0)
-    launch_android_worker(
+    _, _, dev1_hmac = launch_android_worker(
         serials[1],
         dev1_port,
         native_rpc,
         base_url=base_url,
         admin_token=api_token,
         secret=secret,
+        existing_creds=(worker_creds or {}).get(serials[1]),
     )
-    wait_handshake_ok(dev1_port, secret)
+    wait_handshake_ok(dev1_port, dev1_hmac or secret)
     recovered_hw = wait_workers(base_url, len(serials), api_token=api_token)
     if len(recovered_hw.get("verifiedWorkers", [])) < len(serials):
         raise RuntimeError(f"fault-test 4 failed: worker count did not recover: {recovered_hw}")
@@ -789,6 +813,8 @@ def main() -> int:
     active_model_tmp = None
     assigned_ports: list[int] = []
     worker_control_tokens: dict[int, str] = {}
+    worker_hmac_keys: dict[int, str] = {}
+    worker_creds: dict[str, tuple[str, str, str]] = {}
 
     try:
         active_model_tmp = ensure_active_model(args.master_url, api_token=api_token)
@@ -801,7 +827,7 @@ def main() -> int:
             )
             if args.install:
                 adb(serial, "install", "-r", "--no-streaming", args.apk)
-            _device_token, worker_control_token = launch_android_worker(
+            device_token, worker_control_token, hmac_key = launch_android_worker(
                 serial,
                 host_port,
                 args.native_rpc,
@@ -810,10 +836,12 @@ def main() -> int:
                 secret=SECRET,
             )
             worker_control_tokens[host_port] = worker_control_token
+            worker_hmac_keys[host_port] = hmac_key
+            worker_creds[serial] = (device_token, worker_control_token, hmac_key)
 
         time.sleep(1.5)
         for host_port in assigned_ports:
-            wait_handshake_ok(host_port, SECRET)
+            wait_handshake_ok(host_port, worker_hmac_keys.get(host_port) or SECRET)
             verify_worker_control_http(
                 host_port + 2000,
                 worker_control_token=worker_control_tokens[host_port],
@@ -843,6 +871,7 @@ def main() -> int:
                 state,
                 api_token=api_token,
                 assigned_ports=assigned_ports,
+                worker_creds=worker_creds,
             )
 
         model_path = args.model or os.environ.get("SILICA_TEST_MODEL")

@@ -17,9 +17,9 @@
         android:required="false" />
 
     <!-- LAN pairing/worker traffic currently uses cleartext HTTP over private
-         networks / adb reverse (TLS + per-device tokens are still deferred).
-         Keep this flag consistent with network_security_config.xml instead of
-         claiming cleartext is disabled. -->
+         networks / adb reverse because clusterd has no TLS server yet (LAN TLS
+         is pending Milestones B/C, docs/TLS_AND_SCOPED_TOKENS.md). Matches
+         network_security_config.xml. -->
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"

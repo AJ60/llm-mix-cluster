@@ -64,6 +64,9 @@ fn validate_url_syntax(raw: &str) -> Result<(Url, String, u16), String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http:// and https:// URLs are permitted".to_string());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URLs with embedded credentials are not permitted".to_string());
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL must contain a valid hostname".to_string())?;
@@ -160,6 +163,8 @@ mod tests {
         assert!(validate_public_http_url("http://[fec0::1]/").is_err());
         assert!(validate_public_http_url("http://localhost:3000/").is_err());
         assert!(validate_public_http_url("file:///etc/passwd").is_err());
+        assert!(validate_public_http_url("http://user:pass@93.184.216.34/docs").is_err());
+        assert!(validate_public_http_url("http://user@93.184.216.34/docs").is_err());
         assert!(validate_public_http_url("https://93.184.216.34/docs").is_ok());
     }
 

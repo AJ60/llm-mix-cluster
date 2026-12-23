@@ -170,6 +170,27 @@ object WorkerLoadController {
                 layerEnd = -1
             )
         }
+        if (!expectedMb.isFinite() || expectedMb < 0.0 || !safeCapMb.isFinite()) {
+            val err = "Invalid shard size ($expectedMb MB) or safe cap ($safeCapMb MB)"
+            next = next.copy(
+                assignmentEpoch = assignmentEpoch,
+                modelFingerprint = modelFingerprint,
+                engineFingerprint = engineFingerprint,
+                modelId = modelId,
+                phase = "failed",
+                residentShardMb = 0.0,
+                diskCacheMb = max(0.0, diskCacheMb),
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "INVALID_SHARD_SIZE",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "INVALID_SHARD_SIZE", err, next, status = "failed")
+        }
         if (expectedMb > safeCapMb + 1.0) {
             val err = "Shard ${"%.0f".format(expectedMb)} MB exceeds safe cap ${"%.0f".format(safeCapMb)} MB"
             next = next.copy(
@@ -248,6 +269,61 @@ object WorkerLoadController {
             )
             current = next
             return WorkerLoadControlResult(false, 503, "NATIVE_RPC_UNAVAILABLE", err, next, status = "failed")
+        }
+        if (current.assignmentEpoch > 0L && assignmentEpoch < current.assignmentEpoch) {
+            val err = "Stale load epoch $assignmentEpoch < active epoch ${current.assignmentEpoch}"
+            val next = current.copy(
+                phase = "failed",
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "EPOCH_MISMATCH",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 409, "EPOCH_MISMATCH", err, next, status = "failed")
+        }
+        if (current.phase == "preparing" &&
+            current.modelFingerprint.isNotEmpty() &&
+            current.modelFingerprint != modelFingerprint
+        ) {
+            val err = "Model fingerprint mismatch between prepare ('${current.modelFingerprint}') and load ('$modelFingerprint')"
+            val next = current.copy(
+                phase = "failed",
+                residentLayersVerified = false,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "MODEL_FINGERPRINT_MISMATCH",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 409, "MODEL_FINGERPRINT_MISMATCH", err, next, status = "failed")
+        }
+        if (!expectedMb.isFinite() || expectedMb < 0.0 || !safeCapMb.isFinite()) {
+            val err = "Invalid shard size ($expectedMb MB) or safe cap ($safeCapMb MB)"
+            val next = current.copy(
+                assignmentEpoch = assignmentEpoch,
+                modelFingerprint = modelFingerprint,
+                engineFingerprint = engineFingerprint,
+                modelId = modelId,
+                phase = "failed",
+                residentShardMb = 0.0,
+                diskCacheMb = max(0.0, diskCacheMb),
+                residentLayersVerified = false,
+                nativeRpcReady = true,
+                verificationStatus = "failed",
+                computeLatencyMs = null,
+                computeChecksum = null,
+                errorCode = "INVALID_SHARD_SIZE",
+                errorDetail = err,
+                updatedAtMs = nowMs
+            )
+            current = next
+            return WorkerLoadControlResult(false, 422, "INVALID_SHARD_SIZE", err, next, status = "failed")
         }
         if (expectedMb > safeCapMb + 1.0) {
             val err = "Shard ${"%.0f".format(expectedMb)} MB exceeds safe cap ${"%.0f".format(safeCapMb)} MB"
@@ -403,12 +479,12 @@ object WorkerLoadController {
                 verificationStatus = "failed",
                 computeLatencyMs = null,
                 computeChecksum = null,
-                errorCode = "EPOCH_MISMATCH",
+                errorCode = "MODEL_FINGERPRINT_MISMATCH",
                 errorDetail = err,
                 updatedAtMs = nowMs
             )
             current = next
-            return WorkerLoadControlResult(false, 422, "EPOCH_MISMATCH", err, next, status = "failed")
+            return WorkerLoadControlResult(false, 422, "MODEL_FINGERPRINT_MISMATCH", err, next, status = "failed")
         }
         if (current.assignedLayers <= 0 || current.layerEnd < current.layerStart || current.residentShardMb <= 0.0) {
             val err = "No resident tensor shard loaded for compute verification"

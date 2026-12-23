@@ -356,6 +356,60 @@ pub async fn report_reload_progress(
     }
 }
 
+struct ActiveJobGuard {
+    active_job: Arc<tokio::sync::RwLock<Option<String>>>,
+    job_id: String,
+    disarmed: bool,
+}
+
+impl ActiveJobGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let active_job = Arc::clone(&self.active_job);
+        let job_id = self.job_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut active = active_job.write().await;
+                if active.as_deref() == Some(job_id.as_str()) {
+                    *active = None;
+                }
+            });
+        }
+    }
+}
+
+async fn clear_active_job(state: &AppState, job_id: &str) {
+    let mut active = state.reload.active_job.write().await;
+    if active.as_deref() == Some(job_id) {
+        *active = None;
+    }
+}
+
+async fn is_reload_cancelled(state: &AppState, job_id: Option<&str>) -> bool {
+    let Some(id) = job_id else {
+        return false;
+    };
+    let active_matches = state.reload.active_job.read().await.as_deref() == Some(id);
+    if !active_matches {
+        return true;
+    }
+    state
+        .reload
+        .jobs
+        .read()
+        .await
+        .get(id)
+        .is_some_and(|job| job.phase == "stopped")
+}
+
 pub async fn reload_model_handler(
     State(state): State<AppState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -365,24 +419,32 @@ pub async fn reload_model_handler(
         .get("wait")
         .map(|value| value == "true")
         .unwrap_or(false);
-    if wait {
-        return perform_reload(state, req).await.into_response();
-    }
 
-    if let Some(active_id) = state.reload.active_job.read().await.clone() {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "A model reload is already in progress",
-                "jobId": active_id,
-            })),
-        )
-            .into_response();
-    }
-
+    // Atomically check-and-reserve `active_job` under a single write lock so
+    // concurrent async and `?wait=true` reloads can never collide.
     let job_seq = state.reload.job_seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("reload-{}", job_seq);
+    {
+        let mut active = state.reload.active_job.write().await;
+        if let Some(active_id) = active.clone() {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "A model reload is already in progress",
+                    "jobId": active_id,
+                })),
+            )
+                .into_response();
+        }
+        *active = Some(id.clone());
+    }
+    let mut job_guard = ActiveJobGuard {
+        active_job: Arc::clone(&state.reload.active_job),
+        job_id: id.clone(),
+        disarmed: false,
+    };
+
     {
         let mut jobs = state.reload.jobs.write().await;
         if jobs.len() >= 64 {
@@ -408,12 +470,8 @@ pub async fn reload_model_handler(
     }
     report_reload_progress(&state, Some(&id), "accepted", 0, "Reload request accepted").await;
 
-    *state.reload.active_job.write().await = Some(id.clone());
-
-    let background_state = state.clone();
-    let background_job_id = id.clone();
-    tokio::spawn(async move {
-        let (status, Json(body)) = perform_reload(background_state.clone(), req).await;
+    if wait {
+        let (status, Json(body)) = perform_reload_for_job(state.clone(), req, Some(&id)).await;
         let ok = status.is_success();
         let message = body
             .get("message")
@@ -421,25 +479,59 @@ pub async fn reload_model_handler(
             .and_then(|value| value.as_str())
             .unwrap_or("Reload finished")
             .to_string();
-        let (phase, pct, job_status) = if ok {
-            ("ready", 100u8, "ok")
-        } else {
-            ("error", 100u8, "error")
-        };
-        set_reload_job(
-            &background_state,
-            &background_job_id,
-            job_status,
-            pct,
-            phase,
-            &message,
-        )
-        .await;
-        reload_event(&background_state, phase, pct, &message);
-        let mut active = background_state.reload.active_job.write().await;
-        if active.as_deref() == Some(background_job_id.as_str()) {
-            *active = None;
+        let cancelled = is_reload_cancelled(&state, Some(&id)).await;
+        if !cancelled {
+            let (phase, pct, job_status) = if ok {
+                ("ready", 100u8, "ok")
+            } else {
+                ("error", 100u8, "error")
+            };
+            set_reload_job(&state, &id, job_status, pct, phase, &message).await;
+            reload_event(&state, phase, pct, &message);
         }
+        clear_active_job(&state, &id).await;
+        job_guard.disarm();
+        return (status, Json(body)).into_response();
+    }
+
+    // Ownership transfers into the spawned task's drop guard.
+    job_guard.disarm();
+    let background_state = state.clone();
+    let background_job_id = id.clone();
+    tokio::spawn(async move {
+        let mut bg_guard = ActiveJobGuard {
+            active_job: Arc::clone(&background_state.reload.active_job),
+            job_id: background_job_id.clone(),
+            disarmed: false,
+        };
+        let (status, Json(body)) =
+            perform_reload_for_job(background_state.clone(), req, Some(&background_job_id)).await;
+        let ok = status.is_success();
+        let message = body
+            .get("message")
+            .or_else(|| body.get("error"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("Reload finished")
+            .to_string();
+        if !is_reload_cancelled(&background_state, Some(&background_job_id)).await {
+            let (phase, pct, job_status) = if ok {
+                ("ready", 100u8, "ok")
+            } else {
+                ("error", 100u8, "error")
+            };
+            set_reload_job(
+                &background_state,
+                &background_job_id,
+                job_status,
+                pct,
+                phase,
+                &message,
+            )
+            .await;
+            reload_event(&background_state, phase, pct, &message);
+        }
+        clear_active_job(&background_state, &background_job_id).await;
+        bg_guard.disarm();
     });
 
     Json(serde_json::json!({ "ok": true, "jobId": id, "status": "running" })).into_response()
@@ -490,9 +582,10 @@ pub(super) async fn validate_load_config_for_card(
     Ok(())
 }
 
-pub async fn perform_reload(
+async fn perform_reload_for_job(
     state: AppState,
     req: ReloadModelRequest,
+    job_id: Option<&str>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let model_path = match resolve_model_path(&req.model_path) {
         Ok(p) => p,
@@ -534,10 +627,14 @@ pub async fn perform_reload(
             );
         }
     };
-    report_reload_progress(&state, None, "inspecting", 15, "GGUF header inspected").await;
+    report_reload_progress(&state, job_id, "inspecting", 15, "GGUF header inspected").await;
 
     let enforce_fit = req.enforce_fit.unwrap_or(false);
-    execute_transactional_reload(state, card, cfg, enforce_fit).await
+    let reload_started = std::time::Instant::now();
+    let result = execute_transactional_reload_for_job(state, card, cfg, enforce_fit, job_id).await;
+    crate::metrics::reloads_total_inc();
+    crate::metrics::reload_duration_observe(reload_started.elapsed().as_secs_f64());
+    result
 }
 
 pub async fn lookup_learned_profile(
@@ -568,6 +665,16 @@ pub async fn execute_transactional_reload(
     card: GgufModelCard,
     cfg: ModelLoadConfig,
     enforce_fit: bool,
+) -> (StatusCode, Json<serde_json::Value>) {
+    execute_transactional_reload_for_job(state, card, cfg, enforce_fit, None).await
+}
+
+async fn execute_transactional_reload_for_job(
+    state: AppState,
+    card: GgufModelCard,
+    cfg: ModelLoadConfig,
+    enforce_fit: bool,
+    job_id: Option<&str>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     if let Err(error) = validate_load_config_for_card(&card, &cfg).await {
         report_reload_progress(&state, None, "error", 100, &error).await;
@@ -876,6 +983,28 @@ pub async fn execute_transactional_reload(
         }
     }
 
+    if is_reload_cancelled(&state, job_id).await {
+        rollback_worker_allocations(
+            &state,
+            &prepared_workers,
+            &card,
+            &plan,
+            epoch,
+            None,
+            "reload_cancelled_by_stop",
+        )
+        .await;
+        invalidate_snapshot_cache(&state).await;
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "cancelled": true,
+                "error": "Reload cancelled by engine stop",
+            })),
+        );
+    }
+
     if let Some((failed_id, reason)) = worker_failure {
         rollback_worker_allocations(
             &state,
@@ -972,7 +1101,29 @@ pub async fn execute_transactional_reload(
         );
     }
 
-    report_reload_progress(&state, None, "spawning", 65, "Starting llama-server").await;
+    if is_reload_cancelled(&state, job_id).await {
+        rollback_worker_allocations(
+            &state,
+            &prepared_workers,
+            &card,
+            &plan,
+            epoch,
+            None,
+            "reload_cancelled_by_stop",
+        )
+        .await;
+        invalidate_snapshot_cache(&state).await;
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "cancelled": true,
+                "error": "Reload cancelled by engine stop",
+            })),
+        );
+    }
+
+    report_reload_progress(&state, job_id, "spawning", 65, "Starting llama-server").await;
     let drain_grace = Duration::from_secs(
         std::env::var("SILICA_ENGINE_RELOAD_DRAIN_SECS")
             .ok()
@@ -1462,6 +1613,7 @@ pub async fn backends_script_handler(
 }
 
 pub async fn hf_models_handler(
+    State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
     let query = params.get("q").cloned().unwrap_or_default();
@@ -1473,7 +1625,8 @@ pub async fn hf_models_handler(
             format!("&search={}", urlencoding(&query))
         }
     );
-    let response = match state_http_client()
+    let response = match state
+        .http_client
         .get(&url)
         .timeout(Duration::from_secs(8))
         .send()
@@ -1556,14 +1709,6 @@ pub async fn hf_models_handler(
     Json(serde_json::json!({ "models": models }))
 }
 
-pub fn state_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
 pub fn urlencoding(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
@@ -1637,21 +1782,26 @@ pub fn sanitize_cache_id(id: &str) -> String {
 
 pub async fn cache_stats_handler() -> impl IntoResponse {
     let dir = cache_root();
-    let (files, layers, bytes) = if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut files = 0usize;
-        let mut layers = 0usize;
-        let mut bytes = 0u64;
-        for e in entries.flatten() {
-            if e.path().is_file() {
-                files += 1;
-                layers += 1;
-                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+    let dir_clone = dir.clone();
+    let (files, layers, bytes) = tokio::task::spawn_blocking(move || {
+        if let Ok(entries) = std::fs::read_dir(&dir_clone) {
+            let mut files = 0usize;
+            let mut layers = 0usize;
+            let mut bytes = 0u64;
+            for e in entries.flatten() {
+                if e.path().is_file() {
+                    files += 1;
+                    layers += 1;
+                    bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
             }
+            (files, layers, bytes)
+        } else {
+            (0, 0, 0)
         }
-        (files, layers, bytes)
-    } else {
-        (0, 0, 0)
-    };
+    })
+    .await
+    .unwrap_or((0, 0, 0));
     Json(serde_json::json!({
         "dir": dir.to_string_lossy(), "totalFiles": files, "layerCount": layers,
         "totalBytes": bytes, "totalMb": bytes as f64 / 1048576.0, "hitCount": 0,
@@ -1745,23 +1895,27 @@ pub async fn cache_store_layer_handler(
         }
     };
     let dir = cache_root();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": "cache dir" })),
-        );
-    }
     let path = dir.join(format!("{}.layer{}.bin", sanitize_cache_id(model), layer));
-    match std::fs::write(&path, bytes) {
-        Ok(_) => (
+    let write_res = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        std::fs::create_dir_all(&dir).map_err(|_| "cache dir".to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(path.metadata().map(|m| m.len()).unwrap_or(0))
+    })
+    .await;
+    match write_res {
+        Ok(Ok(len)) => (
             StatusCode::OK,
-            Json(
-                serde_json::json!({ "ok": true, "bytes": path.metadata().map(|m| m.len()).unwrap_or(0) }),
-            ),
+            Json(serde_json::json!({ "ok": true, "bytes": len })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e })),
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            Json(
+                serde_json::json!({ "ok": false, "error": format!("cache write task failed: {}", e) }),
+            ),
         ),
     }
 }
@@ -1792,11 +1946,15 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 
 pub async fn cache_clear_handler() -> impl IntoResponse {
     let dir = cache_root();
-    let removed = if dir.exists() {
-        std::fs::remove_dir_all(&dir).map(|_| true).unwrap_or(false)
-    } else {
-        false
-    };
+    let removed = tokio::task::spawn_blocking(move || {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map(|_| true).unwrap_or(false)
+        } else {
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
     Json(serde_json::json!({ "ok": true, "removed": removed }))
 }
 
@@ -1805,6 +1963,46 @@ pub async fn get_replicas_handler(State(state): State<AppState>) -> impl IntoRes
         "ok": true,
         "backends": state.routing.upstream_pool.snapshot_json().await
     }))
+}
+
+fn is_blocked_upstream_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // Permit loopback & RFC1918 LAN replicas; block link-local (IMDS 169.254.169.254,
+    // ECS metadata 169.254.170.2), unspecified, multicast, broadcast, and reserved ranges.
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || o[0] == 0
+        || o[0] >= 240
+}
+
+fn is_blocked_upstream_v6(v6: std::net::Ipv6Addr) -> bool {
+    // Unwrap IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d).
+    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+        return is_blocked_upstream_v4(v4);
+    }
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 may embed a metadata/link-local IPv4.
+    let is_nat64_blocked = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+        && is_blocked_upstream_v4(std::net::Ipv4Addr::from(
+            ((segs[6] as u32) << 16) | (segs[7] as u32),
+        ));
+    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let seg0 = segs[0];
+    v6.is_unspecified()
+        || v6.is_multicast()
+        || is_aws_imds_v6
+        || is_nat64_blocked
+        || is_discard
+        || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (seg0 & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
 }
 
 fn validate_upstream_endpoint_url(raw: &str) -> Result<String, String> {
@@ -1824,19 +2022,19 @@ fn validate_upstream_endpoint_url(raw: &str) -> Result<String, String> {
         .host_str()
         .ok_or_else(|| "Upstream URL missing host".to_string())?
         .to_ascii_lowercase();
-    if host == "169.254.169.254" || host == "metadata.google.internal" {
+    if host == "169.254.169.254" || host == "169.254.170.2" || host == "metadata.google.internal" {
         return Err("Refusing link-local metadata endpoint".to_string());
     }
     if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<std::net::IpAddr>()
     {
-        let is_metadata = match ip {
-            std::net::IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
-            std::net::IpAddr::V6(_) => false,
+        let is_blocked = match ip {
+            std::net::IpAddr::V4(v4) => is_blocked_upstream_v4(v4),
+            std::net::IpAddr::V6(v6) => is_blocked_upstream_v6(v6),
         };
-        if is_metadata {
-            return Err("Refusing link-local metadata IP".to_string());
+        if is_blocked {
+            return Err("Refusing link-local, metadata, or reserved upstream IP".to_string());
         }
     }
     Ok(trimmed.to_string())
@@ -2134,8 +2332,23 @@ pub async fn model_blob_handler(
 }
 
 async fn cached_blob_sha256(state: &AppState, fp: &str, path: &std::path::Path) -> Option<String> {
-    let file_len = tokio::fs::metadata(path).await.ok()?.len();
-    if let Some((cached_len, hex)) = state.models.blob_sha256_cache.read().await.get(fp).cloned() {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    let file_len = meta.len();
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let cache_key = format!("{}:{}:{}", fp, mtime_secs, mtime_nanos);
+    if let Some((cached_len, hex)) = state
+        .models
+        .blob_sha256_cache
+        .read()
+        .await
+        .get(&cache_key)
+        .cloned()
+    {
         if cached_len == file_len {
             return Some(hex);
         }
@@ -2145,12 +2358,10 @@ async fn cached_blob_sha256(state: &AppState, fp: &str, path: &std::path::Path) 
         .await
         .ok()?
         .ok()?;
-    state
-        .models
-        .blob_sha256_cache
-        .write()
-        .await
-        .insert(fp.to_string(), (file_len, hex.clone()));
+    let prefix = format!("{}:", fp);
+    let mut cache = state.models.blob_sha256_cache.write().await;
+    cache.retain(|k, _| k != fp && !k.starts_with(&prefix));
+    cache.insert(cache_key, (file_len, hex.clone()));
     Some(hex)
 }
 

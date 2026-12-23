@@ -4,7 +4,7 @@
 .DESCRIPTION
     1. Verifies ADB connection and detects 1..10 connected Android devices
     2. Disables Android's Phantom Process Killer (Android 12/13/14/15/16+)
-    3. Forwards v10 control (50055+i), ggml tensor RPC (51055+i) and HTTP worker-control (52055+i) ports over USB
+    3. Forwards v11 control (50055+i), ggml tensor RPC (51055+i) and HTTP worker-control (52055+i) ports over USB
     4. Sets adb reverse tcp:3000 tcp:3000 for Master registration
 #>
 
@@ -72,7 +72,7 @@ function Get-FreeAdbPortTriple([string]$Serial, [int]$BasePort, [System.Collecti
             return $cand
         }
     }
-    return $BasePort
+    throw "No free ADB port triple found on device $Serial in range $BasePort..$($BasePort + 80)"
 }
 
 $byHw = [ordered]@{}
@@ -97,7 +97,7 @@ for ($i = 0; $i -lt $dedupSerials.Count; $i++) {
     & $adbCmd -s $serial forward "tcp:$controlPort" "tcp:$controlPort" | Out-Null
     & $adbCmd -s $serial forward "tcp:$ggmlPort" "tcp:$ggmlPort" | Out-Null
     & $adbCmd -s $serial forward "tcp:$httpControlPort" "tcp:$httpControlPort" | Out-Null
-    Write-Host "      Device $serial -> reverse :$MasterPort, forward v10 :$controlPort, ggml :$ggmlPort, http :$httpControlPort" -ForegroundColor Green
+    Write-Host "      Device $serial -> reverse :$MasterPort, forward v11 :$controlPort, ggml :$ggmlPort, http :$httpControlPort" -ForegroundColor Green
 }
 
 # 4. Summary

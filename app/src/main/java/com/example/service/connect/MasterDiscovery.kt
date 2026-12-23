@@ -2,6 +2,7 @@ package com.example.service.connect
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import com.example.service.rpc.MasterRegistrationLoop
 import com.example.service.rpc.WorkerNetworkSelector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -74,7 +75,7 @@ object MasterBeaconParser {
                 value.toIntOrNull()?.takeIf { it in 1..65535 }?.let { port = it }
             }
         }
-        val hostPort = "$ip:$port"
+        val hostPort = MasterRegistrationLoop.formatHostPort(ip, port)
         return MasterCandidate(
             hostPort = hostPort,
             linkKind = MasterSessionStore.inferLegacyLinkKind(hostPort),
@@ -256,7 +257,7 @@ class AndroidMasterDiscovery(
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
     ): MasterCandidate? {
-        val host = hostPort.substringBefore(":")
+        val (host, _) = MasterRegistrationLoop.splitHostPort(hostPort, DEFAULT_MASTER_PORT)
         val startedAt = System.currentTimeMillis()
         val body = fetcher.fetch(
             url = "http://$hostPort/api/cluster/beacon",
@@ -264,7 +265,7 @@ class AndroidMasterDiscovery(
             readTimeoutMs = readTimeoutMs,
         ) ?: return null
         val reply = MasterBeaconParser.parseBeaconJson(body) ?: return null
-        val resolvedHostPort = "$host:${reply.port}"
+        val resolvedHostPort = MasterRegistrationLoop.formatHostPort(host, reply.port)
         return MasterCandidate(
             hostPort = resolvedHostPort,
             linkKind = linkKindFor(resolvedHostPort, source),
@@ -290,7 +291,8 @@ class AndroidMasterDiscovery(
         fun normalizeHostPort(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return LOOPBACK_HOST_PORT
-            return if (trimmed.contains(":")) trimmed else "$trimmed:$DEFAULT_MASTER_PORT"
+            val (host, port) = MasterRegistrationLoop.splitHostPort(trimmed, DEFAULT_MASTER_PORT)
+            return MasterRegistrationLoop.formatHostPort(host, port)
         }
 
         /**

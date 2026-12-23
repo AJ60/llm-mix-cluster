@@ -1,5 +1,6 @@
 package com.example.service.rpc
 
+import com.example.service.connect.MasterSessionStore
 import java.nio.charset.StandardCharsets
 
 /**
@@ -24,8 +25,45 @@ object MasterRegistrationLoop {
         val clusterSecret: String?,
         val httpStatus: Int,
         val error: String?,
-        val workerControlToken: String? = null
+        val workerControlToken: String? = null,
+        val hmacKey: String? = null
     )
+
+    /**
+     * Parses `host:port`, `[ipv6]:port`, bare `host`, or bare `ipv6` into `(host, port)`.
+     * The returned host is unbracketed for socket/InetAddress APIs.
+     */
+    fun splitHostPort(raw: String, defaultPort: Int = 3000): Pair<String, Int> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return "127.0.0.1" to defaultPort
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx > 1) {
+                val host = trimmed.substring(1, closeIdx).trim().ifBlank { "127.0.0.1" }
+                val rest = trimmed.substring(closeIdx + 1)
+                val port = if (rest.startsWith(":")) {
+                    rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+                } else {
+                    defaultPort
+                }
+                return host to port
+            }
+        }
+        val firstColon = trimmed.indexOf(':')
+        val lastColon = trimmed.lastIndexOf(':')
+        if (firstColon > 0 && firstColon == lastColon) {
+            val host = trimmed.substring(0, lastColon).trim().ifBlank { "127.0.0.1" }
+            val port = trimmed.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+            return host to port
+        }
+        return trimmed to defaultPort
+    }
+
+    /** Formats a host (wrapping bare IPv6 literals in brackets) and port as a URL authority. */
+    fun formatHostPort(host: String, port: Int): String {
+        val clean = host.trim().removePrefix("[").removeSuffix("]")
+        return if (clean.contains(':')) "[$clean]:$port" else "$clean:$port"
+    }
 
     fun parseQrPairingDetails(raw: String): QrPairingDetails? {
         val trimmed = raw.trim()
@@ -35,7 +73,7 @@ object MasterRegistrationLoop {
             val fields = trimmed.split("|")
             if (fields.size < 4) return null
             val master = fields[3].trim().ifEmpty { "127.0.0.1:3000" }
-            val isUsb = master.startsWith("127.0.0.1") || master.startsWith("localhost")
+            val isUsb = MasterSessionStore.isLoopbackHostPort(master)
             return QrPairingDetails(
                 scheme = "legacy",
                 masterAddr = master,
@@ -73,7 +111,7 @@ object MasterRegistrationLoop {
                 }
             }
         }
-        val isUsb = master.startsWith("127.0.0.1") || master.startsWith("localhost")
+        val isUsb = MasterSessionStore.isLoopbackHostPort(master)
         return QrPairingDetails(
             scheme = scheme,
             masterAddr = master,
@@ -86,9 +124,8 @@ object MasterRegistrationLoop {
     }
 
     fun redeemSingleUsePairingCode(masterAddr: String, code: String): ClaimedPairingResult {
-        val host = masterAddr.substringBefore(":").ifBlank { "127.0.0.1" }
-        val port = masterAddr.substringAfter(":", "3000").toIntOrNull() ?: 3000
-        val url = "http://$host:$port/api/pairing/claim"
+        val (host, port) = splitHostPort(masterAddr, 3000)
+        val url = "http://${formatHostPort(host, port)}/api/pairing/claim"
         return runCatching {
             val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -140,6 +177,8 @@ object MasterRegistrationLoop {
                 httpStatus = httpStatus,
                 error = null,
                 workerControlToken = json.optString("workerControlToken", "")
+                    .takeIf { it.isNotBlank() && it != "null" },
+                hmacKey = json.optString("hmacKey", "")
                     .takeIf { it.isNotBlank() && it != "null" }
             )
         } else {
@@ -163,8 +202,17 @@ object MasterRegistrationLoop {
         if (details != null) {
             return Triple(details.masterAddr, details.secret ?: "", details.isUsb)
         }
-        val hostPort = if (trimmed.contains(":")) trimmed else "$trimmed:3000"
-        val isUsb = hostPort.startsWith("127.0.0.1") || hostPort.startsWith("localhost")
+        val hostPort = if (trimmed.startsWith("[")) {
+            val (h, p) = splitHostPort(trimmed, 3000)
+            formatHostPort(h, p)
+        } else if (trimmed.count { it == ':' } > 1) {
+            formatHostPort(trimmed, 3000)
+        } else if (trimmed.contains(":")) {
+            trimmed
+        } else {
+            "$trimmed:3000"
+        }
+        val isUsb = MasterSessionStore.isLoopbackHostPort(hostPort)
         return Triple(hostPort, "clusterd-default-hmac-key", isUsb)
     }
 

@@ -100,17 +100,21 @@ class ProvisionWorkerTokensTest(unittest.TestCase):
                         "ok": True,
                         "deviceToken": "sil_dev_issued-token",
                         "workerControlToken": "sil_wctl_issued-token",
+                        "hmacKey": "sil_hmac_issued-key",
                     },
                     200,
                 ),
             }
         )
         try:
-            device_token, wctl = ctl.provision_worker_tokens(f"http://127.0.0.1:{port}")
+            device_token, wctl, hmac_key = ctl.provision_worker_tokens(
+                f"http://127.0.0.1:{port}"
+            )
         finally:
             self._stop_stub(server)
         self.assertEqual(device_token, "sil_dev_issued-token")
         self.assertEqual(wctl, "sil_wctl_issued-token")
+        self.assertEqual(hmac_key, "sil_hmac_issued-key")
         self.assertEqual(len(_StubHandler.requests), 2)
         self.assertEqual(_StubHandler.requests[0][0], "GET")
         self.assertEqual(_StubHandler.requests[0][1], "/api/network/wifi-direct/qr")
@@ -208,9 +212,12 @@ class ProvisionWorkerTokensTest(unittest.TestCase):
         thread.start()
         try:
             with mock.patch.object(ctl.time, "sleep", return_value=None) as mock_sleep:
-                device_token, wctl = ctl.provision_worker_tokens(f"http://127.0.0.1:{port}")
+                device_token, wctl, hmac_key = ctl.provision_worker_tokens(
+                    f"http://127.0.0.1:{port}"
+                )
             self.assertEqual(device_token, "sil_dev_retried")
             self.assertEqual(wctl, "sil_wctl_retried")
+            self.assertEqual(hmac_key, "")
             mock_sleep.assert_called_once()
         finally:
             server.shutdown()

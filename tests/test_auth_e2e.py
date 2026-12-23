@@ -95,6 +95,8 @@ class AuthE2ETest(unittest.TestCase):
         env["CLUSTER_API_TOKEN"] = cls.admin_token
         env["CLUSTER_SECRET"] = "clusterd-default-hmac-key"
         env["SILICA_DISABLE_ADB_AUTO_CONNECT"] = "1"
+        env["SILICA_DEVICES_PATH"] = str(pathlib.Path(cwd) / "devices.json")
+        env["SILICA_SETTINGS_PATH"] = str(pathlib.Path(cwd) / "settings.json")
         cls.clusterd_proc = subprocess.Popen(
             [str(binary), "--port", str(cls.port), "--bind", "127.0.0.1"],
             cwd=cwd,
@@ -126,14 +128,14 @@ class AuthE2ETest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 cls.clusterd_proc.kill()
 
-    def _pair_device(self, label: str = "auth-e2e-phone") -> tuple[str, str]:
-        """Issue a pairing code (admin) and claim it (public) -> device tokens."""
+    def _pair_device(self, label: str = "auth-e2e-phone") -> tuple[str, str, str, str]:
+        """Issue a pairing code (admin) and claim it (public) -> (deviceId, deviceToken, workerControlToken, hmacKey)."""
         status, qr = _http_json(
             self.base_url,
             "/api/network/wifi-direct/qr",
             token=self.admin_token,
         )
-        self.assertEqual(status, 200, f"qr without admin token should work: {qr}")
+        self.assertEqual(status, 200, f"qr with admin token should work: {qr}")
         code = str((qr.get("qr") or {}).get("pairingCode") or "")
         self.assertTrue(code, f"qr missing pairingCode: {qr}")
         status, claim = _http_json(
@@ -144,7 +146,15 @@ class AuthE2ETest(unittest.TestCase):
         )
         self.assertEqual(status, 200, f"claim failed: {claim}")
         self.assertTrue(claim.get("ok"), f"claim not ok: {claim}")
-        return str(claim.get("deviceToken") or ""), str(claim.get("workerControlToken") or "")
+        device_id = str(claim.get("deviceId") or "")
+        device_token = str(claim.get("deviceToken") or "")
+        wctl_token = str(claim.get("workerControlToken") or "")
+        hmac_key = str(claim.get("hmacKey") or "")
+        self.assertTrue(device_id, f"claim missing deviceId: {claim}")
+        self.assertTrue(device_token, f"claim missing deviceToken: {claim}")
+        self.assertTrue(wctl_token, f"claim missing workerControlToken: {claim}")
+        self.assertTrue(hmac_key, f"claim missing hmacKey: {claim}")
+        return device_id, device_token, wctl_token, hmac_key
 
     def test_unauthenticated_protected_endpoint_returns_401(self):
         status, _ = _http_json(self.base_url, "/api/pairing/devices")
@@ -153,7 +163,7 @@ class AuthE2ETest(unittest.TestCase):
         self.assertEqual(status, 401)
 
     def test_device_token_reaches_only_worker_data_plane(self):
-        device_token, _ = self._pair_device()
+        _, device_token, _, _ = self._pair_device()
         # Worker data-plane surface: OK.
         status, _ = _http_json(
             self.base_url, "/api/cluster/nodes/register", token=device_token, method="POST",
@@ -179,16 +189,8 @@ class AuthE2ETest(unittest.TestCase):
         self.assertEqual(status, 200)
 
     def test_revoked_device_token_is_unauthorized(self):
-        device_token, _ = self._pair_device()
-        # Revoke: needs device id. Fetch it from claim response is not exposed here;
-        # instead list devices (admin) and revoke the one we just made.
-        status, devices = _http_json(
-            self.base_url, "/api/pairing/devices", token=self.admin_token
-        )
-        self.assertEqual(status, 200)
-        self.assertGreaterEqual(len(devices.get("devices", [])), 1)
-        # Revoke the most recently created device (last in list).
-        device_id = devices["devices"][-1]["deviceId"]
+        device_id, device_token, _, _ = self._pair_device()
+        # Revoke the device directly using the deviceId returned by /api/pairing/claim.
         status, _ = _http_json(
             self.base_url,
             f"/api/pairing/devices/{device_id}/revoke",
@@ -202,6 +204,33 @@ class AuthE2ETest(unittest.TestCase):
             payload={"id": "n2", "nodeId": "n2", "label": "e2e", "platform": "Android"},
         )
         self.assertEqual(status, 401)
+
+    def test_rotate_device_returns_hmac_key_and_invalidates_old_token(self):
+        device_id, old_device_token, _, old_hmac_key = self._pair_device("rotate-e2e-phone")
+        status, rotated = _http_json(
+            self.base_url,
+            f"/api/pairing/devices/{device_id}/rotate",
+            token=self.admin_token,
+            method="POST",
+        )
+        self.assertEqual(status, 200, f"rotate failed: {rotated}")
+        self.assertTrue(rotated.get("ok"), f"rotate not ok: {rotated}")
+        new_device_token = str(rotated.get("deviceToken") or "")
+        new_wctl_token = str(rotated.get("workerControlToken") or "")
+        new_hmac_key = str(rotated.get("hmacKey") or "")
+        self.assertTrue(new_device_token, f"rotate missing deviceToken: {rotated}")
+        self.assertTrue(new_wctl_token, f"rotate missing workerControlToken: {rotated}")
+        self.assertTrue(new_hmac_key, f"rotate missing hmacKey: {rotated}")
+        self.assertNotEqual(new_device_token, old_device_token)
+        self.assertNotEqual(new_hmac_key, old_hmac_key)
+        status, _ = _http_json(
+            self.base_url, "/api/cluster/hardware", token=old_device_token
+        )
+        self.assertEqual(status, 401)
+        status, _ = _http_json(
+            self.base_url, "/api/cluster/hardware", token=new_device_token
+        )
+        self.assertEqual(status, 200)
 
 
 if __name__ == "__main__":

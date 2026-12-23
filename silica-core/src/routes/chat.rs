@@ -1,7 +1,7 @@
 use crate::chat_sessions::{self, ChatSessionStore};
 use crate::dto::*;
 use crate::history::{self, ClusterHistoryStore, RunObservation};
-use crate::routes::engine::{state_http_client, urlencoding};
+use crate::routes::engine::urlencoding;
 use crate::routes::ops::chrono_like_now;
 use crate::state::*;
 use crate::tools;
@@ -197,6 +197,7 @@ pub async fn fetch_url_tool_handler(
 pub fn build_upstream_request(
     client: &reqwest::Client,
     upstream: &str,
+    supervised_upstream: Option<&str>,
     headers: &HeaderMap,
     payload: &serde_json::Value,
     timeout_secs: Option<u64>,
@@ -209,16 +210,27 @@ pub fn build_upstream_request(
     if let Some(secs) = timeout_secs {
         builder = builder.timeout(Duration::from_secs(secs));
     }
-    // Only forward the caller's Authorization header to loopback upstreams so the
-    // master CLUSTER_API_TOKEN can never be exfiltrated to external/failover hosts.
-    let upstream_is_loopback = reqwest::Url::parse(upstream)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-        })
-        .unwrap_or(false);
-    if upstream_is_loopback {
+    // Only forward the caller's Authorization header to the supervised engine's
+    // own loopback host:port so CLUSTER_API_TOKEN can never leak to external hosts
+    // or arbitrary loopback replica ports.
+    let matches_supervised_loopback = (|| {
+        let up = reqwest::Url::parse(upstream).ok()?;
+        let sup = reqwest::Url::parse(supervised_upstream?).ok()?;
+        let up_host = up.host_str()?.to_ascii_lowercase();
+        let sup_host = sup.host_str()?.to_ascii_lowercase();
+        let is_loopback = matches!(
+            up_host.as_str(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        );
+        Some(
+            is_loopback
+                && up.scheme().eq_ignore_ascii_case(sup.scheme())
+                && up_host == sup_host
+                && up.port_or_known_default() == sup.port_or_known_default(),
+        )
+    })()
+    .unwrap_or(false);
+    if matches_supervised_loopback {
         if let Some(auth) = headers.get(header::AUTHORIZATION) {
             if let Ok(value) = auth.to_str() {
                 builder = builder.header(header::AUTHORIZATION, value.to_string());
@@ -336,6 +348,7 @@ pub async fn chat_completions_handler(
             )
                 .into_response();
         };
+        let supervised_upstream = state.engine.status().await.upstream_url;
         let mut active_backend = first_backend;
         let mut _active_replica_guard = first_replica_guard;
         let non_stream_started = std::time::Instant::now();
@@ -343,6 +356,7 @@ pub async fn chat_completions_handler(
             let req_builder = build_upstream_request(
                 &state.http_client,
                 &active_backend.url,
+                supervised_upstream.as_deref(),
                 &headers,
                 &payload,
                 Some(1800),
@@ -498,10 +512,12 @@ pub async fn chat_completions_handler(
         let mut excluded: Vec<String> = Vec::new();
         let mut chosen_resp: Option<reqwest::Response> = None;
 
+        let supervised_upstream = feedback_state.engine.status().await.upstream_url;
         for attempt in 0..2 {
             let req_builder = build_upstream_request(
                 &feedback_state.stream_http_client,
                 &selected_backend.url,
+                supervised_upstream.as_deref(),
                 &headers,
                 &payload,
                 None,
@@ -714,10 +730,13 @@ pub async fn chat_completions_handler(
                 }
                 Some(Err(e)) => {
                     if !saw_done {
-                        let err_chunk = format!(
-                            "data: {{\"error\":{{\"message\":\"Upstream stream error: {}\",\"code\":\"UPSTREAM_STREAM_ABORTED\"}}}}\n\ndata: [DONE]\n\n",
-                            e.to_string().replace('"', "'")
-                        );
+                        let err_payload = serde_json::json!({
+                            "error": {
+                                "message": format!("Upstream stream error: {}", e),
+                                "code": "UPSTREAM_STREAM_ABORTED"
+                            }
+                        });
+                        let err_chunk = format!("data: {}\n\ndata: [DONE]\n\n", err_payload);
                         let _ = tx.send(Ok(bytes::Bytes::from(err_chunk))).await;
                         aborted = true;
                     }
@@ -821,6 +840,7 @@ pub async fn chat_sessions_create_handler(
         .and_then(|v| v.as_str())
         .map(|v| v.to_string());
     let messages = parse_chat_turns(payload.get("messages"));
+    let _save_guard = state.learning.chat_sessions_save_lock.lock().await;
     let (session, snapshot) = {
         let mut store = state.learning.chat_sessions.write().await;
         let session = store.create(&model_id, title, messages);
@@ -865,6 +885,7 @@ pub async fn chat_sessions_update_handler(
     let messages = payload
         .get("messages")
         .map(|value| parse_chat_turns(Some(value)));
+    let _save_guard = state.learning.chat_sessions_save_lock.lock().await;
     let updated = {
         let mut store = state.learning.chat_sessions.write().await;
         store
@@ -892,6 +913,7 @@ pub async fn chat_sessions_delete_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    let _save_guard = state.learning.chat_sessions_save_lock.lock().await;
     let snapshot_if_removed = {
         let mut store = state.learning.chat_sessions.write().await;
         if store.delete(&id) {
@@ -950,7 +972,10 @@ pub async fn tools_cluster_status_handler(State(state): State<AppState>) -> impl
     }))
 }
 
-pub async fn tools_web_search_handler(Json(payload): Json<serde_json::Value>) -> impl IntoResponse {
+pub async fn tools_web_search_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
     let query = payload
         .get("query")
         .and_then(|v| v.as_str())
@@ -966,7 +991,8 @@ pub async fn tools_web_search_handler(Json(payload): Json<serde_json::Value>) ->
         "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1",
         urlencoding(query)
     );
-    let resp = match state_http_client()
+    let resp = match state
+        .http_client
         .get(&url)
         .timeout(Duration::from_secs(6))
         .send()

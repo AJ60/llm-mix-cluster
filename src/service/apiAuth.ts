@@ -60,7 +60,10 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   const headers = new Headers(init?.headers);
   for (const [key, value] of Object.entries(authHeaders())) headers.set(key, value);
   const response = await fetch(input, { ...init, headers });
-  if (response.status === 401 && typeof window !== 'undefined') {
+  if (
+    typeof window !== 'undefined' &&
+    (response.status === 401 || (response.status === 403 && Boolean(getApiToken())))
+  ) {
     clearApiToken();
     window.dispatchEvent(new Event(API_UNAUTHORIZED_EVENT));
   }

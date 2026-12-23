@@ -40,14 +40,17 @@ if [[ ! -x "${CLUSTERD_BIN}" ]]; then
 fi
 
 echo "[3/3] Launching Silica Linux Worker on RPC port ${RPC_PORT}..."
-if [[ -z "${CLUSTER_API_TOKEN:-}" ]]; then
-  echo "[WARN] CLUSTER_API_TOKEN is not set; non-loopback --bind 0.0.0.0 will be refused by clusterd." >&2
+if [[ -z "${SILICA_WORKER_CONTROL_TOKEN:-}" ]]; then
+  echo "[WARN] SILICA_WORKER_CONTROL_TOKEN is not set; non-loopback worker control listener refuses to start without it." >&2
+fi
+if [[ -z "${CLUSTER_SECRET:-}" || "${CLUSTER_SECRET}" == "clusterd-default-hmac-key" ]]; then
+  echo "[WARN] CLUSTER_SECRET is default or empty; non-loopback worker mode will refuse it." >&2
 fi
 if [[ -x "${CLUSTERD_BIN}" ]]; then
   if [[ -n "${MASTER_ADDR}" ]]; then
     exec "${CLUSTERD_BIN}" worker --master "${MASTER_ADDR}" --bind 0.0.0.0 --rpc-port "${RPC_PORT}"
   else
-    exec "${CLUSTERD_BIN}" --auto --bind 0.0.0.0 --rpc-port "${RPC_PORT}"
+    exec "${CLUSTERD_BIN}" worker --bind 0.0.0.0 --rpc-port "${RPC_PORT}"
   fi
 else
   if [[ -n "${MASTER_ADDR}" ]]; then

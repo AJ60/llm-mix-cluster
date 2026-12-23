@@ -116,6 +116,33 @@ impl<'a> Drop for TurnGuard<'a> {
     }
 }
 
+struct ResumeTurnsGuard<'a> {
+    tracker: &'a ActiveTurnTracker,
+}
+
+impl<'a> Drop for ResumeTurnsGuard<'a> {
+    fn drop(&mut self) {
+        self.tracker.resume_accepting();
+    }
+}
+
+fn extract_engine_port(cli_args: &[String]) -> u16 {
+    cli_args
+        .windows(2)
+        .find(|w| w[0] == "--port" || w[0] == "-p")
+        .and_then(|w| w[1].parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8080)
+}
+
+async fn kill_and_reap_child(mut child: Child) {
+    let _ = child.kill();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = child.wait();
+    })
+    .await;
+}
+
 #[derive(Clone)]
 pub struct EngineSupervisor {
     child: Arc<Mutex<Option<Child>>>,
@@ -180,6 +207,7 @@ impl EngineSupervisor {
         tokio::task::spawn_blocking(move || {
             use std::io::BufRead;
             let mut reader = std::io::BufReader::new(reader);
+            const MAX_LINE_BYTES: usize = 16 * 1024;
             let mut line_buf: Vec<u8> = Vec::with_capacity(512);
             let mut log_file = log_path.and_then(|path| {
                 fs::OpenOptions::new()
@@ -190,9 +218,39 @@ impl EngineSupervisor {
             });
             loop {
                 line_buf.clear();
-                let count = reader.read_until(b'\n', &mut line_buf).unwrap_or(0);
-                if count == 0 {
+                let mut eof = false;
+                loop {
+                    let available = match reader.fill_buf() {
+                        Ok(buf) => buf,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                    };
+                    if available.is_empty() {
+                        eof = true;
+                        break;
+                    }
+                    let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+                        Some(pos) => (pos + 1, true),
+                        None => (available.len(), false),
+                    };
+                    let remaining_cap = MAX_LINE_BYTES.saturating_sub(line_buf.len());
+                    let copy_len = take.min(remaining_cap);
+                    if copy_len > 0 {
+                        line_buf.extend_from_slice(&available[..copy_len]);
+                    }
+                    reader.consume(take);
+                    if found_nl || line_buf.len() >= MAX_LINE_BYTES {
+                        break;
+                    }
+                }
+                if line_buf.is_empty() && eof {
                     break;
+                }
+                if line_buf.is_empty() {
+                    continue;
                 }
                 if let Ok(mut guard) = last_output.lock() {
                     *guard = std::time::Instant::now();
@@ -224,7 +282,7 @@ impl EngineSupervisor {
         });
     }
 
-    async fn wait_for_engine_ready(&self, generation: u64, timeout: Duration) -> bool {
+    async fn wait_for_engine_ready(&self, generation: u64, timeout: Duration, port: u16) -> bool {
         let Ok(client) = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -232,6 +290,7 @@ impl EngineSupervisor {
         else {
             return false;
         };
+        let health_url = format!("http://127.0.0.1:{}/health", port);
         let deadline = tokio::time::Instant::now() + timeout;
         let stall = Duration::from_secs(
             std::env::var("SILICA_ENGINE_STALL_SECS")
@@ -282,7 +341,7 @@ impl EngineSupervisor {
                     return false;
                 }
             }
-            match client.get("http://127.0.0.1:8080/health").send().await {
+            match client.get(&health_url).send().await {
                 Ok(response) if response.status().as_u16() == 200 => return true,
                 Ok(response) => {
                     let _ = self.events_tx.send(format!(
@@ -304,7 +363,15 @@ impl EngineSupervisor {
     }
 
     pub async fn set_external_upstream(&self, url: Option<String>, model_name: Option<String>) {
+        // Cancel any in-flight startup wait before taking op_lock, then reap any managed child
+        // so switching to an external upstream never leaves an orphaned llama-server running.
         self.generation.fetch_add(1, Ordering::AcqRel);
+        let _op_guard = self.op_lock.lock().await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let old_child = self.child.lock().await.take();
+        if let Some(child) = old_child {
+            kill_and_reap_child(child).await;
+        }
         if let Ok(mut tail) = self.log_tail.lock() {
             tail.clear();
         }
@@ -339,7 +406,17 @@ impl EngineSupervisor {
                         let _ = iter.next();
                     }
                 }
-                "-dev" | "--rpc" | "-rpc" | "--tensor-split" | "-ts" => {
+                "-dev"
+                | "--rpc"
+                | "-rpc"
+                | "--tensor-split"
+                | "-ts"
+                | "-sm"
+                | "-ot"
+                | "-devd"
+                | "--spec-draft-device"
+                | "-ngld"
+                | "--spec-draft-ngl" => {
                     let _ = iter.next();
                 }
                 _ => retry.push(arg),
@@ -524,8 +601,20 @@ impl EngineSupervisor {
                     if let Some(raw_ngl) = iter.next() {
                         let parsed = raw_ngl.parse::<u32>().unwrap_or(0);
                         let frac = local_ngl_fraction.unwrap_or(1.0);
-                        let scaled = ((parsed as f64) * frac).round().max(1.0) as u32;
+                        let scaled = if frac <= 0.0 {
+                            0
+                        } else {
+                            ((parsed as f64) * frac).round().max(1.0) as u32
+                        };
                         out.push(scaled.min(parsed).to_string());
+                    }
+                }
+                "-devd" | "--spec-draft-device" => {
+                    if let Some(dev_val) = iter.next() {
+                        if !dev_val.to_ascii_uppercase().contains("RPC") {
+                            out.push(arg);
+                            out.push(dev_val);
+                        }
                     }
                 }
                 "-dev" => {
@@ -716,30 +805,29 @@ impl EngineSupervisor {
     /// Drains active turns briefly, terminates the supervised child, and marks the engine offline.
     pub async fn stop(&self) -> Result<EngineStatus, String> {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        let _op_guard = self.op_lock.lock().await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let stop_drain_secs = std::env::var("SILICA_ENGINE_STOP_DRAIN_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|secs| *secs > 0)
             .unwrap_or(2);
+        let _resume_guard = ResumeTurnsGuard {
+            tracker: &self.turns,
+        };
         let _ = self
             .turns
             .drain_until_turn_boundary(Duration::from_secs(stop_drain_secs))
             .await;
-        let _op_guard = self.op_lock.lock().await;
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        let mut had_child = false;
-        {
-            let mut guard = self.child.lock().await;
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-                had_child = true;
-            }
+        let prev_child = self.child.lock().await.take();
+        let had_child = prev_child.is_some();
+        if let Some(child) = prev_child {
+            kill_and_reap_child(child).await;
         }
         if had_child {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.turns.resume_accepting();
+        drop(_resume_guard);
         let mut st = self.status.lock().await;
         st.running = false;
         st.upstream_url = None;
@@ -861,7 +949,22 @@ impl EngineSupervisor {
     ) -> Result<EngineStatus, String> {
         verify_llama_server_version(binary)?;
         validate_stock_llama_cpp_flags(&cli_args)?;
+        let engine_port = extract_engine_port(&cli_args);
 
+        // Validate/create --slot-save-path BEFORE draining turns or killing the previous child
+        // so a bad path never leaves turns stuck in draining mode or takes down a live engine.
+        if let Some(index) = cli_args.iter().position(|arg| arg == "--slot-save-path") {
+            if let Some(path) = cli_args.get(index + 1) {
+                if !path.is_empty() {
+                    fs::create_dir_all(path)
+                        .map_err(|e| format!("Cannot create slot save path {}: {}", path, e))?;
+                }
+            }
+        }
+
+        let _resume_guard = ResumeTurnsGuard {
+            tracker: &self.turns,
+        };
         let _ = self
             .events_tx
             .send("Draining active generation turns at turn boundary...".to_string());
@@ -877,19 +980,15 @@ impl EngineSupervisor {
 
         self.generation.fetch_add(1, Ordering::AcqRel);
         // Terminate previous child process cleanly and allow remote ggml-rpc sockets to close.
-        let mut had_prev = false;
-        {
-            let mut guard = self.child.lock().await;
-            if let Some(mut prev) = guard.take() {
-                let _ = prev.kill();
-                let _ = prev.wait();
-                had_prev = true;
-            }
+        let prev_child = self.child.lock().await.take();
+        let had_prev = prev_child.is_some();
+        if let Some(prev) = prev_child {
+            kill_and_reap_child(prev).await;
         }
         if had_prev {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let release_deadline = std::time::Instant::now() + Duration::from_secs(1);
-            let port_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+            let port_addr = std::net::SocketAddr::from(([127, 0, 0, 1], engine_port));
             while std::time::Instant::now() < release_deadline
                 && std::net::TcpStream::connect_timeout(&port_addr, Duration::from_millis(50))
                     .is_ok()
@@ -901,15 +1000,6 @@ impl EngineSupervisor {
         let _ = self
             .events_tx
             .send(format!("Spawning {} {}", binary, cli_args.join(" ")));
-
-        if let Some(index) = cli_args.iter().position(|arg| arg == "--slot-save-path") {
-            if let Some(path) = cli_args.get(index + 1) {
-                if !path.is_empty() {
-                    fs::create_dir_all(path)
-                        .map_err(|e| format!("Cannot create slot save path {}: {}", path, e))?;
-                }
-            }
-        }
 
         if let Ok(mut tail) = self.log_tail.lock() {
             tail.clear();
@@ -929,7 +1019,7 @@ impl EngineSupervisor {
         crate::hardware::apply_no_window(&mut cmd);
         let spawn_result = cmd.spawn();
 
-        self.turns.resume_accepting();
+        drop(_resume_guard);
 
         match spawn_result {
             Ok(mut child) => {
@@ -1001,15 +1091,14 @@ impl EngineSupervisor {
                     .ready_timeout
                     .map(|t| t.max(env_ready_timeout))
                     .unwrap_or(env_ready_timeout);
-                let ready = self.wait_for_engine_ready(generation, ready_timeout).await;
+                let ready = self
+                    .wait_for_engine_ready(generation, ready_timeout, engine_port)
+                    .await;
 
                 if !ready {
-                    {
-                        let mut guard = self.child.lock().await;
-                        if let Some(mut spawned) = guard.take() {
-                            let _ = spawned.kill();
-                            let _ = spawned.wait();
-                        }
+                    let spawned = self.child.lock().await.take();
+                    if let Some(spawned) = spawned {
+                        kill_and_reap_child(spawned).await;
                     }
                     self.generation.fetch_add(1, Ordering::AcqRel);
                     let tail = self.read_log_tail();
@@ -1057,6 +1146,23 @@ impl EngineSupervisor {
                             .map_err(|e| format!("Vulkan -ub 16 retry failed: {}", e));
                         }
                         if let Some(retry_args) = Self::cpu_only_retry_args(&cli_args) {
+                            let stripped_rpc = cli_args.iter().any(|a| a == "--rpc");
+                            let retry_policy = ReloadPolicy {
+                                allow_master_only: if stripped_rpc {
+                                    false
+                                } else {
+                                    policy.allow_master_only
+                                },
+                                rpc_fallback_reason: if stripped_rpc {
+                                    Some(format!(
+                                        "GPU VRAM exhausted with --rpc; fell back to CPU-only without RPC | {}",
+                                        short_tail.replace('\n', " ")
+                                    ))
+                                } else {
+                                    policy.rpc_fallback_reason.clone()
+                                },
+                                ..policy.clone()
+                            };
                             let _ = self.events_tx.send(
                                 "GPU VRAM exhausted - retrying with CPU-only inference".to_string(),
                             );
@@ -1065,7 +1171,7 @@ impl EngineSupervisor {
                                 retry_args,
                                 model_name.clone(),
                                 has_mmproj,
-                                policy.clone(),
+                                retry_policy,
                             ))
                             .await
                             .map_err(|e| {
@@ -1138,17 +1244,20 @@ impl EngineSupervisor {
                     return Err(error_message);
                 }
 
+                let upstream_url = format!("http://127.0.0.1:{}", engine_port);
                 let tail = self.read_log_tail();
                 let mut st = self.status.lock().await;
                 st.running = true;
-                st.upstream_url = Some("http://127.0.0.1:8080".to_string());
+                st.upstream_url = Some(upstream_url.clone());
                 st.stderr_tail = tail;
                 Self::apply_reload_fallback_policy(&mut st, &policy);
                 st.last_event = if st.rpc_fallback_active {
-                    "llama-server v1.0.0 ready on http://127.0.0.1:8080 (master-only RPC fallback)"
-                        .to_string()
+                    format!(
+                        "llama-server v1.0.0 ready on {} (master-only RPC fallback)",
+                        upstream_url
+                    )
                 } else {
-                    "llama-server v1.0.0 ready on http://127.0.0.1:8080".to_string()
+                    format!("llama-server v1.0.0 ready on {}", upstream_url)
                 };
                 let _ = self.events_tx.send(st.last_event.clone());
                 let snapshot = st.clone();
@@ -1333,8 +1442,8 @@ fn spawn_nvme_mmap_prefetch(cli_args: &[String], generation: Arc<AtomicU64>, my_
     };
     std::thread::spawn(move || {
         use std::io::Read;
-        let hw = crate::hardware::probe_real_host_hardware();
-        let budget = nvme_prefetch_budget_bytes(hw.available_ram_mb);
+        let avail_ram_mb = crate::hardware::query_available_ram_mb();
+        let budget = nvme_prefetch_budget_bytes(avail_ram_mb);
         if budget < 64 * 1024 * 1024 {
             return;
         }

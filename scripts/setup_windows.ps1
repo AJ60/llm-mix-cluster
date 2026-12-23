@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Automated Windows Setup & Firewall Configuration for ClusterLab
 .DESCRIPTION
@@ -62,8 +62,12 @@ if ($adb) {
 Write-Host "[3/3] Checking ClusterLab API server at $ServerUrl..." -ForegroundColor Yellow
 try {
     $health = Invoke-RestMethod -Uri "$ServerUrl/health" -TimeoutSec 2
-    Write-Host "      Connected to ClusterLab server! (Active Model: $($health.activeModel))" -ForegroundColor Green
-    $scriptResp = Invoke-RestMethod -Uri "$ServerUrl/api/backends/script?os=windows" -TimeoutSec 3
+    Write-Host "      Connected to ClusterLab server! (status=$($health.status), ready=$($health.ready), engineRunning=$($health.engineRunning), verifiedWorkers=$($health.verifiedWorkers))" -ForegroundColor Green
+    $headers = @{ Accept = "application/json" }
+    if ($env:CLUSTER_API_TOKEN) {
+        $headers["Authorization"] = "Bearer $($env:CLUSTER_API_TOKEN)"
+    }
+    $scriptResp = Invoke-RestMethod -Uri "$ServerUrl/api/backends/script?os=windows" -Headers $headers -TimeoutSec 3
     $scriptText = if ($scriptResp.scriptContent) { $scriptResp.scriptContent } else { [string]$scriptResp }
     Set-Content -Path ".\run-cluster-win.ps1" -Value $scriptText -Encoding UTF8
     Write-Host "      Downloaded live tuned runner script -> .\run-cluster-win.ps1" -ForegroundColor Green

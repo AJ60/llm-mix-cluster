@@ -35,21 +35,48 @@ where
         Text(String),
     }
     let value = Option::<Split>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(Split::List(list)) => Some(list),
-        Some(Split::Text(text)) => {
-            let parts: Vec<f64> = text
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter_map(|p| p.trim().parse::<f64>().ok())
-                .collect();
-            if parts.is_empty() {
-                None
+    match value {
+        Some(Split::List(list)) => {
+            if list.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                return Err(serde::de::Error::custom(
+                    "manualTensorSplit values must be finite and non-negative",
+                ));
+            }
+            if list.is_empty() {
+                Ok(None)
             } else {
-                Some(parts)
+                Ok(Some(list))
             }
         }
-        None => None,
-    })
+        Some(Split::Text(text)) => {
+            let mut parts = Vec::new();
+            for raw in text.split(|c: char| c == ',' || c.is_whitespace()) {
+                let token = raw.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                let parsed = token.parse::<f64>().map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "Invalid number '{}' in manualTensorSplit",
+                        token
+                    ))
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(serde::de::Error::custom(format!(
+                        "manualTensorSplit value '{}' must be finite and non-negative",
+                        token
+                    )));
+                }
+                parts.push(parsed);
+            }
+            if parts.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(parts))
+            }
+        }
+        None => Ok(None),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -161,6 +188,8 @@ pub struct ModelLoadConfig {
     pub batch_size: u32,
     #[serde(alias = "ubatchSize")]
     pub ubatch_size: u32,
+    #[serde(skip)]
+    pub ubatch_size_auto_vulkan: bool,
     #[serde(alias = "enableJinja")]
     pub enable_jinja: bool,
     #[serde(default, alias = "executionTopology")]
@@ -244,6 +273,7 @@ impl ModelLoadConfig {
             // Windows/Vulkan ggml-vulkan compute buffer allocation for 24L+ 64-expert MoE
             // requires -ub 16 on Vulkan; pure CUDA promotes this back to 512 during planning.
             cfg.ubatch_size = 16;
+            cfg.ubatch_size_auto_vulkan = true;
         }
         cfg.mmproj_path = card.mmproj_path.clone();
         cfg
@@ -283,6 +313,7 @@ impl Default for ModelLoadConfig {
             threads: None,
             batch_size: 1024,
             ubatch_size: 256,
+            ubatch_size_auto_vulkan: false,
             enable_jinja: true,
             execution_topology: ExecutionTopology::Auto,
             router_mode: false,

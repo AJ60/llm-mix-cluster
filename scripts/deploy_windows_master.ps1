@@ -1,11 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
     Silica Cluster — Windows 10/11 Master Coordinator Build, Hardening & Launch Script
 .DESCRIPTION
     1. Verifies NVIDIA CUDA GPU (nvidia-smi), Node.js, Rust (cargo/rustfmt), and llama-server.exe
     2. Builds embedded React 19 Web UI (npm run build:client) and runs TypeScript lint gate
     3. Verifies Rust formatting (cargo fmt --check) and compiles release clusterd.exe
-    4. Provisions Windows Defender Firewall rules for TCP 3000,8080,50052-50069,51055-51064 & UDP 50050
+    4. Provisions Windows Defender Firewall rules for TCP $Port,50052-50069 & UDP 50050
     5. Auto-connects any attached USB Android phones (triple-port 50055+i / 51055+i / 52055+i) and launches clusterd.exe
 #>
 
@@ -96,12 +96,12 @@ try {
     try {
         netsh advfirewall firewall delete rule name="SilicaCluster-TCP" 2>&1 | Out-Null
         netsh advfirewall firewall delete rule name="SilicaCluster-UDP" 2>&1 | Out-Null
-        netsh advfirewall firewall add rule name="SilicaCluster-TCP" dir=in action=allow protocol=TCP localport="$Port,8080,50052-50069,51055-51064,52055-52064" 2>&1 | Out-Null
+        netsh advfirewall firewall add rule name="SilicaCluster-TCP" dir=in action=allow protocol=TCP localport="$Port,50052-50069" 2>&1 | Out-Null
         $tcpRc = $LASTEXITCODE
         netsh advfirewall firewall add rule name="SilicaCluster-UDP" dir=in action=allow protocol=UDP localport="50050" 2>&1 | Out-Null
         $udpRc = $LASTEXITCODE
         if ($tcpRc -eq 0 -and $udpRc -eq 0) {
-            Write-Host "  [OK] Firewall rules configured for TCP $Port,8080,50052-50069,51055-51064,52055-52064 & UDP 50050." -ForegroundColor Green
+            Write-Host "  [OK] Firewall rules configured for TCP $Port,50052-50069 & UDP 50050." -ForegroundColor Green
         } else {
             Write-Warning "  Could not update Windows Firewall (run PowerShell as Administrator for LAN workers)."
         }

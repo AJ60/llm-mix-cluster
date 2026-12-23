@@ -13,7 +13,7 @@ MODE="${1:-master}"
 if [[ "${MODE}" == "worker" ]]; then
   PORT="${2:-50052}"
 else
-  PORT="${2:-8080}"
+  PORT="${2:-3000}"
 fi
 LLAMA_TAG="${LLAMA_TAG:-v1.1.1}"
 INSTALL_DIR="${HOME}/.clusterlab"
@@ -58,7 +58,7 @@ if [[ "${MODE}" == "master" ]]; then
   echo " Master Launcher: Start the Web UI & API from repo root with:"
   echo "   npm run dev    (or npm start)"
   echo " To run tuned native backend directly:"
-  echo "   curl -fsSL 'http://localhost:3000/api/backends/script?os=linux' | python3 -c \"import json,sys; print(json.load(sys.stdin)['scriptContent'])\" > run-cluster-linux.sh"
+  echo "   curl -fsSL 'http://localhost:${PORT}/api/backends/script?os=linux' | python3 -c \"import json,sys; print(json.load(sys.stdin)['scriptContent'])\" > run-cluster-linux.sh"
   echo "   bash run-cluster-linux.sh"
 else
   echo " Worker Launcher: Start worker node on port ${PORT}:"

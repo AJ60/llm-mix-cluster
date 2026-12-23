@@ -16,41 +16,83 @@ BASE_PORT="${BASE_RPC_PORT:-50055}"
 MASTER_PORT="${MASTER_PORT:-3000}"
 MASTER_URL="http://127.0.0.1:${MASTER_PORT}"
 
+json_encode_claim() {
+    local code="$1" label="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json, sys; print(json.dumps({"code": sys.argv[1], "label": sys.argv[2]}))' "$code" "$label"
+    elif command -v jq >/dev/null 2>&1; then
+        jq -nc --arg code "$code" --arg label "$label" '{code: $code, label: $label}'
+    else
+        echo "[ERROR] python3 or jq is required to encode pairing claim JSON safely" >&2
+        return 1
+    fi
+}
+
+json_get_field() {
+    local json_input="$1" path="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$json_input" | python3 -c '
+import json, sys
+try:
+    cur = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for key in sys.argv[1].split("."):
+    if isinstance(cur, dict):
+        cur = cur.get(key)
+    else:
+        cur = None
+        break
+if cur is not None:
+    print(cur)
+' "$path"
+    elif command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json_input" | jq -r ".${path} // empty"
+    else
+        echo "[ERROR] python3 or jq is required to parse pairing JSON safely" >&2
+        return 1
+    fi
+}
+
 provision_worker_tokens() {
     local label="$1"
     local auth_args=()
     if [ -n "${CLUSTER_API_TOKEN:-}" ]; then
         auth_args=(-H "Authorization: Bearer ${CLUSTER_API_TOKEN}")
     fi
-    local qr code claim attempt
+    local qr code claim_body claim_raw http_code attempt
     if ! qr=$(curl -fsS "${auth_args[@]}" "${MASTER_URL}/api/network/wifi-direct/qr"); then
         echo "[ERROR] Failed to issue pairing QR from ${MASTER_URL} (is the master running?)" >&2
         return 1
     fi
-    code=$(printf '%s' "$qr" | sed -n 's/.*"pairingCode":"\([0-9a-fA-F]*\)".*/\1/p')
+    code=$(json_get_field "$qr" "qr.pairingCode")
     if [ -z "$code" ]; then
         echo "[ERROR] Master QR response did not include a pairing code" >&2
         return 1
     fi
+    claim_body=$(json_encode_claim "$code" "$label")
     # Claim is public but rate-limited to 10 claims/min per source IP (wall-clock
-    # minute bucket), so back off past the window on 429.
+    # minute bucket), so back off past the window on HTTP 429.
     for attempt in 1 2 3; do
-        claim=$(curl -sS -X POST "${MASTER_URL}/api/pairing/claim" \
+        claim_raw=$(curl -sS -w $'\n%{http_code}' -X POST "${MASTER_URL}/api/pairing/claim" \
             -H "Content-Type: application/json" \
-            -d "{\"code\":\"${code}\",\"label\":\"${label}\"}") || claim=""
-        DEVICE_TOKEN=$(printf '%s' "$claim" | sed -n 's/.*"deviceToken":"\([^"]*\)".*/\1/p')
-        WORKER_CONTROL_TOKEN=$(printf '%s' "$claim" | sed -n 's/.*"workerControlToken":"\([^"]*\)".*/\1/p')
-        if [ -n "$DEVICE_TOKEN" ] && [ -n "$WORKER_CONTROL_TOKEN" ]; then
+            -d "$claim_body") || claim_raw=$'\n000'
+        http_code="${claim_raw##*$'\n'}"
+        claim="${claim_raw%$'\n'*}"
+        DEVICE_TOKEN=$(json_get_field "$claim" "deviceToken")
+        WORKER_CONTROL_TOKEN=$(json_get_field "$claim" "workerControlToken")
+        HMAC_KEY=$(json_get_field "$claim" "hmacKey")
+        if [ "$http_code" = "200" ] && [ -n "$DEVICE_TOKEN" ] && [ -n "$WORKER_CONTROL_TOKEN" ]; then
             return 0
         fi
-        if printf '%s' "$claim" | grep -q '"429\|rate limit'; then
+        if [ "$http_code" = "429" ]; then
             if [ "$attempt" -lt 3 ]; then
-                echo "[WARN] Pairing claim rate-limited; waiting for the per-minute window..." >&2
+                echo "[WARN] Pairing claim rate-limited (HTTP 429); waiting for the per-minute window..." >&2
                 sleep 30
                 continue
             fi
         fi
-        echo "[ERROR] Pairing claim failed: ${claim:-no response}" >&2
+        echo "[ERROR] Pairing claim failed (HTTP ${http_code}): ${claim:-no response}" >&2
         return 1
     done
     echo "[ERROR] Pairing claim kept rate-limiting after retries" >&2
@@ -111,7 +153,8 @@ pick_free_port() {
             return
         fi
     done
-    echo "$base"
+    echo "[ERROR] No free ADB port triple found on device $target in range $base..$((base + 80))" >&2
+    return 1
 }
 
 USED_PORTS=""
@@ -142,6 +185,9 @@ for HW_SERIAL in "${ORDERED_TARGETS[@]}"; do
         --es extra_api_token "$DEVICE_TOKEN"
         --es extra_worker_control_token "$WORKER_CONTROL_TOKEN"
     )
+    if [ -n "${HMAC_KEY:-}" ]; then
+        EXTRA_ARGS+=(--es extra_hmac_key "$HMAC_KEY")
+    fi
     adb -s "$TARGET" shell am start -n "$ACTIVITY" "${EXTRA_ARGS[@]}" >/dev/null
     IDX=$((IDX + 1))
 done

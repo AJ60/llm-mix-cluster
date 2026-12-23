@@ -36,6 +36,7 @@ fn sample_card(
         expert_used_count: if mode == ModelArchMode::MoE { 8 } else { 0 },
         context_length: 131072,
         profiled_context: 16384,
+        profiled_kv_quant: None,
         has_chat_template: true,
         has_native_mtp: false,
         vocab_size: 151936,
@@ -2072,4 +2073,42 @@ fn qwen4_auto_topology_prefers_nvme_streaming_solo_over_slow_usb_when_94pct_fits
     sharded_cfg.execution_topology = ExecutionTopology::ShardedRpcLayer;
     let sharded_plan = compute_cluster_plan(&card, &[master, samsung, redmi], &sharded_cfg, None);
     assert!(!sharded_plan.worker_endpoints.is_empty());
+}
+
+#[test]
+fn qwen4_auto_prunes_tiny_cpu_rpc_tail_to_preserve_flash_attention() {
+    // 29.8 GB 40-layer MoE on a 32 GB RAM + 4 GB RTX 3050 host where available RAM
+    // is below 85% of the model size (so solo_mmap_nvme_beats_usb pool gate alone
+    // wouldn't fire), yet offloading only 1-2 layers to a phone CPU breaks Flash Attention.
+    let mut card = sample_card(40, 29840.0, ModelArchMode::MoE, None);
+    card.has_native_mtp = false;
+    card.lazy_engram_mb = 0.0;
+    let mut master = master_node(32094.0, 4096.0);
+    master.available_ram_mb = 19500.0;
+    master.vram_free_mb = 3962.0;
+    master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+        dev_id: "CUDA0".to_string(),
+        name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+        is_discrete: true,
+        total_mb: 4096.0,
+        free_mb: 3962.0,
+    }];
+    let mut redmi = android_worker("redmi", 3548.0, LinkTransport::UsbC, 8.7, 115.6);
+    redmi.available_ram_mb = 1800.0;
+    redmi.reported_safe_cap_mb = 1050.0;
+    redmi.ggml_rpc_port = Some(51056);
+
+    let cfg = ModelLoadConfig::for_card(&card);
+    let auto_plan = compute_cluster_plan(&card, &[master.clone(), redmi.clone()], &cfg, None);
+    assert!(
+        auto_plan.worker_endpoints.is_empty(),
+        "Auto should prune tiny CPU-RPC tail to keep Flash Attention & -ncmoe: workers={:?}, args={:?}",
+        auto_plan.worker_endpoints,
+        auto_plan.cli_args
+    );
+    assert!(auto_plan
+        .nodes
+        .iter()
+        .filter(|n| !n.is_master)
+        .all(|n| n.pruned));
 }

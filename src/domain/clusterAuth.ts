@@ -1,6 +1,7 @@
 /**
  * Bit-exact TypeScript mirror of Rust `silica-core::protocol::compute_cluster_auth_token`
- * and Android Kotlin `RpcService.computeClusterAuthToken` for 32-byte keyed GGUF/RPC v9 handshakes.
+ * and Android Kotlin `RpcService.computeClusterAuthToken` for 32-byte keyed GGUF/RPC v10 legacy handshakes
+ * (live negotiation uses v11 HMAC-SHA256 below).
  */
 
 export const HANDSHAKE_CHALLENGE = new TextEncoder().encode('GGUF_PROBE_V10');

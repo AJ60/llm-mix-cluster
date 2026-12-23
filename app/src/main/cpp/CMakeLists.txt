@@ -174,14 +174,16 @@ int main(void) {
     char path[8192];
     GetEnvironmentVariableA(\"PATH\", path, sizeof(path));
     char newpath[16384];
-    _snprintf(newpath, sizeof(newpath), \"${SILICA_GLSLC_BIN_FWD};%s\", path);
+    snprintf(newpath, sizeof(newpath), \"${SILICA_GLSLC_BIN_FWD};%s\", path);
+    newpath[sizeof(newpath) - 1] = '\\0';
     SetEnvironmentVariableA(\"PATH\", newpath);
     char* cl = GetCommandLineA();
     char* p = cl;
     if (*p == '\"') { p = strchr(p + 1, '\"'); if (p) p++; } else { while (*p && *p != ' ') p++; }
     while (*p == ' ') p++;
     char cmd[16384];
-    _snprintf(cmd, sizeof(cmd), \"\\\"${SILICA_HOST_GLSLC_FWD}\\\" %s\", p);
+    snprintf(cmd, sizeof(cmd), \"\\\"${SILICA_HOST_GLSLC_FWD}\\\" %s\", p);
+    cmd[sizeof(cmd) - 1] = '\\0';
     STARTUPINFOA si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
     PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
     if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 1;
@@ -309,6 +311,26 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE NEVER)
             string(FIND "${_ggml_vk_src}" "VkPhysicalDeviceVulkan11Features vk11_features{};" _zero_init_idx)
             if(_zero_init_idx EQUAL -1)
                 message(FATAL_ERROR "Vulkan spike patch did not land: vk11_features zero-init replacement missed (upstream changed)")
+            endif()
+            string(FIND "${_ggml_vk_src}" "VkPhysicalDevice16BitStorageFeatures ext16_features{};" _ext16_patch_idx)
+            if(_ext16_patch_idx EQUAL -1)
+                message(WARNING "Vulkan spike patch missed: storageBuffer16BitAccess fallback (ext16_features) matched zero times")
+            endif()
+            string(FIND "${_ggml_vk_src}" "VkPhysicalDeviceVulkan12Features vk12_features{};" _vk12_feat_idx)
+            if(_vk12_feat_idx EQUAL -1)
+                message(WARNING "Vulkan spike patch missed: vk12_features zero-init matched zero times")
+            endif()
+            string(FIND "${_ggml_vk_src}" "VkPhysicalDeviceVulkan12Properties vk12_props{};" _vk12_props_idx)
+            if(_vk12_props_idx EQUAL -1)
+                message(WARNING "Vulkan spike patch missed: vk12_props zero-init matched zero times")
+            endif()
+            string(FIND "${_ggml_vk_src}" "device->properties.apiVersion >= VK_API_VERSION_1_2) && (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress != nullptr)" _bda_guard_idx)
+            if(_bda_guard_idx EQUAL -1)
+                message(WARNING "Vulkan spike patch missed: buffer_device_address 1.2 guard matched zero times")
+            endif()
+            string(FIND "${_ggml_vk_src}" "vk12_features.vulkanMemoryModel && (device->properties.apiVersion >= VK_API_VERSION_1_2)" _vmm_guard_idx)
+            if(_vmm_guard_idx EQUAL -1)
+                message(WARNING "Vulkan spike patch missed: vulkan_memory_model 1.2 guard matched zero times")
             endif()
             file(WRITE "${_ggml_vk_cpp}" "${_ggml_vk_src}")
         endif()

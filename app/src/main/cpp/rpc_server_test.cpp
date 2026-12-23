@@ -221,7 +221,8 @@ int main() {
         assert(report.find("compute_queue=0") != std::string::npos);
     }
 
-    // 8. Vulkan 1.1 (< 1.2) device with VK_KHR_16bit_storage is rejected -> GPU disabled, ARMv8.0-A NEON CPU
+    // 8. Vulkan 1.1 (matching kMinVulkanApiVersion / CMakeLists.txt) with VK_KHR_16bit_storage is accepted;
+    //    Vulkan 1.0 (< 1.1) is rejected -> GPU disabled, ARMv8.0-A NEON CPU.
     {
         VulkanPhysicalDeviceProbe vk11;
         vk11.vulkan_library_loaded = true;
@@ -235,15 +236,22 @@ int main() {
         vk11.has_khr_16bit_storage_ext = true;
         vk11.storage_buffer_16bit_access = true;
 
-        const RpcBackendConfig cfg = evaluate_vulkan_physical_device(vk11, 6, false);
-        assert(!cfg.gpu_backend_enabled);
-        assert(cfg.mode == RpcBackendMode::ARMV8_0_NEON_CPU);
-        assert(cfg.device_arg == "CPU");
-        assert(cfg.cpu_isa_target == "ARMv8.0-A NEON");
-        assert(cfg.reason.find("< 1.2") != std::string::npos);
+        const RpcBackendConfig cfg11 = evaluate_vulkan_physical_device(vk11, 6, false);
+        assert(cfg11.gpu_backend_enabled);
+        assert(cfg11.mode == RpcBackendMode::VULKAN_GPU_FP16);
+        assert(cfg11.device_arg == "Vulkan0");
 
-        const std::string report = format_probe_report(cfg);
-        assert(report.find("rpc_backend_vk_12_plus=0") != std::string::npos);
+        const std::string report11 = format_probe_report(cfg11);
+        assert(report11.find("rpc_backend_vk_12_plus=0") != std::string::npos);
+
+        VulkanPhysicalDeviceProbe vk10 = vk11;
+        vk10.api_version = VK_MAKE_API_VERSION(0, 1, 0, 0);
+        const RpcBackendConfig cfg10 = evaluate_vulkan_physical_device(vk10, 6, false);
+        assert(!cfg10.gpu_backend_enabled);
+        assert(cfg10.mode == RpcBackendMode::ARMV8_0_NEON_CPU);
+        assert(cfg10.device_arg == "CPU");
+        assert(cfg10.cpu_isa_target == "ARMv8.0-A NEON");
+        assert(cfg10.reason.find("< 1.1") != std::string::npos);
     }
 
     // 9. Driver instability during vkCreateDevice forces immediate NEON CPU fallback with zero GPU layers

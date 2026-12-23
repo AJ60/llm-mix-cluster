@@ -46,6 +46,8 @@ pub struct GgufModelCard {
     pub expert_used_count: u32,
     pub context_length: u32,
     pub profiled_context: u32,
+    #[serde(default)]
+    pub profiled_kv_quant: Option<String>,
     pub has_chat_template: bool,
     pub has_native_mtp: bool,
     pub vocab_size: u32,
@@ -100,17 +102,51 @@ fn read_u64<R: Read>(r: &mut R) -> std::io::Result<u64> {
     r.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
+const MAX_GGUF_STRING_LEN: u64 = 4 * 1024 * 1024;
+const MAX_GGUF_ARRAY_LEN: u64 = 2_000_000;
+
 fn read_string<R: Read>(r: &mut R) -> std::io::Result<String> {
-    let len = read_u64(r)? as usize;
-    if len > 4 * 1024 * 1024 {
+    let raw_len = read_u64(r)?;
+    if raw_len > MAX_GGUF_STRING_LEN {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "GGUF string exceeds 4 MiB bound",
         ));
     }
+    let len = usize::try_from(raw_len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GGUF string length exceeds addressable memory",
+        )
+    })?;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn checked_skip_bytes<R: Seek>(
+    r: &mut R,
+    count: u64,
+    remaining_bytes: &mut u64,
+) -> std::io::Result<()> {
+    if count > *remaining_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "GGUF skip of {} bytes exceeds remaining file size {}",
+                count, *remaining_bytes
+            ),
+        ));
+    }
+    let offset = i64::try_from(count).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GGUF skip offset exceeds i64::MAX",
+        )
+    })?;
+    r.seek(SeekFrom::Current(offset))?;
+    *remaining_bytes = remaining_bytes.saturating_sub(count);
+    Ok(())
 }
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -125,6 +161,7 @@ fn read_value<R: Read + Seek>(
     r: &mut R,
     vtype: u32,
     hash_strings: bool,
+    file_len: u64,
 ) -> std::io::Result<GgufValue> {
     match vtype {
         0 => Ok(GgufValue::U8(read_u8(r)?)),
@@ -139,33 +176,82 @@ fn read_value<R: Read + Seek>(
         9 => {
             let elem_type = read_u32(r)?;
             let len = read_u64(r)?;
+            if len > MAX_GGUF_ARRAY_LEN {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "GGUF array length {} exceeds bound {}",
+                        len, MAX_GGUF_ARRAY_LEN
+                    ),
+                ));
+            }
+            let pos = r.stream_position()?;
+            let mut remaining = file_len.saturating_sub(pos);
             let mut h = 0xcbf29ce484222325u64;
             h = fnv1a_update(h, &len.to_le_bytes());
             match elem_type {
                 8 => {
                     for _ in 0..len {
+                        if remaining < 8 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "GGUF string array truncated before element length",
+                            ));
+                        }
                         let slen = read_u64(r)?;
+                        remaining = remaining.saturating_sub(8);
+                        if slen > MAX_GGUF_STRING_LEN || slen > remaining {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("GGUF array string length {} out of bounds", slen),
+                            ));
+                        }
                         if hash_strings && slen <= 1024 {
-                            let mut sbuf = vec![0u8; slen as usize];
+                            let sbuf_len = usize::try_from(slen).map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "GGUF array string length exceeds usize",
+                                )
+                            })?;
+                            let mut sbuf = vec![0u8; sbuf_len];
                             r.read_exact(&mut sbuf)?;
+                            remaining = remaining.saturating_sub(slen);
                             h = fnv1a_update(h, &sbuf);
                             h = fnv1a_update(h, &[0xff]);
                         } else {
-                            r.seek(SeekFrom::Current(slen as i64))?;
+                            checked_skip_bytes(r, slen, &mut remaining)?;
                         }
                     }
                 }
                 0 | 1 | 7 => {
-                    r.seek(SeekFrom::Current(len as i64))?;
+                    checked_skip_bytes(r, len, &mut remaining)?;
                 }
                 2 | 3 => {
-                    r.seek(SeekFrom::Current((len * 2) as i64))?;
+                    let bytes = len.checked_mul(2).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "GGUF array byte length overflow",
+                        )
+                    })?;
+                    checked_skip_bytes(r, bytes, &mut remaining)?;
                 }
                 4..=6 => {
-                    r.seek(SeekFrom::Current((len * 4) as i64))?;
+                    let bytes = len.checked_mul(4).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "GGUF array byte length overflow",
+                        )
+                    })?;
+                    checked_skip_bytes(r, bytes, &mut remaining)?;
                 }
                 10..=12 => {
-                    r.seek(SeekFrom::Current((len * 8) as i64))?;
+                    let bytes = len.checked_mul(8).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "GGUF array byte length overflow",
+                        )
+                    })?;
+                    checked_skip_bytes(r, bytes, &mut remaining)?;
                 }
                 _ => {
                     return Err(std::io::Error::new(
@@ -467,12 +553,30 @@ impl TensorAccumulator {
             let Ok(ndims) = read_u32(reader) else {
                 break;
             };
+            if ndims > 32 {
+                tracing::warn!(
+                    tensor = %tname,
+                    ndims,
+                    "Stopping GGUF tensor table parse: unreasonable tensor rank > 32"
+                );
+                break;
+            }
             let mut elems: u64 = 1;
-            for _ in 0..ndims.min(8) {
+            let mut dims_ok = true;
+            for dim_idx in 0..ndims {
                 let Ok(d) = read_u64(reader) else {
+                    dims_ok = false;
                     break;
                 };
-                elems = elems.saturating_mul(d);
+                if dim_idx < 8 {
+                    elems = elems.saturating_mul(d);
+                } else {
+                    // Drain extra dimensions past 8 so the tensor stream stays aligned.
+                    elems = elems.saturating_mul(d.max(1));
+                }
+            }
+            if !dims_ok {
+                break;
             }
             let Ok(ttype) = read_u32(reader) else {
                 break;
@@ -589,6 +693,7 @@ pub fn inspect_gguf_file(
         total_bytes = total_bytes.saturating_add(meta.len());
     }
     let file_size_mb = total_bytes as f64 / (1024.0 * 1024.0);
+    let primary_file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(total_bytes);
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
     let mut reader = BufReader::new(file);
 
@@ -613,7 +718,7 @@ pub fn inspect_gguf_file(
         let key = read_string(&mut reader).map_err(|e| format!("Bad KV key: {}", e))?;
         let vtype = read_u32(&mut reader).map_err(|e| format!("Bad KV type for {}: {}", key, e))?;
         let hash_tokens = key == "tokenizer.ggml.tokens";
-        let val = read_value(&mut reader, vtype, hash_tokens)
+        let val = read_value(&mut reader, vtype, hash_tokens, primary_file_len)
             .map_err(|e| format!("Bad KV value for {}: {}", key, e))?;
         kv_map.insert(key, val);
     }
@@ -679,7 +784,10 @@ pub fn inspect_gguf_file(
         .max(1);
 
     let (vocab_size, vocab_hash) = match kv_map.get("tokenizer.ggml.tokens") {
-        Some(GgufValue::ArraySummary { len, hash }) => (*len as u32, format!("{:016x}", hash)),
+        Some(GgufValue::ArraySummary { len, hash }) => (
+            u32::try_from(*len).unwrap_or(u32::MAX),
+            format!("{:016x}", hash),
+        ),
         _ => (
             32000,
             format!("{:016x}", fnv1a_update(0xcbf29ce484222325, arch.as_bytes())),
@@ -707,6 +815,7 @@ pub fn inspect_gguf_file(
         let Ok(f) = File::open(sp) else {
             continue;
         };
+        let shard_file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut r = BufReader::new(f);
         let mut smagic = [0u8; 4];
         if r.read_exact(&mut smagic).is_err() || &smagic != GGUF_MAGIC {
@@ -734,7 +843,7 @@ pub fn inspect_gguf_file(
                 kv_ok = false;
                 break;
             };
-            if read_value(&mut r, vt, false).is_err() {
+            if read_value(&mut r, vt, false, shard_file_len).is_err() {
                 kv_ok = false;
                 break;
             }
@@ -783,7 +892,8 @@ pub fn inspect_gguf_file(
         }
     });
     let kv_bpe = kv_bytes_per_elem(kv_quant);
-    let eff_ctx = target_context.min(context_length.max(4096)) as f64;
+    let eff_ctx_u32 = target_context.min(context_length.max(4096));
+    let eff_ctx = eff_ctx_u32 as f64;
     let per_layer_kv_mb =
         (2.0 * head_count_kv as f64 * head_dim * eff_ctx * kv_bpe) / (1024.0 * 1024.0);
 
@@ -854,7 +964,8 @@ pub fn inspect_gguf_file(
         expert_count,
         expert_used_count,
         context_length,
-        profiled_context: target_context,
+        profiled_context: eff_ctx_u32,
+        profiled_kv_quant: Some(kv_quant.to_string()),
         has_chat_template,
         has_native_mtp,
         vocab_size,

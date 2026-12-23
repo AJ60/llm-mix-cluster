@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_EMA_ALPHA: f64 = 0.30;
+static NEXT_HISTORY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,7 +100,8 @@ impl ClusterHistoryStore {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Serialize cluster_history.json failed: {}", e))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let seq = NEXT_HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         fs::write(&tmp, json).map_err(|e| format!("Write cluster_history.json failed: {}", e))?;
         if let Err(err) = fs::rename(&tmp, path) {
             if path.exists() {

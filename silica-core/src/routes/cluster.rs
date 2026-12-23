@@ -20,7 +20,7 @@ use std::time::Duration;
 
 pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let eng = state.engine.status().await;
-    let workers = state.registry.active_verified_workers().await;
+    let (workers, total_registered) = state.registry.active_verified_workers_and_total().await;
     let mut degraded_reasons: Vec<String> = Vec::new();
     if !eng.running {
         degraded_reasons.push("engine not running".to_string());
@@ -28,9 +28,7 @@ pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse 
     if eng.draining {
         degraded_reasons.push("engine draining".to_string());
     }
-    // If any node has registered but none is verified, the master cannot serve
-    // distributed requests yet.
-    if state.registry.worker_count().await > 0 && workers.is_empty() {
+    if total_registered > 0 && workers.is_empty() {
         degraded_reasons.push("no verified workers".to_string());
     }
     // `status: "ok"` means the HTTP handler responds (process is up).
@@ -72,7 +70,11 @@ pub async fn beacon_handler(State(state): State<AppState>) -> impl IntoResponse 
 
 pub async fn cluster_connect_handler(State(state): State<AppState>) -> impl IntoResponse {
     let port = state.port;
-    let tunnels = match tokio::task::spawn_blocking(move || ensure_adb_connect_on_port(port)).await
+    let secret = state.cluster_secret.clone();
+    let tunnels = match tokio::task::spawn_blocking(move || {
+        ensure_adb_connect_on_port(port, &secret)
+    })
+    .await
     {
         Ok(tunnels) => tunnels,
         Err(error) => {
@@ -124,10 +126,42 @@ pub async fn cluster_calibrate_handler(State(state): State<AppState>) -> impl In
     }))
 }
 
-pub async fn hardware_handler(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn hardware_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<crate::auth::AuthIdentity>,
+) -> impl IntoResponse {
     let hw = cached_hardware(&state).await;
-    let workers = state.registry.active_verified_workers().await;
-    let adb_tunnels = cached_adb_tunnels(&state).await;
+    let is_device_caller =
+        identity.authenticated && identity.grant == crate::auth::AuthGrant::Device;
+    let own_node_id = if is_device_caller {
+        if let Some(dev_id) = identity.device_id.as_deref() {
+            state
+                .device_tokens
+                .find(dev_id)
+                .await
+                .and_then(|rec| rec.node_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let workers: Vec<LiveNodeInput> = if is_device_caller {
+        state
+            .registry
+            .active_verified_workers()
+            .await
+            .into_iter()
+            .filter(|n| own_node_id.as_deref() == Some(n.node_id.as_str()))
+            .collect()
+    } else {
+        state.registry.active_verified_workers().await
+    };
+    let adb_tunnels = if is_device_caller {
+        Vec::new()
+    } else {
+        cached_adb_tunnels(&state).await
+    };
     let adb_serials = adb_tunnels
         .iter()
         .map(|tunnel| tunnel.serial.clone())
@@ -377,14 +411,32 @@ pub async fn register_worker_handler(
         )
             .into_response();
     }
-    let requested_id = req.id.clone();
-    let previous = state.registry.get_worker(requested_id.trim()).await;
+    let requested_id = req.id.trim().to_string();
+    if identity.authenticated && identity.grant == crate::auth::AuthGrant::Device {
+        if let Some(owner_dev_id) = state
+            .device_tokens
+            .owner_device_id_for_node(&requested_id)
+            .await
+        {
+            if Some(owner_dev_id.as_str()) != identity.device_id.as_deref() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Node id '{}' is already bound to another paired device", requested_id)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let previous = state.registry.get_worker(&requested_id).await;
     // Look up per-device HMAC key by device_id; falls back to CLUSTER_SECRET if
     // the device was paired before per-device HMAC keys were introduced.
     let hmac_key = if let Some(device_id) = identity.device_id.as_deref() {
         state.device_tokens.hmac_key_for_device(device_id).await
     } else {
-        None
+        state.device_tokens.hmac_key_for_node(&requested_id).await
     };
     match state.registry.register_and_verify(req, hmac_key).await {
         Ok(node) => {
@@ -416,27 +468,57 @@ pub async fn register_worker_handler(
             let epoch = state.reload.assignment_epoch.load(Ordering::Relaxed);
             let payload = build_register_worker_payload(&node, &entry.value, epoch);
             worker_registrations_total_inc();
-            workers_total_set(state.registry.active_verified_workers().await.len() as i64);
+            let (_, total) = state.registry.active_verified_workers_and_total().await;
+            workers_total_set(total as i64);
             (StatusCode::OK, Json(payload)).into_response()
         }
         Err(e) => {
+            let status = if e.contains("Unsupported worker protocol version")
+                || e.contains("must not be empty")
+                || e.contains("Invalid worker IP")
+                || e.contains("Refusing to probe non-local")
+            {
+                StatusCode::BAD_REQUEST
+            } else if e.contains("Refusing to register non-loopback")
+                || e.contains("already registered")
+            {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             tracing::warn!("Worker registration rejected (id={}): {}", requested_id, e);
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "ok": false, "error": e })),
-            )
-                .into_response()
+            (status, Json(serde_json::json!({ "ok": false, "error": e }))).into_response()
         }
     }
 }
 
 pub async fn unregister_worker_handler(
     State(state): State<AppState>,
+    Extension(identity): Extension<crate::auth::AuthIdentity>,
     Json(req): Json<UnregisterRequest>,
-) -> impl IntoResponse {
-    let removed = state.registry.unregister(&req.id).await;
+) -> Response {
+    let target_id = req.id.trim();
+    if identity.authenticated && identity.grant == crate::auth::AuthGrant::Device {
+        let owner = state
+            .device_tokens
+            .owner_device_id_for_node(target_id)
+            .await;
+        if owner.is_none() || owner.as_deref() != identity.device_id.as_deref() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Device token may only unregister its own bound node"
+                })),
+            )
+                .into_response();
+        }
+    }
+    let removed = state.registry.unregister(target_id).await;
+    let (_, total) = state.registry.active_verified_workers_and_total().await;
+    workers_total_set(total as i64);
     invalidate_snapshot_cache(&state).await;
-    Json(serde_json::json!({ "ok": true, "removed": removed }))
+    Json(serde_json::json!({ "ok": true, "removed": removed })).into_response()
 }
 
 pub async fn query_worker_control_status(
@@ -861,6 +943,7 @@ fn browser_workers_enabled() -> bool {
 
 pub async fn webgpu_worker_poll_handler(
     State(state): State<AppState>,
+    Extension(identity): Extension<crate::auth::AuthIdentity>,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
     if !browser_workers_enabled() {
@@ -884,7 +967,12 @@ pub async fn webgpu_worker_poll_handler(
         )
             .into_response();
     }
-    match state.webgpu_queue.poll_next().await {
+    let owner = if identity.authenticated && identity.grant == crate::auth::AuthGrant::Device {
+        identity.device_id.clone()
+    } else {
+        None
+    };
+    match state.webgpu_queue.poll_next_for(owner).await {
         Some(task) => Json(serde_json::json!({ "ok": true, "task": task })).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }
@@ -892,6 +980,7 @@ pub async fn webgpu_worker_poll_handler(
 
 pub async fn webgpu_worker_result_handler(
     State(state): State<AppState>,
+    Extension(identity): Extension<crate::auth::AuthIdentity>,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
     if !browser_workers_enabled() {
@@ -928,8 +1017,28 @@ pub async fn webgpu_worker_result_handler(
             .unwrap_or("")
             .to_string())
     };
-    let resolved = state.webgpu_queue.complete(task_id, result).await;
-    Json(serde_json::json!({ "ok": true, "resolved": resolved })).into_response()
+    let caller = if identity.authenticated && identity.grant == crate::auth::AuthGrant::Device {
+        identity.device_id.as_deref()
+    } else {
+        None
+    };
+    match state
+        .webgpu_queue
+        .complete_for(task_id, caller, result)
+        .await
+    {
+        Ok(resolved) => {
+            Json(serde_json::json!({ "ok": true, "resolved": resolved })).into_response()
+        }
+        Err(_) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Task is owned by a different device"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]

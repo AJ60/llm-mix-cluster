@@ -311,11 +311,18 @@ pub(super) fn emit_device_tier_cli(
                 && alloc.secondary_cpu_rpc_addr.as_ref().is_some_and(|cpu_ep| {
                     !reserved_primary_eps.contains(cpu_ep) && !seen_rpc_eps.contains(cpu_ep)
                 });
-            if can_use_secondary_cpu {
+            let max_cpu_by_cap = if node.secondary_cpu_safe_cap_mb > 0.0 && avg_layer_cost_mb > 0.0
+            {
+                ((node.secondary_cpu_safe_cap_mb / avg_layer_cost_mb).floor() as u32)
+                    .min(alloc.layer_count.saturating_sub(1))
+            } else {
+                alloc.layer_count / 2
+            };
+            let cpu_layers = (alloc.layer_count / 2).min(max_cpu_by_cap);
+            if can_use_secondary_cpu && cpu_layers > 0 {
                 let cpu_ep = alloc.secondary_cpu_rpc_addr.clone().unwrap();
                 seen_rpc_eps.insert(cpu_ep.clone());
-                let gpu_layers = alloc.layer_count.div_ceil(2);
-                let cpu_layers = alloc.layer_count - gpu_layers;
+                let gpu_layers = alloc.layer_count - cpu_layers;
                 let gpu_mb = gpu_layers as f64 * avg_layer_cost_mb;
                 let cpu_mb = cpu_layers as f64 * avg_layer_cost_mb;
 
@@ -398,14 +405,23 @@ pub(super) fn emit_device_tier_cli(
             if offload_targets.len() > 1 {
                 cli_args.push("-sm".to_string());
                 cli_args.push("layer".to_string());
-                let w_sum: f64 = offload_targets
+                let manual_weights = cfg.manual_tensor_split.as_ref().filter(|m| {
+                    m.len() == offload_targets.len()
+                        && m.iter().all(|v| v.is_finite() && *v >= 0.0)
+                        && m.iter().sum::<f64>() > 0.0
+                });
+                let weights: Vec<f64> = if let Some(manual) = manual_weights {
+                    manual.clone()
+                } else {
+                    offload_targets
+                        .iter()
+                        .map(|t| t.alloc_mb.max(1.0))
+                        .collect()
+                };
+                let w_sum: f64 = weights.iter().sum::<f64>().max(1e-6);
+                let ts_csv = weights
                     .iter()
-                    .map(|t| (t.layers as f64).max(0.1))
-                    .sum::<f64>()
-                    .max(1e-6);
-                let ts_csv = offload_targets
-                    .iter()
-                    .map(|t| format!("{:.1}", (t.layers as f64 / w_sum * 100.0).max(0.1)))
+                    .map(|w| format!("{:.1}", (w / w_sum * 100.0).max(0.1)))
                     .collect::<Vec<_>>()
                     .join(",");
                 cli_args.push("--tensor-split".to_string());
@@ -515,12 +531,39 @@ pub(super) fn emit_device_tier_cli(
                 tensor_split_csv.to_string()
             };
 
+        let rpc_ep_count = rpc_endpoints_csv
+            .as_deref()
+            .map(|csv| csv.split(',').filter(|s| !s.trim().is_empty()).count())
+            .unwrap_or(0);
+        let emit_rpc_only_split = ngl == 0 && rpc_ep_count >= 2 && worker_allocated_layers > 0;
         if let Some(ref rpc_csv) = rpc_endpoints_csv {
             cli_args.push("--rpc".to_string());
             cli_args.push(rpc_csv.clone());
             final_rpc_endpoints = rpc_csv.split(',').map(ToOwned::to_owned).collect();
         }
-        if tensor_split.len() > 1
+        if emit_rpc_only_split {
+            let worker_weights: Vec<f64> = ordered_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    !allocations[idx].is_master
+                        && !allocations[idx].pruned
+                        && allocations[idx].layer_count > 0
+                        && allocations[idx].rpc_addr.is_some()
+                })
+                .map(|idx| allocations[idx].alloc_mb.max(1.0))
+                .collect();
+            let w_sum = worker_weights.iter().sum::<f64>().max(1e-6);
+            let rpc_ts_csv = worker_weights
+                .iter()
+                .map(|w| format!("{:.1}", (w / w_sum * 100.0).max(0.1)))
+                .collect::<Vec<_>>()
+                .join(",");
+            if worker_weights.len() >= 2 {
+                cli_args.push("--tensor-split".to_string());
+                cli_args.push(rpc_ts_csv);
+            }
+        } else if tensor_split.len() > 1
             && !(ngl == 0 && rpc_endpoints_csv.is_some() && worker_allocated_layers > 0)
         {
             cli_args.push("--tensor-split".to_string());

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -111,7 +112,8 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeLoadModel(
     const int threads = std::max(1, static_cast<int>(nThreads));
     const int ctx_len = std::clamp(static_cast<int>(nCtx), 512, 32768);
 
-    if (g_ctx != nullptr && g_model != nullptr && g_loaded_path == model_path) {
+    if (g_ctx != nullptr && g_model != nullptr && g_loaded_path == model_path &&
+        static_cast<int>(llama_n_ctx(g_ctx)) == ctx_len) {
         llama_set_n_threads(g_ctx, threads, threads);
         return JNI_TRUE;
     }
@@ -145,33 +147,68 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeLoadModel(
     return JNI_TRUE;
 }
 
+struct Utf8StringBuilder {
+    jclass str_cls = nullptr;
+    jmethodID ctor = nullptr;
+    jstring charset = nullptr;
+
+    explicit Utf8StringBuilder(JNIEnv* env) {
+        str_cls = env->FindClass("java/lang/String");
+        if (str_cls != nullptr) {
+            ctor = env->GetMethodID(str_cls, "<init>", "([BLjava/lang/String;)V");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                ctor = nullptr;
+            }
+        }
+        charset = env->NewStringUTF("UTF-8");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            charset = nullptr;
+        }
+    }
+
+    jstring build(JNIEnv* env, const std::string& utf8) const {
+        if (utf8.empty()) {
+            return env->NewStringUTF("");
+        }
+        if (str_cls == nullptr || ctor == nullptr || charset == nullptr) {
+            return env->NewStringUTF("");
+        }
+        const jsize len = static_cast<jsize>(utf8.size());
+        jbyteArray bytes = env->NewByteArray(len);
+        if (bytes == nullptr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return env->NewStringUTF("");
+        }
+        env->SetByteArrayRegion(bytes, 0, len, reinterpret_cast<const jbyte*>(utf8.data()));
+        jstring result = static_cast<jstring>(env->NewObject(str_cls, ctor, bytes, charset));
+        env->DeleteLocalRef(bytes);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return env->NewStringUTF("");
+        }
+        return result != nullptr ? result : env->NewStringUTF("");
+    }
+
+    void release(JNIEnv* env) {
+        if (charset != nullptr) {
+            env->DeleteLocalRef(charset);
+            charset = nullptr;
+        }
+        if (str_cls != nullptr) {
+            env->DeleteLocalRef(str_cls);
+            str_cls = nullptr;
+        }
+        ctor = nullptr;
+    }
+};
+
 static jstring new_java_string_utf8(JNIEnv* env, const std::string& utf8) {
-    if (utf8.empty()) {
-        return env->NewStringUTF("");
-    }
-    const jsize len = static_cast<jsize>(utf8.size());
-    jbyteArray bytes = env->NewByteArray(len);
-    if (bytes == nullptr) {
-        return env->NewStringUTF("");
-    }
-    env->SetByteArrayRegion(bytes, 0, len, reinterpret_cast<const jbyte*>(utf8.data()));
-    jclass str_cls = env->FindClass("java/lang/String");
-    jmethodID ctor = str_cls != nullptr
-        ? env->GetMethodID(str_cls, "<init>", "([BLjava/lang/String;)V")
-        : nullptr;
-    jstring charset = env->NewStringUTF("UTF-8");
-    jstring result = nullptr;
-    if (str_cls != nullptr && ctor != nullptr && charset != nullptr) {
-        result = static_cast<jstring>(env->NewObject(str_cls, ctor, bytes, charset));
-    }
-    if (charset != nullptr) env->DeleteLocalRef(charset);
-    if (str_cls != nullptr) env->DeleteLocalRef(str_cls);
-    env->DeleteLocalRef(bytes);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return env->NewStringUTF("");
-    }
-    return result != nullptr ? result : env->NewStringUTF("");
+    Utf8StringBuilder builder(env);
+    jstring result = builder.build(env, utf8);
+    builder.release(env);
+    return result;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -194,6 +231,10 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
         jclass cb_cls = env->GetObjectClass(callback);
         if (cb_cls != nullptr) {
             on_token_method = env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)Z");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                on_token_method = nullptr;
+            }
             env->DeleteLocalRef(cb_cls);
         }
     }
@@ -212,15 +253,23 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
     const int n_ctx = static_cast<int>(llama_n_ctx(g_ctx));
     const int n_gen_budget = std::clamp(static_cast<int>(maxTokens), 1, std::max(1, n_ctx - 8));
 
-    int32_t n_tok = -llama_tokenize(
+    if (prompt.size() > static_cast<size_t>(INT32_MAX)) {
+        return env->NewStringUTF("");
+    }
+    const int32_t prompt_len = static_cast<int32_t>(prompt.size());
+    const int32_t count_res = llama_tokenize(
         vocab,
         prompt.c_str(),
-        static_cast<int32_t>(prompt.size()),
+        prompt_len,
         nullptr,
         0,
         true,
         true
     );
+    if (count_res == INT32_MIN) {
+        return env->NewStringUTF("");
+    }
+    int32_t n_tok = count_res < 0 ? -count_res : count_res;
     if (n_tok <= 0) {
         n_tok = 1;
     }
@@ -228,7 +277,7 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
     const int32_t actual = llama_tokenize(
         vocab,
         prompt.c_str(),
-        static_cast<int32_t>(prompt.size()),
+        prompt_len,
         prompt_tokens.data(),
         n_tok,
         true,
@@ -263,6 +312,10 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
     const int n_batch_max = std::max(1, static_cast<int>(llama_n_batch(g_ctx)));
     size_t cursor = common_prefix;
     while (cursor < prompt_tokens.size()) {
+        if (g_cancel_requested.load(std::memory_order_acquire)) {
+            llama_batch_ext_free(batch);
+            return env->NewStringUTF("");
+        }
         llama_batch_ext_clear(batch);
         const size_t chunk_end = std::min(prompt_tokens.size(), cursor + static_cast<size_t>(n_batch_max));
         int32_t last_idx = -1;
@@ -292,8 +345,10 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
+    Utf8StringBuilder utf8_builder(env);
     std::string generated;
-    char piece_buf[256];
+    std::string piece;
+    piece.reserve(256);
     for (int step = 0; step < n_gen_budget; ++step) {
         if (g_cancel_requested.load(std::memory_order_acquire)) {
             break;
@@ -305,12 +360,22 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
         if (llama_vocab_is_eog(vocab, tok)) {
             break;
         }
-        const int32_t piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, false);
+        piece.resize(256);
+        int32_t piece_len = llama_token_to_piece(vocab, tok, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+        if (piece_len < 0 && piece_len != INT32_MIN) {
+            const size_t needed = static_cast<size_t>(-piece_len);
+            if (needed <= 65536U) {
+                piece.resize(needed);
+                piece_len = llama_token_to_piece(vocab, tok, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+            } else {
+                piece_len = 0;
+            }
+        }
         if (piece_len > 0) {
-            std::string piece(piece_buf, static_cast<size_t>(std::min<int32_t>(piece_len, sizeof(piece_buf))));
+            piece.resize(static_cast<size_t>(std::min<int32_t>(piece_len, static_cast<int32_t>(piece.size()))));
             generated.append(piece);
             if (callback != nullptr && on_token_method != nullptr) {
-                jstring jPiece = new_java_string_utf8(env, piece);
+                jstring jPiece = utf8_builder.build(env, piece);
                 jboolean keep_going = env->CallBooleanMethod(callback, on_token_method, jPiece);
                 env->DeleteLocalRef(jPiece);
                 if (env->ExceptionCheck()) {
@@ -336,7 +401,9 @@ Java_com_example_ui_silica_NativeStandaloneBridge_nativeGenerateStream(
 
     llama_sampler_free(smpl);
     llama_batch_ext_free(batch);
-    return new_java_string_utf8(env, generated);
+    jstring result = utf8_builder.build(env, generated);
+    utf8_builder.release(env);
+    return result;
 }
 
 extern "C" JNIEXPORT void JNICALL

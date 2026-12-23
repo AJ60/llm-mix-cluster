@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -89,14 +90,17 @@ class MasterConnectionCoordinator(
      * "connected + sharing" badge. No-op unless currently sharing.
      */
     fun markWorkerDegraded(reason: String) {
-        val current = _state.value
-        if (current is MasterConnectionState.Connected && current.sharing) {
-            _state.value = MasterConnectionState.Degraded(
-                session = current.session,
-                api = current.api,
-                candidate = current.candidate,
-                reason = reason,
-            )
+        _state.update { current ->
+            if (current is MasterConnectionState.Connected && current.sharing) {
+                MasterConnectionState.Degraded(
+                    session = current.session,
+                    api = current.api,
+                    candidate = current.candidate,
+                    reason = reason,
+                )
+            } else {
+                current
+            }
         }
     }
 
@@ -109,16 +113,21 @@ class MasterConnectionCoordinator(
      * [MasterConnectionState.Degraded].
      */
     fun markWorkerRestored() {
-        val current = _state.value
-        if (current is MasterConnectionState.Degraded) {
-            activeWorkerSession = current.session
-            _state.value = MasterConnectionState.Connected(
-                session = current.session,
-                api = current.api,
-                candidate = current.candidate,
-                sharing = true,
-            )
+        var restoredSession: MasterSession? = null
+        _state.update { current ->
+            if (current is MasterConnectionState.Degraded) {
+                restoredSession = current.session
+                MasterConnectionState.Connected(
+                    session = current.session,
+                    api = current.api,
+                    candidate = current.candidate,
+                    sharing = true,
+                )
+            } else {
+                current
+            }
         }
+        restoredSession?.let { activeWorkerSession = it }
     }
 
     /**
@@ -134,12 +143,19 @@ class MasterConnectionCoordinator(
      * worker that went offline.
      */
     fun markShareStartFailed(masterHostPort: String) {
-        val current = _state.value
-        if (current is MasterConnectionState.Connected && current.sharing &&
-            sameMaster(current.session.masterHostPort, masterHostPort)
-        ) {
+        var failed = false
+        _state.update { current ->
+            if (current is MasterConnectionState.Connected && current.sharing &&
+                sameMaster(current.session.masterHostPort, masterHostPort)
+            ) {
+                failed = true
+                current.copy(sharing = false)
+            } else {
+                current
+            }
+        }
+        if (failed) {
             activeWorkerSession = null
-            _state.value = current.copy(sharing = false)
         }
     }
 
@@ -431,7 +447,8 @@ class MasterConnectionCoordinator(
             }
             masterAddr = claim.endpoint?.takeIf { it.isNotBlank() } ?: masterAddr
             token = claim.apiToken?.trim()?.takeIf { it.isNotEmpty() } ?: token
-            secretOverride = claim.clusterSecret?.takeIf { MasterSessionStore.isUsableClusterSecret(it) }
+            secretOverride = (claim.hmacKey ?: claim.clusterSecret)
+                ?.takeIf { MasterSessionStore.isUsableClusterSecret(it) }
                 ?: secretOverride
             workerControlToken = claim.workerControlToken?.trim()?.takeIf { it.isNotEmpty() }
             claimed = true
@@ -481,7 +498,8 @@ class MasterConnectionCoordinator(
             apiToken = token,
             workerControlToken = workerControlToken,
         )
-        return finishConnected(candidate, api, shareRequested, readClusterSecret(), ticket, storedForToken)
+        val effectiveSecret = secretOverride ?: readClusterSecret()
+        return finishConnected(candidate, api, shareRequested, effectiveSecret, ticket, storedForToken)
     }
 
     private suspend fun finishConnected(
@@ -783,6 +801,7 @@ class MasterConnectionCoordinator(
                             httpStatus = result.httpStatus,
                             error = result.error,
                             workerControlToken = result.workerControlToken,
+                            hmacKey = result.hmacKey,
                         )
                     }
                 },

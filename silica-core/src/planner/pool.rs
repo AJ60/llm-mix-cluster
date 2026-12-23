@@ -99,10 +99,27 @@ pub(super) fn assess_pool<'a>(
         .context_length
         .max(4096)
         .min(card.context_length.max(4096));
+    let kv_v_quant = cfg
+        .kv_cache_quant_v
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && (cfg.flash_attn || s.eq_ignore_ascii_case("f16")))
+        .unwrap_or(&cfg.kv_cache_quant);
+    let profiled_kv_bpe = card
+        .profiled_kv_quant
+        .as_deref()
+        .map(crate::gguf::kv_bytes_per_elem)
+        .unwrap_or_else(|| crate::gguf::kv_bytes_per_elem(&cfg.kv_cache_quant))
+        .max(0.125);
+    let asym_kv_ratio = {
+        let kb = crate::gguf::kv_bytes_per_elem(&cfg.kv_cache_quant).max(0.125);
+        let vb = crate::gguf::kv_bytes_per_elem(kv_v_quant).max(0.125);
+        ((kb + vb) * 0.5) / profiled_kv_bpe
+    };
     let kv_per_context_mb = card
         .per_layer_profiles
         .iter()
-        .map(|l| l.kv_cache_mb)
+        .map(|l| l.kv_cache_mb * asym_kv_ratio)
         .sum::<f64>()
         / base_context as f64;
     let use_no_mmap = cfg.force_no_mmap.unwrap_or(false);
@@ -138,7 +155,7 @@ pub(super) fn assess_pool<'a>(
         .copied()
         .find(|&c| c <= requested_context && c <= max_context_by_memory.max(4096))
         .unwrap_or(4096);
-    let kv_scale = effective_context as f64 / base_context as f64;
+    let kv_scale = (effective_context as f64 / base_context as f64) * asym_kv_ratio;
     let profiles: Vec<LayerFootprint> = card
         .per_layer_profiles
         .iter()

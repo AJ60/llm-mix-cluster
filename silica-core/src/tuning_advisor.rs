@@ -65,7 +65,11 @@ pub fn calculate_adaptive_load_factor(
     base_concurrency: u32,
 ) -> AdaptiveLoadFactor {
     let base = base_concurrency.max(1);
-    let effective = if temp_c > 0.0 && temp_c.is_finite() {
+    let effective = if !temp_c.is_finite() {
+        // Non-finite telemetry (NaN/Inf) indicates a broken sensor reading; throttle
+        // conservatively rather than treating it as a cool 34C device.
+        HOT_THRESHOLD_C + 1.0
+    } else if temp_c > 0.0 {
         temp_c
     } else {
         34.0
@@ -139,7 +143,10 @@ fn as_f64(value: Option<&Value>) -> f64 {
 }
 
 fn as_u32(value: Option<&Value>, default: u32) -> u32 {
-    value.and_then(Value::as_u64).unwrap_or(default as u64) as u32
+    value
+        .and_then(Value::as_u64)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        .unwrap_or(default)
 }
 
 fn push_item(
@@ -297,7 +304,15 @@ pub fn analyze(
             .to_string();
         let is_android = plan_node.get("osType").and_then(Value::as_str) == Some("android");
         let input = nodes.iter().find(|n| n.node_id == node_id);
-        let temp_c = as_f64(plan_node.get("tempC")).max(input.map(|n| n.temp_c).unwrap_or(0.0));
+        let plan_temp = as_f64(plan_node.get("tempC"));
+        let input_temp = input.map(|n| n.temp_c).unwrap_or(0.0);
+        let temp_c = if !plan_temp.is_finite() {
+            plan_temp
+        } else if !input_temp.is_finite() {
+            input_temp
+        } else {
+            plan_temp.max(input_temp)
+        };
         let headroom = input.map(|n| n.thermal_headroom).unwrap_or(0.0);
         let raw_cores = as_u32(plan_node.get("physicalCores"), 4).max(2);
         let base = if is_android {
@@ -602,6 +617,7 @@ mod tests {
             expert_used_count: 0,
             context_length: 32768,
             profiled_context: 8192,
+            profiled_kv_quant: None,
             has_chat_template: true,
             has_native_mtp: false,
             vocab_size: 151936,

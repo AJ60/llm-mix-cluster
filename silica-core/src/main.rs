@@ -83,6 +83,17 @@ async fn static_asset_handler(request: Request) -> Response {
         .into_response()
 }
 
+async fn metrics_middleware(request: Request, next: axum::middleware::Next) -> Response {
+    let is_metrics = request.uri().path() == "/metrics";
+    let start = std::time::Instant::now();
+    let response = next.run(request).await;
+    if !is_metrics {
+        metrics::http_requests_total_inc();
+        metrics::http_request_duration_observe(start.elapsed().as_secs_f64());
+    }
+    response
+}
+
 #[tokio::main]
 async fn main() {
     // Structured JSON logging so logs are machine-parseable in production.
@@ -94,7 +105,9 @@ async fn main() {
         .init();
 
     // Prometheus metrics registry (exposed via /metrics).
-    metrics::init().expect("metrics init");
+    if let Err(err) = metrics::init() {
+        tracing::warn!("Metrics initialization skipped: {}", err);
+    }
 
     let args: Vec<String> = std::env::args().collect();
     let mut mode = "master".to_string();
@@ -274,24 +287,31 @@ async fn main() {
         .unwrap_or(false)
     {
         let connect_state = state.clone();
+        let secret = state.cluster_secret.clone();
         tokio::spawn(async move {
-            let tunnels = tokio::task::spawn_blocking(move || ensure_adb_connect_on_port(port))
-                .await
-                .unwrap_or_default();
+            let tunnels =
+                tokio::task::spawn_blocking(move || ensure_adb_connect_on_port(port, &secret))
+                    .await
+                    .unwrap_or_default();
             connect_state.caches.set_adb_tunnels(tunnels).await;
             invalidate_snapshot_cache(&connect_state).await;
         });
     }
 
     if let Some(persisted) = load_cluster_state() {
-        let (context, kvq) = inspect_context(&state).await;
+        let persisted_cfg = serde_json::from_value::<ModelLoadConfig>(persisted.tuning_config).ok();
+        let (context, kvq) = if let Some(ref cfg) = persisted_cfg {
+            (cfg.context_length, cfg.kv_cache_quant.clone())
+        } else {
+            inspect_context(&state).await
+        };
         if let Ok(card) = inspect_gguf_file(
             PathBuf::from(&persisted.active_model_path).as_path(),
             context,
             &kvq,
         ) {
             *state.models.active_card.write().await = Some(card);
-            if let Ok(config) = serde_json::from_value::<ModelLoadConfig>(persisted.tuning_config) {
+            if let Some(config) = persisted_cfg {
                 *state.models.load_config.write().await = config;
             }
         }
@@ -305,7 +325,18 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(health_handler))
-        .route("/metrics", get(|| async { metrics::get().gather() }))
+        .route(
+            "/metrics",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )],
+                    metrics::gather_text(),
+                )
+            }),
+        )
         .route("/api/version", get(version_handler))
         .route("/api/cache/stats", get(cache_stats_handler))
         .route("/api/cache/verify", post(cache_verify_handler))
@@ -421,6 +452,7 @@ async fn main() {
             state.clone(),
             auth_middleware,
         ))
+        .layer(axum::middleware::from_fn(metrics_middleware))
         .layer(axum::middleware::from_fn(security_headers_middleware));
 
     if std::env::var("SILICA_DISABLE_ADB_AUTO_CONNECT").as_deref() != Ok("1") {
@@ -484,8 +516,9 @@ async fn main() {
                                     .insert(tunnel.serial.clone(), std::time::Instant::now());
                                 let serial = tunnel.serial.clone();
                                 let control_port = tunnel.control_port;
+                                let secret = adb_state.cluster_secret.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    launch_adb_worker(&serial, control_port);
+                                    launch_adb_worker(&serial, control_port, &secret);
                                 })
                                 .await;
                             }
@@ -788,6 +821,7 @@ mod tests {
             expert_used_count: 0,
             context_length: 32768,
             profiled_context: 8192,
+            profiled_kv_quant: None,
             has_chat_template: true,
             has_native_mtp: false,
             vocab_size: 151936,

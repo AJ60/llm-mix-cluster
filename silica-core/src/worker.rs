@@ -122,6 +122,14 @@ impl WorkerReplicaProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    async fn terminate_async(mut self) {
+        let _ = self.child.kill();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = self.child.wait();
+        })
+        .await;
+    }
 }
 
 impl Drop for WorkerReplicaProcess {
@@ -162,13 +170,19 @@ struct WorkerControlState {
     default_replica_port: u16,
     big_cores: u32,
     gpu_count: usize,
+    has_discrete_gpu: bool,
+    vram_total_mb: f64,
     rpc_probe_addr: String,
     safe_cap_mb: Arc<RwLock<f64>>,
     native_rpc_ready: Arc<AtomicBool>,
     load_state: Arc<RwLock<WorkerLoadState>>,
     replica_child: Arc<tokio::sync::Mutex<Option<WorkerReplicaProcess>>>,
+    replica_op_lock: Arc<tokio::sync::Mutex<()>>,
     job_guard: ChildJobGuard,
     http_client: reqwest::Client,
+    /// Normalized `(scheme, lowercase host, port)` of the configured Master so outbound
+    /// `api_token` is never attached to a third-party `blobUrl` origin.
+    master_origin: Option<(String, String, u16)>,
     /// Master admin token used for outbound master calls (blob downloads, etc.).
     api_token: Option<String>,
     /// Per-device token expected from the master on the `+2000` control listener.
@@ -192,12 +206,16 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-fn parse_master_addr(raw: &str) -> (String, u16) {
-    let without_scheme = raw
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| raw.trim().strip_prefix("https://"))
-        .unwrap_or_else(|| raw.trim());
+fn parse_master_url(raw: &str) -> (&'static str, String, u16) {
+    let trimmed = raw.trim();
+    let (scheme, without_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        ("http", trimmed)
+    };
+    let default_port = if scheme == "https" { 443 } else { 3000 };
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
     if let Some(rest) = authority.strip_prefix('[') {
         if let Some((ip, tail)) = rest.split_once(']') {
@@ -205,17 +223,17 @@ fn parse_master_addr(raw: &str) -> (String, u16) {
                 .strip_prefix(':')
                 .and_then(|p| p.parse::<u16>().ok())
                 .filter(|&p| p > 0)
-                .unwrap_or(3000);
+                .unwrap_or(default_port);
             let host = if ip.trim().is_empty() {
                 "127.0.0.1"
             } else {
                 ip.trim()
             };
-            return (host.to_string(), port);
+            return (scheme, host.to_string(), port);
         }
     }
     if authority.matches(':').count() > 1 {
-        return (authority.to_string(), 3000);
+        return (scheme, authority.to_string(), default_port);
     }
     let mut parts = authority.splitn(2, ':');
     let ip = parts
@@ -228,8 +246,14 @@ fn parse_master_addr(raw: &str) -> (String, u16) {
         .next()
         .and_then(|p| p.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
-        .unwrap_or(3000);
-    (ip, port)
+        .unwrap_or(default_port);
+    (scheme, ip, port)
+}
+
+#[cfg(test)]
+fn parse_master_addr(raw: &str) -> (String, u16) {
+    let (_, host, port) = parse_master_url(raw);
+    (host, port)
 }
 
 fn normalize_rpc_probe_addr(bind_host: &str, rpc_port: u16) -> String {
@@ -346,6 +370,15 @@ fn apply_prepare(
     req: &WorkerControlRequest,
     safe_cap_mb: f64,
 ) -> Result<(), (String, String)> {
+    if state.assignment_epoch > 0 && req.assignment_epoch < state.assignment_epoch {
+        return Err((
+            "STALE_EPOCH".to_string(),
+            format!(
+                "Refusing stale prepare epoch {} (current {})",
+                req.assignment_epoch, state.assignment_epoch
+            ),
+        ));
+    }
     if !state.model_fingerprint.is_empty() && state.model_fingerprint != req.model_fingerprint {
         // Switching models must release prior shard ownership before preparing new shards.
         state.resident_shard_mb = 0.0;
@@ -396,6 +429,15 @@ fn apply_load(
     native_ready: bool,
     safe_cap_mb: f64,
 ) -> Result<(), (String, String)> {
+    if state.assignment_epoch > 0 && req.assignment_epoch < state.assignment_epoch {
+        return Err((
+            "STALE_EPOCH".to_string(),
+            format!(
+                "Refusing stale load epoch {} (current {})",
+                req.assignment_epoch, state.assignment_epoch
+            ),
+        ));
+    }
     if !native_ready {
         state.phase = WorkerLoadPhase::Failed;
         state.native_rpc_ready = false;
@@ -710,8 +752,10 @@ async fn worker_verify_handler(
     };
     let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
     let probe_addr = state.rpc_probe_addr.clone();
+    let model_fp_for_check = model_fp.clone();
     let check_result = tokio::task::spawn_blocking(move || {
-        let compute_res = run_micro_tensor_matmul_check(assigned_layers.max(1), epoch, &model_fp);
+        let compute_res =
+            run_micro_tensor_matmul_check(assigned_layers.max(1), epoch, &model_fp_for_check);
         let rpc_reachable = if native_ready {
             probe_local_rpc_socket(&probe_addr)
         } else {
@@ -725,11 +769,38 @@ async fn worker_verify_handler(
         Err(e) => (false, Err(format!("Verify task panicked: {}", e))),
     };
 
+    let fresh_native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
     let mut ls = state.load_state.write().await;
+    if ls.assignment_epoch != epoch || ls.model_fingerprint != model_fp {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "status": "failed",
+                "errorCode": "STALE_EPOCH",
+                "error": "Worker assignment changed while verification was in flight",
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        );
+    }
+    if ls.phase != WorkerLoadPhase::Verifying && ls.phase != WorkerLoadPhase::Ready {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "status": "failed",
+                "errorCode": "STATE_CHANGED",
+                "error": format!("Worker phase changed to {:?} during verification", ls.phase),
+                "nodeId": state.node_id,
+                "loadState": *ls
+            })),
+        );
+    }
     match apply_verify(
         &mut ls,
         req_opt.as_ref(),
-        native_ready,
+        fresh_native_ready,
         rpc_reachable,
         compute_res,
     ) {
@@ -798,6 +869,106 @@ fn replica_cache_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(base)
 }
 
+fn is_blocked_blob_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_blocked_blob_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let nat64_blocked = is_nat64
+                && is_blocked_blob_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                    ((segs[6] as u32) << 16) | (segs[7] as u32),
+                )));
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || is_aws_imds_v6
+                || nat64_blocked
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+fn validate_blob_url(
+    raw_url: &str,
+    master_origin: Option<&(String, String, u16)>,
+) -> Result<(reqwest::Url, bool), (StatusCode, &'static str, String)> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOB_URL",
+            format!("Invalid blobUrl: {}", e),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOB_URL",
+            "blobUrl must use http:// or https://".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOB_URL",
+            "blobUrl must not embed credentials".to_string(),
+        ));
+    }
+    let host_raw = parsed.host_str().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOB_URL",
+            "blobUrl is missing host".to_string(),
+        )
+    })?;
+    let host = host_raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if host == "169.254.169.254" || host == "169.254.170.2" || host == "metadata.google.internal" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "INVALID_BLOB_URL",
+            "Refusing link-local metadata endpoint in blobUrl".to_string(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_blocked_blob_ip(ip) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "INVALID_BLOB_URL",
+                "Refusing link-local, metadata, or reserved IP in blobUrl".to_string(),
+            ));
+        }
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let matches_master = master_origin.is_some_and(|(m_scheme, m_host, m_port)| {
+        parsed.scheme().eq_ignore_ascii_case(m_scheme)
+            && host
+                == *m_host
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .to_ascii_lowercase()
+            && port == *m_port
+    });
+    Ok((parsed, matches_master))
+}
+
 async fn resolve_replica_model_file(
     state: &WorkerControlState,
     req: &WorkerReplicaLoadRequest,
@@ -814,18 +985,41 @@ async fn resolve_replica_model_file(
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir));
         if !has_parent_dir && local_path.is_file() {
-            if let Some(ref want_sha) = expected_sha {
-                let p_clone = local_path.clone();
-                if let Ok(Ok(got)) =
-                    tokio::task::spawn_blocking(move || crate::protocol::sha256_file_hex(&p_clone))
-                        .await
-                {
-                    if got.eq_ignore_ascii_case(want_sha) {
-                        return Ok(local_path);
+            let allowed = match std::env::var("SILICA_MODEL_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(root_str) => match (
+                    std::fs::canonicalize(&root_str),
+                    std::fs::canonicalize(&local_path),
+                ) {
+                    (Ok(root_canon), Ok(path_canon)) => path_canon.starts_with(&root_canon),
+                    _ => false,
+                },
+                None => true,
+            };
+            if allowed {
+                let canon_path = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+                if let Some(ref want_sha) = expected_sha {
+                    let p_clone = canon_path.clone();
+                    if let Ok(Ok(got)) = tokio::task::spawn_blocking(move || {
+                        crate::protocol::sha256_file_hex(&p_clone)
+                    })
+                    .await
+                    {
+                        if got.eq_ignore_ascii_case(want_sha) {
+                            return Ok(canon_path);
+                        }
                     }
+                } else {
+                    return Ok(canon_path);
                 }
             } else {
-                return Ok(local_path);
+                tracing::warn!(
+                    path = %local_path.display(),
+                    "Rejecting localModelPath outside SILICA_MODEL_DIR"
+                );
             }
         }
     }
@@ -861,12 +1055,13 @@ async fn resolve_replica_model_file(
             "Neither localModelPath nor blobUrl is available".to_string(),
         ));
     };
-    if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "INVALID_BLOB_URL",
-            "blobUrl must use http:// or https://".to_string(),
-        ));
+    let (parsed_url, matches_master) = validate_blob_url(raw_url, state.master_origin.as_ref())?;
+    let attach_token = state.api_token.as_deref().filter(|_| matches_master);
+    if state.api_token.is_some() && !matches_master {
+        tracing::warn!(
+            url = %parsed_url,
+            "Refusing to attach master api_token to non-master blobUrl origin"
+        );
     }
 
     tokio::fs::create_dir_all(&cache_dir).await.map_err(|e| {
@@ -877,16 +1072,16 @@ async fn resolve_replica_model_file(
         )
     })?;
     let part_path = cache_dir.join(format!("{}.gguf.part", safe_fp));
-    let existing_len = tokio::fs::metadata(&part_path)
+    let mut existing_len = tokio::fs::metadata(&part_path)
         .await
         .map(|m| m.len())
         .unwrap_or(0);
 
-    let mut request = state.http_client.get(raw_url);
+    let mut request = state.http_client.get(parsed_url.clone());
     if existing_len > 0 {
         request = request.header(header::RANGE, format!("bytes={}-", existing_len));
     }
-    if let Some(ref token) = state.api_token {
+    if let Some(token) = attach_token {
         request = request.bearer_auth(token);
     }
 
@@ -898,10 +1093,21 @@ async fn resolve_replica_model_file(
         )
     })?;
     let status = resp.status();
-    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+    let expected_prefix = format!("bytes {}-", existing_len);
+    let range_header_ok = status == reqwest::StatusCode::PARTIAL_CONTENT
+        && existing_len > 0
+        && resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|cr| cr.trim().starts_with(&expected_prefix));
+    let must_restart = status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        || (status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 && !range_header_ok);
+    if must_restart {
         let _ = tokio::fs::remove_file(&part_path).await;
-        let mut retry_req = state.http_client.get(raw_url);
-        if let Some(ref token) = state.api_token {
+        existing_len = 0;
+        let mut retry_req = state.http_client.get(parsed_url);
+        if let Some(token) = attach_token {
             retry_req = retry_req.bearer_auth(token);
         }
         resp = retry_req.send().await.map_err(|e| {
@@ -921,8 +1127,15 @@ async fn resolve_replica_model_file(
         ));
     }
 
+    let append_mode = final_status == reqwest::StatusCode::PARTIAL_CONTENT
+        && existing_len > 0
+        && resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|cr| cr.trim().starts_with(&format!("bytes {}-", existing_len)));
     use tokio::io::AsyncWriteExt;
-    let mut file = if final_status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+    let mut file = if append_mode {
         tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1012,12 +1225,15 @@ async fn resolve_replica_model_file(
     Ok(final_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_replica_server_args(
     model_path: &std::path::Path,
     bind_host: &str,
     port: u16,
     big_cores: u32,
     gpu_count: usize,
+    has_discrete_gpu: bool,
+    vram_total_mb: f64,
     req: &WorkerReplicaLoadRequest,
 ) -> Vec<String> {
     let threads = req.threads.unwrap_or_else(|| big_cores.clamp(1, 16));
@@ -1036,7 +1252,14 @@ fn build_replica_server_args(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(kv_k);
-    let ngl = if gpu_count > 0 { 99 } else { 0 };
+    // Only emit `-ngl 99` when a discrete GPU with >= 6 GB VRAM is present;
+    // tiny or shared-RAM iGPUs fall back to CPU offload (`-ngl 0`) rather than OOMing.
+    let ngl = if gpu_count > 0 && has_discrete_gpu && vram_total_mb >= 6144.0 {
+        99
+    } else {
+        0
+    };
+    let clean_host = bind_host.trim().trim_matches(|c| c == '[' || c == ']');
     let fa_val = if req.flash_attn.unwrap_or(true) {
         "on"
     } else {
@@ -1046,7 +1269,7 @@ fn build_replica_server_args(
         "-m".to_string(),
         model_path.to_string_lossy().into_owned(),
         "--host".to_string(),
-        bind_host.to_string(),
+        clean_host.to_string(),
         "--port".to_string(),
         port.to_string(),
         "-c".to_string(),
@@ -1080,6 +1303,7 @@ async fn worker_replica_load_handler(
     State(state): State<WorkerControlState>,
     Json(req): Json<WorkerReplicaLoadRequest>,
 ) -> impl IntoResponse {
+    let _op_guard = state.replica_op_lock.lock().await;
     let safe_fp = req.model_fingerprint.trim();
     if safe_fp.is_empty() {
         return (
@@ -1093,28 +1317,35 @@ async fn worker_replica_load_handler(
     }
 
     {
-        let mut guard = state.replica_child.lock().await;
-        if let Some(ref mut existing) = *guard {
-            let alive = matches!(existing.child.try_wait(), Ok(None));
-            if alive && existing.model_fingerprint == safe_fp {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "reused": true,
-                        "nodeId": state.node_id,
-                        "modelFingerprint": existing.model_fingerprint,
-                        "modelPath": existing.model_path.to_string_lossy(),
-                        "port": existing.port,
-                        "url": existing.url,
-                    })),
-                );
+        let guard = state.replica_child.lock().await;
+        if let Some(ref existing) = *guard {
+            let alive = existing.model_fingerprint.eq(safe_fp);
+            if alive {
+                drop(guard);
+                let mut guard = state.replica_child.lock().await;
+                if let Some(ref mut existing) = *guard {
+                    if matches!(existing.child.try_wait(), Ok(None))
+                        && existing.model_fingerprint == safe_fp
+                    {
+                        return (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "reused": true,
+                                "nodeId": state.node_id,
+                                "modelFingerprint": existing.model_fingerprint,
+                                "modelPath": existing.model_path.to_string_lossy(),
+                                "port": existing.port,
+                                "url": existing.url,
+                            })),
+                        );
+                    }
+                }
             }
-            existing.terminate();
-            *guard = None;
         }
     }
 
+    // Download & checksum-verify replacement BEFORE terminating the live replica.
     let model_path = match resolve_replica_model_file(&state, &req).await {
         Ok(path) => path,
         Err((status, code, err)) => {
@@ -1141,8 +1372,36 @@ async fn worker_replica_load_handler(
         replica_port,
         state.big_cores,
         state.gpu_count,
+        state.has_discrete_gpu,
+        state.vram_total_mb,
         &req,
     );
+    let binary_for_check = binary.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        crate::engine::verify_llama_server_version(&binary_for_check)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Binary verification task failed: {}", e)));
+    if let Err(err) =
+        verify_res.and_then(|()| crate::planner::validate_stock_llama_cpp_flags(&args))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "errorCode": "REPLICA_VALIDATION_FAILED",
+                "error": err,
+                "nodeId": state.node_id
+            })),
+        );
+    }
+
+    // Now that the replacement model and launch configuration are validated, stop any old replica
+    // so the port is free before spawning the new llama-server process.
+    let prev_replica = state.replica_child.lock().await.take();
+    if let Some(existing) = prev_replica {
+        existing.terminate_async().await;
+    }
 
     let mut cmd = Command::new(&binary);
     cmd.args(&args)
@@ -1232,7 +1491,10 @@ async fn worker_replica_load_handler(
 
     if !ready {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = child.wait();
+        })
+        .await;
         let msg = exited_early.unwrap_or_else(|| {
             format!(
                 "Replica server timed out on {} after {}s",
@@ -1287,14 +1549,12 @@ async fn worker_replica_load_handler(
 async fn worker_replica_unload_handler(
     State(state): State<WorkerControlState>,
 ) -> impl IntoResponse {
-    let mut guard = state.replica_child.lock().await;
-    let unloaded = if let Some(mut existing) = guard.take() {
-        existing.terminate();
-        true
-    } else {
-        false
-    };
-    drop(guard);
+    let _op_guard = state.replica_op_lock.lock().await;
+    let prev = state.replica_child.lock().await.take();
+    let unloaded = prev.is_some();
+    if let Some(existing) = prev {
+        existing.terminate_async().await;
+    }
     if unloaded {
         let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
         let mut ls = state.load_state.write().await;
@@ -1311,15 +1571,14 @@ async fn worker_unload_handler(
     State(state): State<WorkerControlState>,
     payload: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
+    let _op_guard = state.replica_op_lock.lock().await;
     let reason = payload
         .as_ref()
         .and_then(|Json(v)| v.get("reason"))
         .and_then(|v| v.as_str());
-    {
-        let mut guard = state.replica_child.lock().await;
-        if let Some(mut existing) = guard.take() {
-            existing.terminate();
-        }
+    let prev = state.replica_child.lock().await.take();
+    if let Some(existing) = prev {
+        existing.terminate_async().await;
     }
     let native_ready = state.native_rpc_ready.load(Ordering::Relaxed);
     let mut ls = state.load_state.write().await;
@@ -1449,7 +1708,15 @@ fn spawn_rpc(
 }
 
 pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
-    let hw = probe_real_host_hardware();
+    if opts.rpc_port == 0 || opts.rpc_port > 63535 {
+        return Err(format!(
+            "Invalid worker rpc_port {} (must be 1..=63535 so +1000/+1500/+2000 port offsets never collide)",
+            opts.rpc_port
+        ));
+    }
+    let hw = tokio::task::spawn_blocking(probe_real_host_hardware)
+        .await
+        .map_err(|e| format!("Hardware probe task failed: {}", e))?;
     crate::hardware::schedule_disk_read_probe(&replica_cache_dir());
     // Single NodeOs-branched RAM policy: the same one the planner and the Kotlin
     // `SILICA_SAFE_CAP_MB` spawn gate use.
@@ -1457,7 +1724,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
     tracing::warn!(
         "clusterd worker mode is experimental/deprecated for strict v11 masters: stock rpc-server does not serve the 32-byte v11 HMAC handshake on opts.rpc_port, so registration probes will fail unless fronted by a v11 listener."
     );
-    let id_file = std::env::temp_dir().join("silica-rust-worker-id.txt");
+    let id_file = std::env::temp_dir().join(format!("silica-rust-worker-id-{}.txt", opts.rpc_port));
     let suffix = match std::fs::read_to_string(&id_file) {
         Ok(existing) if existing.trim().len() >= 8 => existing.trim().to_string(),
         _ => {
@@ -1485,11 +1752,13 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         suffix
     );
 
-    let (master_ip, master_port) = if let Some(ref override_addr) = opts.master_override {
-        parse_master_addr(override_addr)
+    let (master_scheme, master_ip, master_port) = if let Some(ref override_addr) =
+        opts.master_override
+    {
+        parse_master_url(override_addr)
     } else if let Some((ip, port, _secret)) = discover_master_udp(1200) {
         tracing::info!("Discovered Silica Master at {}:{} via UDP :50050", ip, port);
-        (ip, port)
+        ("http", ip, port)
     } else {
         return Err(
             "No Silica Master found via UDP :50050. Pass --master <ip:port> or run `clusterd --auto`."
@@ -1588,7 +1857,19 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
-    let master_base = format!("http://{}", format_host_port(&master_ip, master_port));
+    let master_base = format!(
+        "{}://{}",
+        master_scheme,
+        format_host_port(&master_ip, master_port)
+    );
+    let master_origin = Some((
+        master_scheme.to_string(),
+        master_ip
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase(),
+        master_port,
+    ));
     let advertise_ip =
         if opts.bind_host == "0.0.0.0" || opts.bind_host == "::" || opts.bind_host == "[::]" {
             local_ip_for_master(&master_ip)
@@ -1603,18 +1884,22 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|&p| p > 0)
-        .unwrap_or_else(|| opts.rpc_port.saturating_add(2000));
+        .unwrap_or_else(|| opts.rpc_port + 2000);
     let default_replica_port = std::env::var("SILICA_WORKER_REPLICA_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|&p| p > 0)
-        .unwrap_or_else(|| opts.rpc_port.saturating_add(1500));
+        .unwrap_or_else(|| opts.rpc_port + 1500);
     let replica_child = Arc::new(tokio::sync::Mutex::new(None));
+    let replica_op_lock = Arc::new(tokio::sync::Mutex::new(()));
     let replica_client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let has_discrete_gpu = hw.local_gpus.iter().any(|g| g.is_discrete);
     let safe_cap_state = Arc::new(RwLock::new(safe_cap_mb as f64));
     let native_rpc_state = Arc::new(AtomicBool::new(rpc_child.is_some()));
     let load_state = Arc::new(RwLock::new(WorkerLoadState {
@@ -1631,13 +1916,17 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         default_replica_port,
         big_cores: hw.big_cores,
         gpu_count: hw.local_gpus.len(),
+        has_discrete_gpu,
+        vram_total_mb: hw.vram_total_mb,
         rpc_probe_addr: normalize_rpc_probe_addr(&opts.bind_host, opts.rpc_port),
         safe_cap_mb: safe_cap_state.clone(),
         native_rpc_ready: native_rpc_state.clone(),
         load_state: load_state.clone(),
         replica_child: replica_child.clone(),
+        replica_op_lock,
         job_guard: job_guard.clone(),
         http_client: replica_client,
+        master_origin,
         api_token: api_token.clone(),
         control_token,
     };
@@ -1688,8 +1977,11 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     .json(&serde_json::json!({ "id": node_id }));
                 if let Some(ref token) = api_token { req = req.bearer_auth(token); }
                 let _ = req.send().await;
-                if let Some(mut rep) = replica_child.lock().await.take() { rep.terminate(); }
-                if let Some(mut c) = rpc_child.take() { let _ = c.kill(); let _ = c.wait(); }
+                if let Some(rep) = replica_child.lock().await.take() { rep.terminate_async().await; }
+                if let Some(mut c) = rpc_child.take() {
+                    let _ = c.kill();
+                    let _ = tokio::task::spawn_blocking(move || { let _ = c.wait(); }).await;
+                }
                 break;
             }
             _ = tokio::signal::ctrl_c() => {
@@ -1699,46 +1991,29 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                     .json(&serde_json::json!({ "id": node_id }));
                 if let Some(ref token) = api_token { req = req.bearer_auth(token); }
                 let _ = req.send().await;
-                if let Some(mut rep) = replica_child.lock().await.take() { rep.terminate(); }
+                if let Some(rep) = replica_child.lock().await.take() { rep.terminate_async().await; }
                 if let Some(mut c) = rpc_child.take() {
                     let _ = c.kill();
-                    let _ = c.wait();
+                    let _ = tokio::task::spawn_blocking(move || { let _ = c.wait(); }).await;
                 }
                 break;
             }
             _ = interval.tick() => {
-                let snap = probe_real_host_hardware();
+                let Ok(snap) = tokio::task::spawn_blocking(probe_real_host_hardware).await else {
+                    continue;
+                };
                 if last_calibrated.elapsed() >= Duration::from_secs(300) {
-                    let (tflops, score) =
-                        crate::hardware::calibrate_cpu_compute_tflops(snap.big_cores);
-                    measured_tflops = tflops;
-                    calibration_score = score;
-                    last_calibrated = std::time::Instant::now();
-                }
-                let thermal_peak = snap.cpu_temp_c.max(snap.gpu_temp_c);
-                // Thermal guard: pause rpc-server child if >= 85°C
-                if thermal_peak >= 85.0 && rpc_child.is_some() {
-                    tracing::warn!("Thermal guard ({:.1}°C) pausing rpc-server worker", thermal_peak);
-                    if let Some(mut c) = rpc_child.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                    let cores = snap.big_cores;
+                    if let Ok((tflops, score)) = tokio::task::spawn_blocking(move || {
+                        crate::hardware::calibrate_cpu_compute_tflops(cores)
+                    })
+                    .await
+                    {
+                        measured_tflops = tflops;
+                        calibration_score = score;
+                        last_calibrated = std::time::Instant::now();
                     }
-                    paused = true;
-                    native_rpc_state.store(false, Ordering::Relaxed);
-                    let mut ls = load_state.write().await;
-                    apply_unload(&mut ls, false, Some("thermal_guard_paused"));
-                } else if paused && thermal_peak < 78.0 {
-                    tracing::info!("Thermal guard cleared ({:.1}°C) — respawning rpc-server worker", thermal_peak);
-                    rpc_child = spawn_rpc(&opts, snap.big_cores, safe_cap_mb, &job_guard);
-                    paused = rpc_child.is_none();
-                    native_rpc_state.store(rpc_child.is_some(), Ordering::Relaxed);
                 }
-
-                let live_child = rpc_child
-                    .as_mut()
-                    .map(|c| matches!(c.try_wait(), Ok(None)))
-                    .unwrap_or(false);
-                native_rpc_state.store(live_child, Ordering::Relaxed);
                 let raw_fresh = safe_ram_cap_mb_for_os(
                     worker_os,
                     snap.total_ram_mb,
@@ -1750,6 +2025,48 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
                 } else {
                     raw_fresh.max(256.0)
                 };
+                let thermal_peak = snap.cpu_temp_c.max(snap.gpu_temp_c);
+                // Thermal guard: pause rpc-server child if >= 85°C
+                if thermal_peak >= 85.0 && rpc_child.is_some() {
+                    tracing::warn!("Thermal guard ({:.1}°C) pausing rpc-server worker", thermal_peak);
+                    if let Some(mut c) = rpc_child.take() {
+                        let _ = c.kill();
+                        let _ = tokio::task::spawn_blocking(move || { let _ = c.wait(); }).await;
+                    }
+                    paused = true;
+                    native_rpc_state.store(false, Ordering::Relaxed);
+                    let mut ls = load_state.write().await;
+                    apply_unload(&mut ls, false, Some("thermal_guard_paused"));
+                } else if paused && thermal_peak < 78.0 {
+                    tracing::info!("Thermal guard cleared ({:.1}°C) — respawning rpc-server worker", thermal_peak);
+                    rpc_child = spawn_rpc(&opts, snap.big_cores, fresh_cap as u64, &job_guard);
+                    paused = rpc_child.is_none();
+                    native_rpc_state.store(rpc_child.is_some(), Ordering::Relaxed);
+                }
+
+                let live_child = rpc_child
+                    .as_mut()
+                    .map(|c| matches!(c.try_wait(), Ok(None)))
+                    .unwrap_or(false);
+                if !live_child && rpc_child.is_some() && !paused {
+                    tracing::warn!("rpc-server child exited unexpectedly; marking worker loadState failed");
+                    if let Some(mut exited) = rpc_child.take() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = exited.wait();
+                        })
+                        .await;
+                    }
+                    let mut ls = load_state.write().await;
+                    ls.phase = WorkerLoadPhase::Failed;
+                    ls.native_rpc_ready = false;
+                    ls.resident_layers_verified = false;
+                    ls.resident_shard_mb = 0.0;
+                    ls.verification_status = Some("failed".to_string());
+                    ls.error_code = Some("RPC_PROCESS_EXITED".to_string());
+                    ls.error_detail = Some("rpc-server exited unexpectedly".to_string());
+                    ls.updated_at_ms = now_ms();
+                }
+                native_rpc_state.store(live_child, Ordering::Relaxed);
                 *safe_cap_state.write().await = fresh_cap;
                 let current_load_state = load_state.read().await.clone();
 
@@ -2075,13 +2392,17 @@ mod tests {
             default_replica_port: 51552,
             big_cores: 4,
             gpu_count: 1,
+            has_discrete_gpu: true,
+            vram_total_mb: 8192.0,
             rpc_probe_addr: "127.0.0.1:50052".to_string(),
             safe_cap_mb: Arc::new(RwLock::new(4096.0)),
             native_rpc_ready: Arc::new(AtomicBool::new(true)),
             load_state: Arc::new(RwLock::new(WorkerLoadState::default())),
             replica_child: Arc::new(tokio::sync::Mutex::new(None)),
+            replica_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             job_guard: ChildJobGuard::default(),
             http_client: reqwest::Client::new(),
+            master_origin: Some(("http".to_string(), "127.0.0.1".to_string(), port)),
             api_token: None,
             control_token: None,
         };

@@ -10,6 +10,8 @@ import { evaluateMemoryPressure, readMemorySignal } from '../domain/memoryPressu
 import { probeWebGpu, webGpuHonestyBadge } from '../domain/webGpuProbe';
 import { labelUnavailable } from '../domain/deterministicReplay';
 
+// Legacy v9/v10 challenge retained strictly for backwards-compatible helper vectors;
+// live `clusterd` negotiation uses v11 (RFC 2104 HMAC-SHA256).
 const HANDSHAKE_CHALLENGE = new TextEncoder().encode('GGUF_PROBE_V9');
 const MASK_64 = (1n << 64n) - 1n;
 
@@ -71,7 +73,7 @@ export function computeClusterAuthTokenHex(secret: string): string {
 
 export function parseQrPairingPayload(raw: string): {
   masterAddr: string;
-  secret: string;
+  pairingCode: string;
   isUsb: boolean;
 } | null {
   const trimmed = raw.trim();
@@ -81,24 +83,24 @@ export function parseQrPairingPayload(raw: string): {
     const qIdx = trimmed.indexOf('?');
     const query = qIdx >= 0 ? trimmed.slice(qIdx + 1) : '';
     let master = '127.0.0.1:3000';
-    let secret = 'clusterd-default-hmac-key';
+    let pairingCode = '';
     for (const part of query.split('&')) {
       const eq = part.indexOf('=');
       if (eq < 0) continue;
       const key = part.slice(0, eq).toLowerCase();
       const val = part.slice(eq + 1);
       if (key === 'master' || key === 'host') master = val;
-      if (key === 'secret' || key === 'token') secret = val;
+      if (key === 'code') pairingCode = val;
     }
     const isUsb = master.startsWith('127.0.0.1') || master.startsWith('localhost');
-    return { masterAddr: master, secret, isUsb };
+    return { masterAddr: master, pairingCode, isUsb };
   }
 
-  const hostPort = trimmed.includes(':') ? trimmed : `${trimmed}:8080`;
+  const hostPort = trimmed.includes(':') ? trimmed : `${trimmed}:3000`;
   const isUsb = hostPort.startsWith('127.0.0.1') || hostPort.startsWith('localhost');
   return {
     masterAddr: hostPort,
-    secret: 'clusterd-default-hmac-key',
+    pairingCode: '',
     isUsb,
   };
 }
@@ -147,14 +149,14 @@ export const ClusterQrCodec = {
 
   encodeUriTo21x21Matrix(uri: string): boolean[][] {
     const parsed = parseQrPairingPayload(uri);
-    const masterAddr = parsed?.masterAddr ?? '127.0.0.1:8080';
-    const secret = parsed?.secret ?? 'clusterd-default-secret';
+    const masterAddr = parsed?.masterAddr ?? '127.0.0.1:3000';
+    const pairingCode = parsed?.pairingCode ?? '';
 
     const colonIdx = masterAddr.indexOf(':');
     const hostPart = colonIdx >= 0 ? masterAddr.slice(0, colonIdx) : masterAddr;
-    const masterPort = colonIdx >= 0 ? parseInt(masterAddr.slice(colonIdx + 1), 10) || 8080 : 8080;
+    const masterPort = colonIdx >= 0 ? parseInt(masterAddr.slice(colonIdx + 1), 10) || 3000 : 3000;
     const rpcMatch = uri.match(/rpc=(\d+)/);
-    const rpcPort = rpcMatch ? parseInt(rpcMatch[1], 10) || 50052 : 50052;
+    const rpcPort = rpcMatch ? parseInt(rpcMatch[1], 10) || 50055 : 50055;
 
     const octets = hostPart
       .split('.')
@@ -173,11 +175,12 @@ export const ClusterQrCodec = {
     packet[7] = (rpcPort >>> 8) & 0xff;
     packet[8] = rpcPort & 0xff;
 
-    const secretBytes = new TextEncoder().encode(secret);
-    const secretLen = Math.min(17, secretBytes.length);
-    packet[9] = secretLen;
-    for (let i = 0; i < secretLen; i++) {
-      packet[10 + i] = secretBytes[i];
+    // Code-only pairing invariant: never embed reusable secrets or bearer tokens in QR payloads.
+    const codeBytes = new TextEncoder().encode(pairingCode);
+    const codeLen = Math.min(17, codeBytes.length);
+    packet[9] = codeLen;
+    for (let i = 0; i < codeLen; i++) {
+      packet[10 + i] = codeBytes[i];
     }
     packet[27] = this.computeCrc8(packet, 27);
 
@@ -248,14 +251,14 @@ export const ClusterQrCodec = {
 
     const masterPort = (packet[5] << 8) | packet[6];
     const rpcPort = (packet[7] << 8) | packet[8];
-    const secretLen = Math.min(17, packet[9]);
-    const secret =
-      secretLen > 0
-        ? new TextDecoder().decode(packet.subarray(10, 10 + secretLen))
-        : 'clusterd-default-secret';
+    const codeLen = Math.min(17, packet[9]);
+    const code =
+      codeLen > 0
+        ? new TextDecoder().decode(packet.subarray(10, 10 + codeLen))
+        : '';
 
     const baseUri = `clusterd://pair?master=${packet[1]}.${packet[2]}.${packet[3]}.${packet[4]}:${masterPort}&rpc=${rpcPort}`;
-    return secretLen > 0 ? `${baseUri}&secret=${secret}` : baseUri;
+    return codeLen > 0 ? `${baseUri}&code=${encodeURIComponent(code)}` : baseUri;
   },
 };
 
@@ -445,12 +448,11 @@ export async function probeMasterEndpointReachable(masterAddr: string): Promise<
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 750);
   try {
-    await fetch(`http://${cleaned}/health`, {
+    const res = await fetch(`http://${cleaned}/health`, {
       method: 'GET',
-      mode: 'no-cors',
       signal: controller.signal,
     });
-    return true;
+    return res.ok;
   } catch {
     return false;
   } finally {
@@ -544,7 +546,7 @@ export async function runAutoDiagnosticsSuite(
         title: 'Computer Connection',
         statusText: `Master not responding at ${cleanedMaster}`,
         plainEnglishTip:
-          'Check that `clusterd` is running on your PC, both devices share the network, or run `adb forward tcp:50052 tcp:50052` for USB.',
+          'Check that `clusterd` is running on your PC, both devices share the network, or run `adb forward tcp:50055 tcp:50055` for USB.',
         severity: 'ISSUE',
         fixAction: 'AUTO_DETECT_MASTER',
       });
@@ -748,12 +750,12 @@ export async function createInitialTelemetryState(developerModeEnabled: boolean)
     thermalStatusLabel: 'THERMAL_UNAVAILABLE',
     workerState: 'STOPPED',
     usbLoopbackOnly: true,
-    bindAddress: '127.0.0.1:50052',
+    bindAddress: '127.0.0.1:50055',
     clusterSecret: secret,
     activeLayersAssigned: 0,
     handshakesCompleted: 0,
     lastTrimLevel: 0,
-    pairedMasterAddress: 'Not Paired (USB 127.0.0.1:50052 Ready)',
+    pairedMasterAddress: 'Not Paired (USB 127.0.0.1:50055 Ready)',
     isScanningMaster: false,
     pairingQrPayload: 'clusterd://pair?master=127.0.0.1:3000&rpc=50055',
     calibration: {
