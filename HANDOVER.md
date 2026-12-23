@@ -24,7 +24,7 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
 
 ## 2. State at handover
 
-- **Branch:** `main` at **`3eab5dd`** (**8 commits ahead of `origin/main`**, working tree clean, **not pushed**). Includes the Phase 0 security pass (per-device pairing tokens + worker-control auth; see below and `docs/TLS_AND_SCOPED_TOKENS.md` §0). All Phase 0–3 audit fixes, P0/P1 hardening, `RpcService.kt` 3-module extraction, and the 4-node hardware E2E verification are committed.
+- **Branch:** `main` at **`936021c`** — **pushed to `origin/main` 2026-12-23** (`7c07f4a..936021c`, 10 commits; working tree clean, in sync). Includes the Phase 0 security pass (per-device pairing tokens + worker-control auth; see below and `docs/TLS_AND_SCOPED_TOKENS.md` §0). All Phase 0–3 audit fixes, P0/P1 hardening, `RpcService.kt` 3-module extraction, and the 4-node hardware E2E verification are committed.
 - **Phase 0 security pass (committed `3eab5dd`, 2026-12-23):** `device_tokens.rs` registry (`devices.json`, SHA-256 hashes, `sil_dev_`/`sil_wctl_` tokens, revoke/rotate under admin-gated `/api/pairing/devices*`); claim issues per-device tokens only (global secrets behind `SILICA_PAIRING_LEGACY_SECRETS=1`); registration binds `device_id`→`node_id` and `post_worker_control`/replica calls send only the per-node worker-control token (never the admin bearer); Android keeps `pairedApiToken` + `pairedWorkerControlToken` as separate Keystore-encrypted prefs and its `+2000` listener **fails closed** (escape hatch `-PsilicaRequireWorkerControlAuth=false`); standalone `clusterd worker` reads `SILICA_WORKER_CONTROL_TOKEN` (legacy loopback behind `SILICA_ALLOW_LEGACY_WORKER_CONTROL_AUTH=1`); browser security headers + CSP with `public/theme-init.js`; legacy `?apiToken=` links removed; headless scripts (`deploy_android_fleet.ps1`, `setup_android_node.ps1/.sh`, `verify_two_android_nodes.py`, `benchmark_local_models.py`) provision per-device tokens via `cluster_test_lib.provision_worker_tokens` with 429 backoff. Gates re-run green: Rust `cargo fmt`/`clippy -D warnings`/`test --locked` **161/161** + release/debug builds; `npm run lint` + `npm test` **159/159** + `npm run build`; Python `check_request_dto_parity.py`, `check_planner_parity.py`, `check_android_register_parity.py` OK + CI-safe unittest subset OK; Android `:app:compileDebugKotlin` + `:app:testDebugUnitTest` green. **Fleet hardware validation of the token flow still pending.**
 - **Local gates verified (pinned Rust 1.100.0 + Node 24.19.0, 2026-12-22/23):**
   - Rust (`silica-core`): `cargo fmt --check` clean, `cargo clippy --locked --all-targets -- -D warnings` clean, `cargo test --locked` **152/152** (parallel), release & debug builds green.
@@ -52,8 +52,10 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   supervisor level but not yet fleet-soaked. The supervisor `[supervisor]` logging, crash handoff,
   and 10-min LMK auto-clear **were** hardware-validated (2026-12-20/21 follow-ups). See §5.
 
-### Recent commits (newest first — 8 ahead of `origin/main`, tree clean, not pushed)
+### Recent commits (newest first — in sync with `origin/main`, pushed 2026-12-23)
 ```
+936021c docs: reconcile AGENTS.md with current codebase (stale counts, npm ci note, test-harness stale-binary guard)
+ef6e1e2 docs: correct HANDOVER commit references after amend
 3eab5dd feat(security): per-device pairing tokens + fail-closed worker-control auth
 7c65aac Merge branch 'main' of https://github.com/AJ60/llm-mix-cluster
 d94e07c chore: redact device serials from tracked docs and remove AI Studio boilerplate
@@ -241,14 +243,14 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
    hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).
     Android suite 348/348 with the flag on.
-4. **Push commits / trigger CI** — P0/P1 + Phase 0 changes are committed locally (`3eab5dd`); push is pending user approval.
+4. ~~Push commits / trigger CI~~ — **Done (2026-12-23):** `7c07f4a..936021c` (10 commits) pushed to `origin/main`; CI runs remotely.
 
 ### Remaining / deferred (P2/P3)
 - **Further `RpcService.kt` decomposition** — reduced from `5,592 → 4,269` lines (`WorkerLoadController.kt`, `ThermalScalingPolicy.kt`, `HardwareProbe.kt` extracted); remaining candidates are `WorkerControlServer` and `MasterRegistrationClient`.
 - **TLS + per-device scoped tokens** — Milestone A (per-device tokens, `devices.json` registry, revoke/rotate, fail-closed `+2000` worker-control auth, per-node control-token forwarding, script provisioning) is **implemented (`3eab5dd`)**; see `docs/TLS_AND_SCOPED_TOKENS.md` §0 for the shipped surface and rollout flags. Milestones B–D (TLS/SPKI pinning, v12 per-device HMAC, strict cleartext) remain proposed. **Hardware validation of the token flow on the fleet is pending** (pair → register → reload with `sil_wctl_` auth, plus one revocation round-trip).
 - **True per-phone NEON baseline & value-prop benchmarks** — re-capture NEON with `allocated_layers > 0` (now enforced by `capture_neon_baseline.py`), and benchmark a model exceeding master RAM + `ReplicaPool` multi-client throughput.
 - **Legacy Android UI retirement** — keep behind `-PsilicaNewUi=false` until diagnostics/role/calibration are ported into `newui/`.
-- **Push commits / trigger CI** — 8 commits ahead of `origin/main` (ready to push when desired).
+- ~~Push commits / trigger CI~~ — **Done (2026-12-23, pushed `7c07f4a..936021c`).**
 
 ### Known flake (fixed, watch for regression)
 - `SilicaViewModelAutoConnectTest > telemetry endpoint sync…` used to time out under full-suite
@@ -296,6 +298,7 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 | Concern | File |
 | :--- | :--- |
 | AppState + groups | `silica-core/src/state.rs` |
+| Per-device/worker-control token registry | `silica-core/src/device_tokens.rs` |
 | Planner root + seams | `silica-core/src/planner.rs`, `silica-core/src/planner/*.rs` |
 | Safe-RAM policy (parity source of truth) | `silica-core/src/memory_policy.rs` |
 | Engine supervisor / reload | `silica-core/src/engine.rs`, `silica-core/src/routes/engine.rs` |
@@ -312,13 +315,18 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
 
 ## 8. Suggested resume order
 
-1. **Option B share-flow fleet soak** (§5 hardware item 1) — the immediate next hardware step: build
-   the current APK (supervisor default ON), share from a phone, confirm register + `Connected ·
-   Sharing`; optionally force a bind failure to see `markShareStartFailed` drop to not-sharing.
-2. **Phase 4 debt** (CUDA/Vulkan selection, slow load/reload profiling) once hardware data is in hand.
-3. **Deferred P2/P3** (§5): RpcService decomposition, planner `pool.rs` seam, value-prop benchmark,
+1. **Phase 0 token-flow fleet validation** (§5 deferred TLS item) — the immediate next hardware step:
+   pair a phone via the QR/claim flow, confirm it registers with its per-device token, run a reload so
+   the master drives `+2000` with the node's `sil_wctl_` control token, then revoke the device and
+   confirm the node leaves the pool. One `deploy_android_fleet.ps1` run exercises the whole
+   provisioning path end-to-end.
+2. **Option B share-flow fleet soak** (§5 hardware item 1) — build the current APK (supervisor
+   default ON), share from a phone, confirm register + `Connected · Sharing`; optionally force a
+   bind failure to see `markShareStartFailed` drop to not-sharing.
+3. **Phase 4 debt** (CUDA/Vulkan selection, slow load/reload profiling) once hardware data is in hand.
+4. **Deferred P2/P3** (§5): RpcService decomposition, planner `pool.rs` seam, value-prop benchmark,
    CI flag-off matrix, build warnings, docs quickstart.
-4. ~~Fleet validation runbook §1–6~~ **Done (2026-12-20).** ~~Supervisor default-on~~ **Done.**
-   ~~Share-lifecycle wiring~~ **Done (Option B).** ~~Push~~ **Done (tree clean).**
+5. ~~Fleet validation runbook §1–6~~ **Done (2026-12-20).** ~~Supervisor default-on~~ **Done.**
+   ~~Share-lifecycle wiring~~ **Done (Option B).** ~~Push~~ **Done (2026-12-23, `7c07f4a..936021c`).**
 
-*Working tree is clean on `main` at `2428823` (4 commits ahead of `origin/main`). The 4-node hardware E2E passed end-to-end; next optional steps are Option B UI share-flow soak, TLS/scoped-tokens implementation (`docs/TLS_AND_SCOPED_TOKENS.md`), and testing `Qwen4-35B-A3B-UD-IQ4_XS` (30.5 GB split) across the 4-node fleet.*
+*Working tree is clean on `main` at `936021c`, in sync with `origin/main` (pushed 2026-12-23). The 4-node hardware E2E and all software gates passed; next steps are the Phase 0 token-flow fleet validation above, the Option B UI share-flow soak, and testing `Qwen4-35B-A3B-UD-IQ4_XS` (30.5 GB split) across the 4-node fleet. TLS Milestones B–D remain proposed (`docs/TLS_AND_SCOPED_TOKENS.md`).*
