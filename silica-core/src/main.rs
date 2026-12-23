@@ -679,7 +679,18 @@ mod tests {
             Some(worker_control_token.as_str())
         );
 
-        // The issued device token authorizes data-plane calls but not admin device management.
+        // The issued device token authorizes the narrow worker data-plane surface ...
+        assert_eq!(
+            crate::auth::authorize_bearer(
+                &state.device_tokens,
+                "lan-bearer-token-99",
+                "/api/cluster/nodes/register",
+                Some(&device_token),
+            )
+            .await,
+            Ok(crate::auth::AuthGrant::Device)
+        );
+        // ... but not cluster-wide admin or read surface, and not device management.
         assert_eq!(
             crate::auth::authorize_bearer(
                 &state.device_tokens,
@@ -688,7 +699,7 @@ mod tests {
                 Some(&device_token),
             )
             .await,
-            Ok(crate::auth::AuthGrant::Device)
+            Err(crate::auth::AuthRejection::Forbidden)
         );
         assert_eq!(
             crate::auth::authorize_bearer(

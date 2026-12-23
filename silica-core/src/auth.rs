@@ -57,6 +57,18 @@ pub fn is_admin_path(path: &str) -> bool {
     path == "/api/pairing/devices" || path.starts_with("/api/pairing/devices/")
 }
 
+/// Narrow surface a paired device token may touch on the master's HTTP API.
+/// Everything else non-public requires Admin scope. Worker control (`+2000`)
+/// uses `sil_wctl_` tokens on the worker side, not this HTTP API.
+pub fn is_worker_allowed_path(path: &str) -> bool {
+    path == "/api/cluster/nodes/register"
+        || path == "/api/cluster/nodes/unregister"
+        || path == "/api/worker/webgpu/poll"
+        || path == "/api/worker/webgpu/result"
+        || path == "/api/cluster/hardware"
+        || (path.starts_with("/api/models/") && path.ends_with("/blob"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthGrant {
     Admin,
@@ -116,6 +128,12 @@ pub async fn authenticate_bearer(
     };
     let admin_scope = record.scope.eq_ignore_ascii_case(ADMIN_SCOPE);
     if is_admin_path(path) && !admin_scope {
+        return Err(AuthRejection::Forbidden);
+    }
+    // Device tokens are limited to the narrow worker data-plane surface;
+    // admin tokens (CLUSTER_API_TOKEN or admin-scoped device records) reach
+    // every non-public endpoint.
+    if !admin_scope && !is_worker_allowed_path(path) {
         return Err(AuthRejection::Forbidden);
     }
     Ok(AuthIdentity {
@@ -195,7 +213,7 @@ pub async fn auth_middleware(
                         StatusCode::FORBIDDEN,
                         Json(serde_json::json!({
                             "ok": false,
-                            "error": "Admin bearer token required for device management"
+                            "error": "Insufficient scope for this endpoint"
                         })),
                     )
                         .into_response();
@@ -376,7 +394,38 @@ mod tests {
             .await,
             Ok(AuthGrant::Admin)
         );
-        // Paired device token reaches data-plane endpoints.
+        // Paired device token reaches only the narrow worker data-plane surface.
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/cluster/nodes/register",
+                Some(&device_token)
+            )
+            .await,
+            Ok(AuthGrant::Device)
+        );
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/models/abc123/blob",
+                Some(&device_token)
+            )
+            .await,
+            Ok(AuthGrant::Device)
+        );
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/cluster/hardware",
+                Some(&device_token)
+            )
+            .await,
+            Ok(AuthGrant::Device)
+        );
+        // ...but not cluster-wide admin or read surface.
         assert_eq!(
             authorize_bearer(
                 &store,
@@ -385,11 +434,21 @@ mod tests {
                 Some(&device_token)
             )
             .await,
-            Ok(AuthGrant::Device)
+            Err(AuthRejection::Forbidden)
         );
         assert_eq!(
             authorize_bearer(&store, "master-token", "/v1/models", Some(&device_token)).await,
-            Ok(AuthGrant::Device)
+            Err(AuthRejection::Forbidden)
+        );
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/engine/reload",
+                Some(&device_token)
+            )
+            .await,
+            Err(AuthRejection::Forbidden)
         );
         // ...but not device management.
         assert_eq!(
