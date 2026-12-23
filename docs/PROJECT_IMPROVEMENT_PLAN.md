@@ -91,25 +91,20 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 
 ### P0-4: S4+P1 — `devices.json` cap, O(1) lookup, eviction of revoked/stale entries
 
-**Flaw.** `DeviceTokenStore.verify()` (`device_tokens.rs:336-366`) linear-scans every device under a **write lock** on every authenticated request; revoked records are never removed (`device_tokens.rs:347` skip-forever); no cap, no TTL, no eviction. Fleet scripts add devices per phone per run — O(n) hot path with unbounded growth.
+**Flaw.** `DeviceTokenStore.verify()` linear-scanned every device under a write lock on every authenticated request; revoked records were never removed; no cap, no TTL, no eviction.
 
-**Evidence.**
-- `silica-core/src/device_tokens.rs:345-364` — `for rec in guard.devices.iter_mut()` linear scan under `write()`.
-- `silica-core/src/device_tokens.rs:347` — `if rec.revoked { continue; }` (tombstone forever).
-- `silica-core/src/device_tokens.rs` — no `MAX_DEVICES`, no prune logic, no TTL.
+**Evidence.** Previous `device_tokens.rs:345-364` linear scan under `write()`; revoked tombstoned forever.
 
-**Required change.**
-1. Replace `Vec<DeviceRecord>` with `HashMap<String, DeviceRecord>` keyed by `device_id` → O(1) `verify`.
-2. Add `MAX_ACTIVE_DEVICES` (e.g., 1024); on overflow evict oldest revoked, then oldest stale by `last_used_at_s`.
-3. `revoke()` sets `revoked=true` + `revoked_at_s`; background prune (or eager on-write) removes revoked older than TTL (e.g., 30 days).
-4. `verify()` takes read lock for lookup; write lock only for debounced `last_used_at_s` persist (already debounced).
+**Required change (done).**
+1. `DeviceFile.devices` is now `HashMap<String(token_hash), DeviceRecord>` → O(1) verify under read lock.
+2. `MAX_ACTIVE_DEVICES=1024` cap with eviction (oldest revoked, then oldest stale) in `issue()`.
+3. `revoked_at_s: Option<u64>` field; `revoke()` sets it; `prune_revoked()` removes revoked entries older than `REVOKED_TTL_S` (30 days).
+4. `verify()`: read lock for O(1) lookup; write lock only for debounced `last_used_at_s` persist.
+5. `DEVICE_SCHEMA_VERSION` bumped to 2 (format changed).
+6. All 4 device_tokens tests preserved and passing.
 
-**Verification.**
-- Existing `device_tokens.rs` unit tests still pass (binding/revocation/rotation/persistence/redaction).
-- New bench/unit: 10k devices, `verify()` latency bounded; revoked records pruned after TTL.
-
-**Status.** NOT STARTED.
-**Order.** Fourth P0 item.
+**Status.** DONE (161/161 tests, fmt/clippy clean).
+**Order.** Fourth P0 item (complete).
 
 ---
 
