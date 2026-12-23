@@ -539,4 +539,116 @@ describe('clusterd canonical HTTP API', () => {
     }
   });
 
+  it('serves CSP and browser hardening headers for the embedded UI', async () => {
+    const ui = await fetch(`${harness.baseUrl}/`);
+    assert.equal(ui.status, 200);
+    const csp = ui.headers.get('content-security-policy') || '';
+    assert.match(csp, /default-src 'self'/);
+    assert.match(csp, /script-src 'self'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.equal(ui.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(ui.headers.get('x-frame-options'), 'DENY');
+    assert.equal(ui.headers.get('referrer-policy'), 'no-referrer');
+    const html = await ui.text();
+    assert.ok(
+      !/<script(?![^>]*\bsrc=)[^>]*>/.test(html),
+      'index.html must not contain inline scripts under CSP',
+    );
+    const theme = await fetch(`${harness.baseUrl}/theme-init.js`);
+    assert.equal(theme.status, 200);
+  });
+});
+
+describe('clusterd pairing tokens and scoped auth', () => {
+  const adminToken = 'admin-e2e-token';
+  let harness: ClusterdHarness;
+  const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  before(async () => {
+    harness = await startClusterd({ CLUSTER_API_TOKEN: adminToken });
+  });
+
+  after(async () => {
+    await harness.stop();
+  });
+
+  it('issues per-device tokens and enforces scopes, rotation and revocation', async () => {
+    const unauthState = await fetch(`${harness.baseUrl}/api/cluster/state`);
+    assert.equal(unauthState.status, 401);
+    const unauthMgmt = await fetch(`${harness.baseUrl}/api/pairing/devices`);
+    assert.equal(unauthMgmt.status, 401);
+
+    const emptyList = await (
+      await fetch(`${harness.baseUrl}/api/pairing/devices`, { headers: auth(adminToken) })
+    ).json();
+    assert.equal(emptyList.ok, true);
+    assert.deepEqual(emptyList.devices, []);
+
+    const qr = await (
+      await fetch(`${harness.baseUrl}/api/network/wifi-direct/qr`, { headers: auth(adminToken) })
+    ).json();
+    assert.ok(qr.qr.pairingCode);
+    const claimRes = await fetch(`${harness.baseUrl}/api/pairing/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: qr.qr.pairingCode, label: 'E2E Phone' }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claim = await claimRes.json();
+    assert.equal(claim.ok, true);
+    assert.match(String(claim.deviceToken), /^sil_dev_/);
+    assert.equal(claim.scope, 'device');
+    assert.equal(claim.label, 'E2E Phone');
+    assert.equal(claim.apiToken, undefined);
+    assert.equal(claim.clusterSecret, undefined);
+
+    const deviceToken = String(claim.deviceToken);
+    assert.equal(
+      (await fetch(`${harness.baseUrl}/api/cluster/state`, { headers: auth(deviceToken) })).status,
+      200,
+    );
+    assert.equal(
+      (await fetch(`${harness.baseUrl}/api/pairing/devices`, { headers: auth(deviceToken) })).status,
+      403,
+    );
+
+    const list = await (
+      await fetch(`${harness.baseUrl}/api/pairing/devices`, { headers: auth(adminToken) })
+    ).json();
+    assert.equal(list.devices.length, 1);
+    assert.equal(list.devices[0].deviceId, claim.deviceId);
+    assert.equal(list.devices[0].label, 'E2E Phone');
+    assert.equal(list.devices[0].tokenHash, undefined);
+
+    const rotated = await (
+      await fetch(`${harness.baseUrl}/api/pairing/devices/${claim.deviceId}/rotate`, {
+        method: 'POST',
+        headers: auth(adminToken),
+      })
+    ).json();
+    assert.equal(rotated.ok, true);
+    assert.match(String(rotated.deviceToken), /^sil_dev_/);
+    assert.notEqual(rotated.deviceToken, deviceToken);
+    assert.equal(
+      (await fetch(`${harness.baseUrl}/api/cluster/state`, { headers: auth(deviceToken) })).status,
+      401,
+    );
+    const newToken = String(rotated.deviceToken);
+    assert.equal(
+      (await fetch(`${harness.baseUrl}/api/cluster/state`, { headers: auth(newToken) })).status,
+      200,
+    );
+
+    const revoked = await (
+      await fetch(`${harness.baseUrl}/api/pairing/devices/${claim.deviceId}/revoke`, {
+        method: 'POST',
+        headers: auth(adminToken),
+      })
+    ).json();
+    assert.equal(revoked.ok, true);
+    assert.equal(
+      (await fetch(`${harness.baseUrl}/api/cluster/state`, { headers: auth(newToken) })).status,
+      401,
+    );
+  });
 });

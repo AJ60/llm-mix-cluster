@@ -24,11 +24,15 @@ object WorkerControlHttpServer {
     fun isWorkerControlAuthorized(
         isLoopbackPeer: Boolean,
         authorizationHeader: String?,
-        expectedToken: String?
+        expectedToken: String?,
+        requireAuth: Boolean = true
     ): Boolean {
         val expected = expectedToken?.takeIf { it.isNotBlank() }
         if (expected == null) {
-            return isLoopbackPeer
+            // Fail closed when auth is required: an unpaired loopback listener must
+            // not accept unauthenticated control requests. The legacy loopback
+            // escape hatch is explicit (requireAuth=false) and gated by build flag.
+            return !requireAuth && isLoopbackPeer
         }
         val presented = authorizationHeader?.trim()
             ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }

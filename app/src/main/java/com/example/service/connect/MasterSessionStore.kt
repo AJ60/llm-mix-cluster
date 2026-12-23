@@ -27,6 +27,8 @@ data class MasterSession(
     val apiToken: String? = null,
     val pairedAtEpochMs: Long = 0L,
     val lastVerifiedEpochMs: Long = 0L,
+    /** Per-device bearer for this worker's own `+2000` control listener. */
+    val workerControlToken: String? = null,
 ) {
     val isUsbLoopback: Boolean
         get() = linkKind == MasterLinkKind.USB_LOOPBACK
@@ -70,6 +72,13 @@ class MasterSessionStore(
             }
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+        val workerControlToken = prefs.getString(KEY_WORKER_CONTROL_TOKEN, null)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { stored ->
+                runCatching { secretProtector.unprotect(stored) }.getOrDefault("")
+            }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         val explicitKind = prefs.getString(KEY_LINK_KIND, null)
             ?.let { raw -> MasterLinkKind.entries.firstOrNull { it.name == raw } }
         val linkKind = explicitKind ?: inferLegacyLinkKind(host)
@@ -79,6 +88,7 @@ class MasterSessionStore(
             apiToken = token,
             pairedAtEpochMs = prefs.getLong(KEY_PAIRED_AT_MS, 0L),
             lastVerifiedEpochMs = prefs.getLong(KEY_LAST_VERIFIED_MS, 0L),
+            workerControlToken = workerControlToken,
         )
     }
 
@@ -86,6 +96,7 @@ class MasterSessionStore(
         val host = session.masterHostPort.trim()
         require(host.isNotEmpty()) { "Master host:port must not be blank" }
         val token = session.apiToken?.trim()?.takeIf { it.isNotEmpty() }
+        val workerControlToken = session.workerControlToken?.trim()?.takeIf { it.isNotEmpty() }
         val existing = loadSession()
         val pairedAt = session.pairedAtEpochMs.takeIf { it > 0L }
             ?: existing?.takeIf { it.masterHostPort == host }?.pairedAtEpochMs
@@ -98,6 +109,10 @@ class MasterSessionStore(
             // encrypted at rest with the Keystore-backed protector.
             .putString(KEY_PAIRED_MASTER, host)
             .putString(KEY_PAIRED_API_TOKEN, token?.let { secretProtector.protect(it) } ?: "")
+            .putString(
+                KEY_WORKER_CONTROL_TOKEN,
+                workerControlToken?.let { secretProtector.protect(it) } ?: ""
+            )
             .putBoolean(KEY_USB_LOOPBACK_ONLY, session.linkKind == MasterLinkKind.USB_LOOPBACK)
             // Additive keys.
             .putString(KEY_LINK_KIND, session.linkKind.name)
@@ -123,6 +138,7 @@ class MasterSessionStore(
         prefs.edit()
             .remove(KEY_PAIRED_MASTER)
             .remove(KEY_PAIRED_API_TOKEN)
+            .remove(KEY_WORKER_CONTROL_TOKEN)
             .remove(KEY_USB_LOOPBACK_ONLY)
             .remove(KEY_LINK_KIND)
             .remove(KEY_PAIRED_AT_MS)
@@ -149,6 +165,7 @@ class MasterSessionStore(
         // Legacy keys (read and written by RpcService today).
         const val KEY_PAIRED_MASTER = "paired_master"
         const val KEY_PAIRED_API_TOKEN = "paired_api_token"
+        const val KEY_WORKER_CONTROL_TOKEN = "paired_worker_control_token"
         const val KEY_USB_LOOPBACK_ONLY = "usb_loopback_only"
 
         // Additive keys owned by this store.

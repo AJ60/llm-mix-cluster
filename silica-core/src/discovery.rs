@@ -1176,21 +1176,8 @@ pub fn launch_adb_worker(serial: &str, control_port: u16) {
             );
         }
     }
-    if let Ok(api_token) = std::env::var("CLUSTER_API_TOKEN") {
-        let trimmed = api_token.trim();
-        if !trimmed.is_empty() {
-            if is_safe_adb_extra_value(trimmed) {
-                start_args.push("--es".to_string());
-                start_args.push("extra_api_token".to_string());
-                start_args.push(trimmed.to_string());
-            } else {
-                tracing::warn!(
-                    serial,
-                    "Skipping extra_api_token in adb shell launch: value contains unsafe characters; pair via QR/code instead"
-                );
-            }
-        }
-    }
+    // Never forward the master's CLUSTER_API_TOKEN to a worker via ADB intent;
+    // worker-control auth uses the per-device workerControlToken from pairing.
     let _ = adb_command().args(&start_args).output();
 }
 

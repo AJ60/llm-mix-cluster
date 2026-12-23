@@ -150,6 +150,7 @@ async fn record_worker_control_failure(
 
 pub async fn post_worker_control(
     state: &AppState,
+    node_id: &str,
     ip: &str,
     ctrl_port: u16,
     endpoint: &str,
@@ -157,6 +158,20 @@ pub async fn post_worker_control(
     timeout: Duration,
 ) -> Result<planner::WorkerLoadState, Box<(String, String, Option<planner::WorkerLoadState>)>> {
     let url = format!("http://{}:{}{}", ip, ctrl_port, endpoint);
+    // Present the per-device worker-control token (never the master's global
+    // admin bearer token). A missing token means the worker is unpaired/legacy;
+    // send no Authorization header so fail-closed workers reject it cleanly.
+    let worker_token = state
+        .device_tokens
+        .worker_control_token_for_node(node_id)
+        .await;
+    if worker_token.is_none() {
+        tracing::debug!(
+            "No worker-control token bound for node {}; sending {} without worker-control auth",
+            node_id,
+            endpoint
+        );
+    }
     // ADB reverse/forward tunnels and the Android control listener can briefly disappear
     // during a reload. Retry transport failures instead of dropping the worker and falling
     // back to master-only inference on a single transient connection error.
@@ -164,7 +179,7 @@ pub async fn post_worker_control(
     let mut resp = None;
     for attempt in 0..3u32 {
         let mut req = state.http_client.post(&url).timeout(timeout).json(payload);
-        if let Some(ref token) = state.api_token {
+        if let Some(ref token) = worker_token {
             req = req.bearer_auth(token);
         }
         match req.send().await {
@@ -276,6 +291,7 @@ pub async fn rollback_worker_allocations(
         });
         if let Ok(ls) = post_worker_control(
             state,
+            &node.node_id,
             &node.ip,
             ctrl_port,
             "/worker/unload",
@@ -709,6 +725,7 @@ pub async fn execute_transactional_reload(
 
         let prep_res = post_worker_control(
             &state,
+            &node.node_id,
             &node.ip,
             ctrl_port,
             "/worker/prepare",
@@ -746,6 +763,7 @@ pub async fn execute_transactional_reload(
 
         let load_res = post_worker_control(
             &state,
+            &node.node_id,
             &node.ip,
             ctrl_port,
             "/worker/load",
@@ -796,6 +814,7 @@ pub async fn execute_transactional_reload(
 
         let verify_res = post_worker_control(
             &state,
+            &node.node_id,
             &node.ip,
             ctrl_port,
             "/worker/verify",
@@ -2150,7 +2169,11 @@ pub async fn unload_auto_deployed_replicas(state: &AppState) {
             .post(&url)
             .timeout(Duration::from_secs(5))
             .json(&serde_json::json!({}));
-        if let Some(ref token) = state.api_token {
+        if let Some(token) = state
+            .device_tokens
+            .worker_control_token_for_node(&rep.node_id)
+            .await
+        {
             req = req.bearer_auth(token);
         }
         let _ = req.send().await;
@@ -2216,7 +2239,11 @@ async fn deploy_replicas_for_pool(
             .post(&url)
             .timeout(Duration::from_secs(120))
             .json(&payload);
-        if let Some(ref token) = state.api_token {
+        if let Some(token) = state
+            .device_tokens
+            .worker_control_token_for_node(&node.node_id)
+            .await
+        {
             req = req.bearer_auth(token);
         }
         match req.send().await {
@@ -2278,6 +2305,7 @@ mod replica_blob_tests {
             caches: CacheStore::new(),
             reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            device_tokens: crate::device_tokens::DeviceTokenStore::in_memory(),
             cluster_secret: "test-secret".to_string(),
             boot_id: generate_boot_id(),
             bind_host: "127.0.0.1".to_string(),
@@ -2310,6 +2338,154 @@ mod replica_blob_tests {
         assert_eq!(&body[..], &raw[5..=15]);
 
         let _ = std::fs::remove_file(&model_file);
+    }
+
+    #[tokio::test]
+    async fn worker_control_uses_per_device_token_never_master_admin_token() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        use axum::{
+            routing::{get, post},
+            Router,
+        };
+        type SeenLog = StdArc<StdMutex<Vec<(String, Option<String>)>>>;
+        let seen: SeenLog = StdArc::default();
+        let prepare_seen = seen.clone();
+        let status_seen = seen.clone();
+        let app = Router::new()
+            .route(
+                "/worker/prepare",
+                post(
+                    move |headers: axum::http::HeaderMap, Json(_): Json<serde_json::Value>| {
+                        let seen = prepare_seen.clone();
+                        async move {
+                            let auth = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            seen.lock().unwrap().push(("prepare".to_string(), auth));
+                            let load_state = planner::WorkerLoadState::default();
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "loadState": load_state
+                                })),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/worker/status",
+                get(move |headers: axum::http::HeaderMap| {
+                    let seen = status_seen.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        seen.lock().unwrap().push(("status".to_string(), auth));
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "loadState": planner::WorkerLoadState::default()
+                            })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture worker");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = AppState {
+            registry: WorkerRegistry::new("test-secret".to_string()),
+            engine: Arc::new(crate::engine::EngineSupervisor::new()),
+            routing: RoutingState::new(),
+            models: ModelState::new(),
+            webgpu_queue: WebGpuTaskQueue::default(),
+            learning: LearningState::default(),
+            cluster_mode: Arc::new(RwLock::new("LIVE_CLUSTER".to_string())),
+            http_client: reqwest::Client::new(),
+            stream_http_client: reqwest::Client::new(),
+            api_token: Some("master-admin-token".to_string()),
+            caches: CacheStore::new(),
+            reload: ReloadState::new(),
+            pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            device_tokens: crate::device_tokens::DeviceTokenStore::in_memory(),
+            cluster_secret: "test-secret".to_string(),
+            boot_id: generate_boot_id(),
+            bind_host: "127.0.0.1".to_string(),
+            port: 3000,
+        };
+        let issued = state
+            .device_tokens
+            .issue(
+                "phone",
+                crate::device_tokens::DEVICE_SCOPE,
+                Some("node-ctrl"),
+            )
+            .await
+            .expect("issue device tokens");
+        let expected_worker_token = issued.worker_control_token.clone();
+        assert_ne!(expected_worker_token, "master-admin-token");
+
+        let prepared = post_worker_control(
+            &state,
+            "node-ctrl",
+            "127.0.0.1",
+            port,
+            "/worker/prepare",
+            &serde_json::json!({}),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("prepare control call");
+        assert_eq!(prepared.phase, planner::WorkerLoadPhase::Idle);
+
+        let worker = LiveNodeInput {
+            node_id: "node-ctrl".to_string(),
+            ip: "127.0.0.1".to_string(),
+            control_port: Some(port),
+            ..Default::default()
+        };
+        let status = query_worker_control_status(&state, &worker)
+            .await
+            .expect("status control call");
+        assert_eq!(status.phase, planner::WorkerLoadPhase::Idle);
+
+        // A node with no paired device token sends no bearer at all (never the
+        // master admin token).
+        post_worker_control(
+            &state,
+            "node-unbound",
+            "127.0.0.1",
+            port,
+            "/worker/prepare",
+            &serde_json::json!({}),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("unbound prepare control call");
+
+        let captured = seen.lock().unwrap().clone();
+        assert_eq!(captured.len(), 3);
+        let expected_bearer = Some(format!("Bearer {}", expected_worker_token));
+        assert_eq!(
+            captured[0],
+            ("prepare".to_string(), expected_bearer.clone())
+        );
+        assert_eq!(captured[1], ("status".to_string(), expected_bearer));
+        assert_eq!(captured[2], ("prepare".to_string(), None));
+        assert!(captured
+            .iter()
+            .all(|(_, auth)| auth.as_deref() != Some("Bearer master-admin-token")));
     }
 
     #[test]

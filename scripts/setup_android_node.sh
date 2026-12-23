@@ -12,9 +12,50 @@ echo "=========================================================="
 PKG="com.aistudio.clusterlab.kxmpzq"
 ACTIVITY="$PKG/com.example.service.RpcControlActivity"
 SECRET="${CLUSTER_SECRET:-clusterd-default-hmac-key}"
-API_TOKEN="${CLUSTER_API_TOKEN:-}"
 BASE_PORT="${BASE_RPC_PORT:-50055}"
 MASTER_PORT="${MASTER_PORT:-3000}"
+MASTER_URL="http://127.0.0.1:${MASTER_PORT}"
+
+provision_worker_tokens() {
+    local label="$1"
+    local auth_args=()
+    if [ -n "${CLUSTER_API_TOKEN:-}" ]; then
+        auth_args=(-H "Authorization: Bearer ${CLUSTER_API_TOKEN}")
+    fi
+    local qr code claim attempt
+    if ! qr=$(curl -fsS "${auth_args[@]}" "${MASTER_URL}/api/network/wifi-direct/qr"); then
+        echo "[ERROR] Failed to issue pairing QR from ${MASTER_URL} (is the master running?)" >&2
+        return 1
+    fi
+    code=$(printf '%s' "$qr" | sed -n 's/.*"pairingCode":"\([0-9a-fA-F]*\)".*/\1/p')
+    if [ -z "$code" ]; then
+        echo "[ERROR] Master QR response did not include a pairing code" >&2
+        return 1
+    fi
+    # Claim is public but rate-limited to 10 claims/min per source IP (wall-clock
+    # minute bucket), so back off past the window on 429.
+    for attempt in 1 2 3; do
+        claim=$(curl -sS -X POST "${MASTER_URL}/api/pairing/claim" \
+            -H "Content-Type: application/json" \
+            -d "{\"code\":\"${code}\",\"label\":\"${label}\"}") || claim=""
+        DEVICE_TOKEN=$(printf '%s' "$claim" | sed -n 's/.*"deviceToken":"\([^"]*\)".*/\1/p')
+        WORKER_CONTROL_TOKEN=$(printf '%s' "$claim" | sed -n 's/.*"workerControlToken":"\([^"]*\)".*/\1/p')
+        if [ -n "$DEVICE_TOKEN" ] && [ -n "$WORKER_CONTROL_TOKEN" ]; then
+            return 0
+        fi
+        if printf '%s' "$claim" | grep -q '"429\|rate limit'; then
+            if [ "$attempt" -lt 3 ]; then
+                echo "[WARN] Pairing claim rate-limited; waiting for the per-minute window..." >&2
+                sleep 30
+                continue
+            fi
+        fi
+        echo "[ERROR] Pairing claim failed: ${claim:-no response}" >&2
+        return 1
+    done
+    echo "[ERROR] Pairing claim kept rate-limiting after retries" >&2
+    return 1
+}
 
 RAW_TARGETS=$(adb devices | awk 'NR>1 && $2=="device" {print $1}')
 if [ -z "$RAW_TARGETS" ]; then
@@ -92,15 +133,15 @@ for HW_SERIAL in "${ORDERED_TARGETS[@]}"; do
     adb -s "$TARGET" forward "tcp:$HTTP_PORT" "tcp:$HTTP_PORT" >/dev/null
 
     adb -s "$TARGET" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+    provision_worker_tokens "android:$TARGET"
     EXTRA_ARGS=(
         --ei extra_rpc_port "$CTRL_PORT"
         --ez extra_native_rpc true
         --ez extra_force_embedded_rpc false
         --es extra_cluster_secret "$SECRET"
+        --es extra_api_token "$DEVICE_TOKEN"
+        --es extra_worker_control_token "$WORKER_CONTROL_TOKEN"
     )
-    if [ -n "$API_TOKEN" ]; then
-        EXTRA_ARGS+=(--es extra_api_token "$API_TOKEN")
-    fi
     adb -s "$TARGET" shell am start -n "$ACTIVITY" "${EXTRA_ARGS[@]}" >/dev/null
     IDX=$((IDX + 1))
 done

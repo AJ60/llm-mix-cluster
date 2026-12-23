@@ -146,10 +146,19 @@ The repository contains a complete **Jetpack Compose Android application** locat
 The Vulkan probe describes the phone's hardware; the device actually serving tensors is chosen when the ggml RPC backend starts. On a phone that `adb devices` lists as `device`:
 
 ```bash
-# Install and start the worker (RpcService itself is not exported; the control activity is)
+# Install and start the worker (RpcService itself is not exported; the control activity is).
+# The +2000 control API fails closed without a paired worker-control token, so
+# headless launches need per-device tokens from the master's pairing flow:
+#   1. curl -s http://127.0.0.1:3000/api/network/wifi-direct/qr   (add -H "Authorization: Bearer $CLUSTER_API_TOKEN" if the master sets one)
+#   2. curl -s -X POST http://127.0.0.1:3000/api/pairing/claim -H "Content-Type: application/json" -d '{"code":"<pairingCode>"}'
+#      -> returns deviceToken (sil_dev_...) and workerControlToken (sil_wctl_...)
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb reverse tcp:3000 tcp:3000
-adb shell am start -n com.aistudio.clusterlab.kxmpzq/com.example.service.RpcControlActivity
+adb shell am start -n com.aistudio.clusterlab.kxmpzq/com.example.service.RpcControlActivity \
+  --es extra_api_token <deviceToken> \
+  --es extra_worker_control_token <workerControlToken>
+# Or let a script do it for you: .\scripts\deploy_android_fleet.ps1 / ./scripts\setup_android_node.{ps1,sh}
+# and scripts/verify_two_android_nodes.py all claim + forward both tokens automatically.
 
 # 1. Device actually served: GPU = a Vulkan device was obtained, CPU = fallback
 adb logcat -s SilicaRpcService:D SilicaRpcNative:D | grep -m1 "ggml_rpc_device_type="

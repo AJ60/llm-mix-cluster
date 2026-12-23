@@ -81,13 +81,16 @@ class MasterSessionStoreTest {
                 masterHostPort = " 192.168.1.9:3000 ",
                 linkKind = MasterLinkKind.LAN,
                 apiToken = "  tok-123 ",
+                workerControlToken = "  sil_wctl_123 ",
             )
         )
 
         val prefs = context.getSharedPreferences(MasterSessionStore.PREFS_NAME, Context.MODE_PRIVATE)
         assertEquals("192.168.1.9:3000", prefs.getString("paired_master", null))
         assertEquals("test:tok-123", prefs.getString("paired_api_token", null))
+        assertEquals("test:sil_wctl_123", prefs.getString("paired_worker_control_token", null))
         assertFalse(prefs.getString("paired_api_token", null) == "tok-123")
+        assertFalse(prefs.getString("paired_worker_control_token", null) == "sil_wctl_123")
         assertFalse(prefs.getBoolean("usb_loopback_only", true))
         assertEquals("LAN", prefs.getString("master_link_kind", null))
         assertEquals(FIXED_NOW, prefs.getLong("master_paired_at_ms", 0L))
@@ -96,6 +99,7 @@ class MasterSessionStoreTest {
         assertEquals("192.168.1.9:3000", session?.masterHostPort)
         assertEquals(MasterLinkKind.LAN, session?.linkKind)
         assertEquals("tok-123", session?.apiToken)
+        assertEquals("sil_wctl_123", session?.workerControlToken)
         assertEquals(FIXED_NOW, session?.pairedAtEpochMs)
         assertEquals(0L, session?.lastVerifiedEpochMs)
     }
@@ -167,12 +171,15 @@ class MasterSessionStoreTest {
                 masterHostPort = "192.168.1.30:3000",
                 linkKind = MasterLinkKind.LAN,
                 apiToken = "tok",
+                workerControlToken = "sil_wctl_clear",
             )
         )
 
         store.clearSession()
 
         assertNull(store.loadSession())
+        val clearedPrefs = context.getSharedPreferences(MasterSessionStore.PREFS_NAME, Context.MODE_PRIVATE)
+        assertNull(clearedPrefs.getString("paired_worker_control_token", null))
         assertEquals(9_999L, prefs.getLong("oom_latch_until_ms", 0L))
         assertEquals(35, prefs.getInt("lmk_safe_ram_pct", 0))
         assertEquals(2, prefs.getInt("lmk_backoff_steps", 0))

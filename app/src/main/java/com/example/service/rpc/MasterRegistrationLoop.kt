@@ -23,7 +23,8 @@ object MasterRegistrationLoop {
         val apiToken: String?,
         val clusterSecret: String?,
         val httpStatus: Int,
-        val error: String?
+        val error: String?,
+        val workerControlToken: String? = null
     )
 
     fun parseQrPairingDetails(raw: String): QrPairingDetails? {
@@ -105,28 +106,7 @@ object MasterRegistrationLoop {
                 val codeStatus = conn.responseCode
                 val stream = if (codeStatus in 200..299) conn.inputStream else conn.errorStream
                 val rawBody = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-                val json = runCatching { org.json.JSONObject(rawBody) }.getOrNull()
-                if (codeStatus in 200..299 && json?.optBoolean("ok", false) == true) {
-                    ClaimedPairingResult(
-                        ok = true,
-                        endpoint = json.optString("endpoint", "").takeIf { it.isNotBlank() },
-                        rpcPort = json.optInt("rpcPort", 0).takeIf { it in 1..65535 },
-                        apiToken = json.optString("apiToken", "").takeIf { it.isNotBlank() && it != "null" },
-                        clusterSecret = json.optString("clusterSecret", "").takeIf { it.isNotBlank() && it != "null" },
-                        httpStatus = codeStatus,
-                        error = null
-                    )
-                } else {
-                    ClaimedPairingResult(
-                        ok = false,
-                        endpoint = null,
-                        rpcPort = null,
-                        apiToken = null,
-                        clusterSecret = null,
-                        httpStatus = codeStatus,
-                        error = json?.optString("error", "HTTP $codeStatus") ?: "HTTP $codeStatus"
-                    )
-                }
+                parseClaimResponse(codeStatus, rawBody)
             } finally {
                 conn.disconnect()
             }
@@ -139,6 +119,39 @@ object MasterRegistrationLoop {
                 clusterSecret = null,
                 httpStatus = 0,
                 error = err.message ?: "Pairing claim network failure"
+            )
+        }
+    }
+
+    /**
+     * Parses a `/api/pairing/claim` response. New masters issue a per-device
+     * `deviceToken` (preferred); legacy masters returned the shared `apiToken`.
+     */
+    internal fun parseClaimResponse(httpStatus: Int, rawBody: String): ClaimedPairingResult {
+        val json = runCatching { org.json.JSONObject(rawBody) }.getOrNull()
+        return if (httpStatus in 200..299 && json?.optBoolean("ok", false) == true) {
+            ClaimedPairingResult(
+                ok = true,
+                endpoint = json.optString("endpoint", "").takeIf { it.isNotBlank() && it != "null" },
+                rpcPort = json.optInt("rpcPort", 0).takeIf { it in 1..65535 },
+                apiToken = json.optString("deviceToken", "").takeIf { it.isNotBlank() && it != "null" }
+                    ?: json.optString("apiToken", "").takeIf { it.isNotBlank() && it != "null" },
+                clusterSecret = json.optString("clusterSecret", "").takeIf { it.isNotBlank() && it != "null" },
+                httpStatus = httpStatus,
+                error = null,
+                workerControlToken = json.optString("workerControlToken", "")
+                    .takeIf { it.isNotBlank() && it != "null" }
+            )
+        } else {
+            ClaimedPairingResult(
+                ok = false,
+                endpoint = null,
+                rpcPort = null,
+                apiToken = null,
+                clusterSecret = null,
+                httpStatus = httpStatus,
+                error = json?.optString("error", "HTTP $httpStatus") ?: "HTTP $httpStatus",
+                workerControlToken = null
             )
         }
     }

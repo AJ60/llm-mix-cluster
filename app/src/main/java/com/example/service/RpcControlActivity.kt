@@ -111,6 +111,14 @@ class RpcControlActivity : Activity() {
             return
         }
 
+        val rawWorkerControlToken = incoming.getStringExtra(RpcService.EXTRA_WORKER_CONTROL_TOKEN)
+            ?.takeIf { it.isNotBlank() }
+        if (rawWorkerControlToken != null && !isValidClusterSecret(rawWorkerControlToken)) {
+            Log.w(TAG, "Rejected invalid extra_worker_control_token format/length")
+            finish()
+            return
+        }
+
         val serviceIntent = Intent(this, RpcService::class.java).apply {
             action = if (rawQrUri != null) RpcService.ACTION_PAIR_QR_URI else RpcService.ACTION_AUTO_DETECT_MASTER
             if (rawQrUri != null) {
@@ -119,6 +127,9 @@ class RpcControlActivity : Activity() {
             putExtra(RpcService.EXTRA_CLUSTER_SECRET, clusterSecret)
             if (rawApiToken != null) {
                 putExtra(RpcService.EXTRA_API_TOKEN, rawApiToken)
+            }
+            if (rawWorkerControlToken != null) {
+                putExtra(RpcService.EXTRA_WORKER_CONTROL_TOKEN, rawWorkerControlToken)
             }
             if (incoming.hasExtra(RpcService.EXTRA_USB_ONLY)) {
                 putExtra(

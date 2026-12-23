@@ -1,6 +1,47 @@
 # Design Doc: TLS & Per-Device Scoped Tokens
 
-> **Status:** Proposed (Phase 3 security endgame) · **Scope:** `silica-core/` (Rust master), `app/` (Android worker), `src/` (Web UI), `src-tauri/` (Desktop shell).
+> **Status:** Milestone A (per-device scoped tokens + worker-control auth) **implemented**; Milestones B-D proposed (Phase 3 security endgame) · **Scope:** `silica-core/` (Rust master), `app/` (Android worker), `src/` (Web UI), `src-tauri/` (Desktop shell).
+
+## 0. What Shipped (Milestone A / Phase 0)
+
+Implemented ahead of the TLS work, with the concrete surface below (names differ
+from the proposals in §2-§3 where noted):
+
+- **Registry:** `silica-core/src/device_tokens.rs` persists `devices.json`
+  (atomic write) with SHA-256-hashed `deviceToken` and `workerControlToken`
+  per device; raw tokens are returned exactly once by the issuing endpoint.
+- **Issuance:** `GET /api/network/wifi-direct/qr` mints a single-use pairing
+  code (admin bearer when `CLUSTER_API_TOKEN` is set); `POST
+  /api/pairing/claim` (public, rate-limited 10/min per source IP) redeems it
+  for `deviceToken` (`sil_dev_...`, scope `device`) **and** a distinct
+  `workerControlToken` (`sil_wctl_...`). Global `apiToken`/`clusterSecret`
+  fields are omitted unless `SILICA_PAIRING_LEGACY_SECRETS=1`.
+- **Management:** `GET /api/pairing/devices`,
+  `POST /api/pairing/devices/:id/revoke`, `POST /api/pairing/devices/:id/rotate`
+  (admin `CLUSTER_API_TOKEN` or admin-scoped device token; non-admin device
+  tokens get 403, missing/invalid/revoked get 401). Revoking a bound device
+  also unregisters its node.
+- **Enforcement:** any valid bearer (admin or device) authorizes data-plane
+  API calls; registration binds the authenticated `device_id` to the
+  registering `node_id`, so `post_worker_control` / replica-pool calls send
+  only that node's `workerControlToken` — never the master admin token.
+- **Android:** `RpcService` keeps `pairedApiToken` (data plane) and
+  `pairedWorkerControlToken` (`+2000` auth) as separate Keystore-encrypted
+  prefs; headless launches pass `--es extra_api_token <deviceToken> --es
+  extra_worker_control_token <workerControlToken>`. The `+2000` control
+  listener **fails closed** without the paired token (even on loopback);
+  one-release escape hatch `-PsilicaRequireWorkerControlAuth=false` (build
+  flag) restores blank-token loopback acceptance.
+- **Standalone worker:** `clusterd worker` reads `SILICA_WORKER_CONTROL_TOKEN`
+  for its control listener; non-loopback binds refuse to start without it;
+  legacy no-auth loopback requires `SILICA_ALLOW_LEGACY_WORKER_CONTROL_AUTH=1`.
+- **Scripts:** `deploy_android_fleet.ps1`, `setup_android_node.ps1/.sh`,
+  `verify_two_android_nodes.py`, and `benchmark_local_models.py` all provision
+  per-device tokens via the pairing flow (shared helper
+  `cluster_test_lib.provision_worker_tokens`) instead of forwarding
+  `CLUSTER_API_TOKEN` to devices.
+- **Not yet done (Milestones B-D):** TLS + SPKI pinning, per-device v12 HMAC
+  keys, fine-grained scopes beyond `device`/`admin`, strict cleartext config.
 
 ## 1. Why This Change Is Needed
 

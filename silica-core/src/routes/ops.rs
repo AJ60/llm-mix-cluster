@@ -1,11 +1,14 @@
-use crate::auth::{crc8, generate_ephemeral_pairing_code, pairing_payload_for_host};
+use crate::auth::{
+    crc8, generate_ephemeral_pairing_code, pairing_legacy_secrets_enabled, pairing_payload_for_host,
+};
+use crate::device_tokens::DEVICE_SCOPE;
 use crate::dto::*;
 use crate::history::{ClusterHistoryStore, RunObservation};
 use crate::settings_store;
 use crate::state::*;
 use crate::tools;
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Path, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -581,16 +584,147 @@ pub async fn pairing_claim_handler(
     let created_at = ticket.created_at;
     drop(store);
 
-    Json(serde_json::json!({
+    let label = payload
+        .get("label")
+        .or_else(|| payload.get("deviceLabel"))
+        .and_then(|v| v.as_str());
+    let node_id = payload.get("nodeId").and_then(|v| v.as_str());
+    let issued = match state
+        .device_tokens
+        .issue(label.unwrap_or("paired-device"), DEVICE_SCOPE, node_id)
+        .await
+    {
+        Ok(issued) => issued,
+        Err(err) => {
+            tracing::error!("Failed to issue per-device pairing token: {}", err);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Failed to issue device token"
+                })),
+            )
+                .into_response();
+        }
+    };
+    let device = issued.record;
+    let device_token = issued.device_token;
+    let worker_control_token = issued.worker_control_token;
+
+    let mut body = serde_json::json!({
         "ok": true,
         "endpoint": endpoint,
         "rpcPort": rpc_port,
         "issuedAtEpochS": created_at,
         "singleUseConsumed": true,
-        "apiToken": state.api_token,
-        "clusterSecret": state.cluster_secret,
-    }))
-    .into_response()
+        "deviceId": device.device_id,
+        "deviceToken": device_token,
+        "workerControlToken": worker_control_token,
+        "scope": device.scope,
+        "label": device.label,
+    });
+    if pairing_legacy_secrets_enabled() {
+        tracing::warn!(
+            "SILICA_PAIRING_LEGACY_SECRETS=1: /api/pairing/claim still returns global \
+             apiToken/clusterSecret fields; disable once devices are updated"
+        );
+        body["apiToken"] = serde_json::json!(state.api_token);
+        body["clusterSecret"] = serde_json::json!(state.cluster_secret);
+    }
+    Json(body).into_response()
+}
+
+/// Lists paired devices (public view only; token hashes stay server-side).
+pub async fn list_pairing_devices_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let devices: Vec<_> = state
+        .device_tokens
+        .list()
+        .await
+        .iter()
+        .map(|record| record.public_view())
+        .collect();
+    Json(serde_json::json!({ "ok": true, "devices": devices }))
+}
+
+/// Revokes one paired device token immediately.
+pub async fn revoke_pairing_device_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    let node_id = state
+        .device_tokens
+        .find(&device_id)
+        .await
+        .and_then(|record| record.node_id);
+    match state.device_tokens.revoke(&device_id).await {
+        Ok(true) => {
+            if let Some(node_id) = node_id {
+                state.registry.unregister(&node_id).await;
+                crate::state::invalidate_snapshot_cache(&state).await;
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "revoked": true,
+                    "deviceId": device_id
+                })),
+            )
+                .into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Unknown device" })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!("Failed to persist device revocation: {}", err);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Failed to persist device revocation"
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Issues a replacement token for an existing paired device. The previous
+/// token stops working immediately; the new raw token is returned once.
+pub async fn rotate_pairing_device_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    match state.device_tokens.rotate(&device_id).await {
+        Ok(Some(issued)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "device": issued.record.public_view(),
+                "deviceToken": issued.device_token,
+                "workerControlToken": issued.worker_control_token
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Unknown device" })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!("Failed to persist device token rotation: {}", err);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Failed to persist device token rotation"
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 pub async fn wifi_connect_handler(Json(payload): Json<serde_json::Value>) -> impl IntoResponse {

@@ -1,15 +1,7 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <script>
-      try {
-        var raw = localStorage.getItem('silica.settings.v1');
-        var mode = raw ? (JSON.parse(raw).themeMode || 'system') : null;
-        if (!mode) mode = localStorage.getItem('silica.theme.v1') || 'dark';
-        var isLight = mode === 'light' || (mode === 'system' && window.matchMedia && !window.matchMedia('(prefers-color-scheme: dark)').matches);
-        if (!isLight) document.documentElement.classList.add('dark');
-      } catch { document.documentElement.classList.add('dark'); }
-    </script>
+    <script src="/theme-init.js"></script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Silica Cluster — Distributed Local AI Engine</title>

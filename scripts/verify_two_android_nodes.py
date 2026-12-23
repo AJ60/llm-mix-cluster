@@ -18,7 +18,11 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 
-from cluster_test_lib import pick_free_adb_port, probe_tcp_rpc_handshake  # noqa: E402
+from cluster_test_lib import (  # noqa: E402
+    pick_free_adb_port,
+    probe_tcp_rpc_handshake,
+    provision_worker_tokens,
+)
 
 def _find_adb() -> str:
     found = shutil.which("adb")
@@ -73,15 +77,17 @@ def devices() -> list[str]:
     return list(by_hw_serial.values())
 
 
-def verify_worker_control_http(http_port: int, api_token: str | None = None, timeout_s: float = 10.0) -> None:
+def verify_worker_control_http(
+    http_port: int, worker_control_token: str | None = None, timeout_s: float = 10.0
+) -> None:
     deadline = time.time() + timeout_s
     url = f"http://127.0.0.1:{http_port}/worker/status"
     last_err: Exception | None = None
     while time.time() < deadline:
         try:
             headers = {}
-            if api_token:
-                headers["Authorization"] = f"Bearer {api_token}"
+            if worker_control_token:
+                headers["Authorization"] = f"Bearer {worker_control_token}"
             req = urllib.request.Request(url, headers=headers, method="GET")
             with LOCAL_OPENER.open(req, timeout=2.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -281,10 +287,11 @@ def launch_android_worker(
     serial: str,
     host_port: int,
     native_rpc: bool,
+    base_url: str = f"http://127.0.0.1:{MASTER_PORT}",
+    admin_token: str | None = None,
     master_port: int = MASTER_PORT,
-    api_token: str | None = None,
     secret: str = SECRET,
-) -> None:
+) -> tuple[str, str]:
     adb(serial, "reverse", f"tcp:{master_port}", f"tcp:{master_port}")
     adb(serial, "forward", f"tcp:{host_port}", f"tcp:{host_port}")
     # HTTP worker-control API (/worker/prepare, /worker/load) lives at rpcPort + 2000.
@@ -310,9 +317,24 @@ def launch_android_worker(
         start_cmd += ["--ez", "extra_force_embedded_rpc", "true"]
     if secret and secret != "clusterd-default-hmac-key":
         start_cmd += ["--es", "extra_cluster_secret", secret]
-    if api_token:
-        start_cmd += ["--es", "extra_api_token", api_token]
+    # Headless workers authenticate data-plane calls with a per-device token
+    # and guard +2000 worker-control with its paired control token; never
+    # forward the master admin token to the device.
+    device_token, worker_control_token = provision_worker_tokens(
+        base_url,
+        admin_token=admin_token,
+        label=f"android:{serial}",
+    )
+    start_cmd += [
+        "--es",
+        "extra_api_token",
+        device_token,
+        "--es",
+        "extra_worker_control_token",
+        worker_control_token,
+    ]
     adb(*start_cmd)
+    return device_token, worker_control_token
 
 
 def verify_ggml_rpc_list_devices(
@@ -460,7 +482,8 @@ def run_fault_tests(
         serials[0],
         reassigned_port,
         native_rpc,
-        api_token=api_token,
+        base_url=base_url,
+        admin_token=api_token,
         secret=secret,
     )
     wait_handshake_ok(reassigned_port, secret)
@@ -475,7 +498,8 @@ def run_fault_tests(
         serials[1],
         dev1_port,
         native_rpc,
-        api_token=api_token,
+        base_url=base_url,
+        admin_token=api_token,
         secret=secret,
     )
     wait_handshake_ok(dev1_port, secret)
@@ -764,6 +788,7 @@ def main() -> int:
     wait_health(args.master_url)
     active_model_tmp = None
     assigned_ports: list[int] = []
+    worker_control_tokens: dict[int, str] = {}
 
     try:
         active_model_tmp = ensure_active_model(args.master_url, api_token=api_token)
@@ -776,18 +801,23 @@ def main() -> int:
             )
             if args.install:
                 adb(serial, "install", "-r", "--no-streaming", args.apk)
-            launch_android_worker(
+            _device_token, worker_control_token = launch_android_worker(
                 serial,
                 host_port,
                 args.native_rpc,
-                api_token=api_token,
+                base_url=args.master_url,
+                admin_token=api_token,
                 secret=SECRET,
             )
+            worker_control_tokens[host_port] = worker_control_token
 
         time.sleep(1.5)
         for host_port in assigned_ports:
             wait_handshake_ok(host_port, SECRET)
-            verify_worker_control_http(host_port + 2000, api_token=api_token)
+            verify_worker_control_http(
+                host_port + 2000,
+                worker_control_token=worker_control_tokens[host_port],
+            )
 
         state = wait_workers(args.master_url, len(serials), api_token=api_token)
         if args.native_rpc:

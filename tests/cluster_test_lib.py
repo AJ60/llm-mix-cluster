@@ -236,6 +236,99 @@ def http_json(base_url: str, path: str, data=None, method: str = "GET", timeout:
             return err.code, {"raw": raw}
 
 
+def _request_json(
+    url: str,
+    data: dict | None = None,
+    headers: dict[str, str] | None = None,
+    method: str | None = None,
+    timeout: float = 8.0,
+) -> tuple[int, dict]:
+    req_headers = {"Accept": "application/json", **(headers or {})}
+    body_bytes = None
+    if data is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        body_bytes = json.dumps(data).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body_bytes,
+        headers=req_headers,
+        method=method or ("POST" if data is not None else "GET"),
+    )
+    try:
+        with LOCAL_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw}
+        return err.code, parsed
+
+
+def provision_worker_tokens(
+    base_url: str,
+    admin_token: str | None = None,
+    label: str | None = None,
+    timeout: float = 8.0,
+    max_attempts: int = 3,
+) -> tuple[str, str]:
+    """Issue a one-time pairing code and claim per-device worker tokens.
+
+    Returns ``(device_token, worker_control_token)`` for headless worker
+    launch. ``admin_token`` is the master's static ``CLUSTER_API_TOKEN`` when
+    LAN auth is enabled; loopback masters without a token allow the QR
+    endpoint unauthenticated. The claim endpoint itself is public but
+    rate-limited to 10 claims/min per source IP (wall-clock minute bucket),
+    so 429 responses wait out the window and retry.
+    """
+    base = base_url.rstrip("/")
+    headers: dict[str, str] = {}
+    if admin_token and admin_token.strip():
+        headers["Authorization"] = f"Bearer {admin_token.strip()}"
+    status, qr_body = _request_json(
+        f"{base}/api/network/wifi-direct/qr",
+        headers=headers,
+        timeout=timeout,
+    )
+    if status != 200 or not qr_body.get("ok"):
+        raise RuntimeError(
+            f"Failed to issue pairing QR from {base}: HTTP {status} {qr_body}"
+        )
+    code = str((qr_body.get("qr") or {}).get("pairingCode") or "").strip()
+    if not code:
+        raise RuntimeError(f"Pairing QR response missing pairingCode: {qr_body}")
+    payload: dict[str, str] = {"code": code}
+    if label and label.strip():
+        payload["label"] = label.strip()
+    status = 0
+    claim: dict = {}
+    for attempt in range(1, max_attempts + 1):
+        status, claim = _request_json(
+            f"{base}/api/pairing/claim",
+            data=payload,
+            timeout=timeout,
+        )
+        if status == 429 and attempt < max_attempts:
+            # The per-IP window is a wall-clock minute bucket; wait past it.
+            time.sleep(30.0)
+            continue
+        break
+    if status != 200 or not claim.get("ok"):
+        raise RuntimeError(
+            f"Failed to claim pairing tokens from {base}: HTTP {status} {claim}"
+        )
+    device_token = str(claim.get("deviceToken") or "").strip()
+    worker_control_token = str(claim.get("workerControlToken") or "").strip()
+    if not device_token or not worker_control_token:
+        raise RuntimeError(
+            "Pairing claim response is missing per-device tokens "
+            f"(keys: {sorted(claim)})"
+        )
+    return device_token, worker_control_token
+
+
 def build_synthetic_gguf_v3(
     arch: str,
     name: str,

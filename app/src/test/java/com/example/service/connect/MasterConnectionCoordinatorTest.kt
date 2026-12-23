@@ -509,6 +509,7 @@ class MasterConnectionCoordinatorTest {
                 apiToken = "tok-claimed",
                 clusterSecret = "claimed-secret",
                 httpStatus = 200,
+                workerControlToken = "sil_wctl_claimed",
             )
         }
         probe.responder = { url, _ ->
@@ -527,6 +528,8 @@ class MasterConnectionCoordinatorTest {
         assertTrue(state.sharing)
         assertEquals("192.168.1.30:3000", state.session.masterHostPort)
         assertEquals("tok-claimed", state.session.apiToken)
+        assertEquals("sil_wctl_claimed", state.session.workerControlToken)
+        assertEquals("sil_wctl_claimed", store.loadSession()?.workerControlToken)
         assertEquals("192.168.1.30:3000", claimedAddr)
         assertEquals("abc123", claimedCode)
         assertEquals(listOf("claimed-secret"), secretWrites)
@@ -534,6 +537,7 @@ class MasterConnectionCoordinatorTest {
         assertEquals(1, worker.starts.size)
         assertEquals("claimed-secret", worker.starts[0].second)
         assertEquals("tok-claimed", worker.starts[0].first.apiToken)
+        assertEquals("sil_wctl_claimed", worker.starts[0].first.workerControlToken)
         assertEquals(listOf("http://192.168.1.30:3000" to "tok-claimed"), probe.calls.toList())
     }
 

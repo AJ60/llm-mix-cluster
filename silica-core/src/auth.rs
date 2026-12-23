@@ -1,7 +1,8 @@
+use crate::device_tokens::{DeviceTokenStore, ADMIN_SCOPE};
 use crate::state::*;
 use axum::{
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -41,11 +42,120 @@ fn extract_bearer_token(header_val: &str) -> Option<&str> {
     }
 }
 
+/// Public endpoints that work without a bearer token (static assets plus the
+/// unauthenticated health/beacon/pairing-claim discovery surface).
+pub fn is_public_path(path: &str) -> bool {
+    path == "/health"
+        || path == "/api/cluster/beacon"
+        || path == "/api/pairing/claim"
+        || (!path.starts_with("/api") && !path.starts_with("/v1"))
+}
+
+/// Device-management endpoints require an admin credential (the static
+/// `CLUSTER_API_TOKEN` or a device record explicitly scoped `admin`).
+pub fn is_admin_path(path: &str) -> bool {
+    path == "/api/pairing/devices" || path.starts_with("/api/pairing/devices/")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthGrant {
+    Admin,
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejection {
+    /// Missing or unknown token.
+    Unauthorized,
+    /// Valid device token, but the endpoint requires admin scope.
+    Forbidden,
+}
+
+/// Authenticated caller metadata attached to each request by `auth_middleware`.
+/// `authenticated` is false for public paths and no-token loopback dev mode.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct AuthIdentity {
+    pub authenticated: bool,
+    pub grant: AuthGrant,
+    pub device_id: Option<String>,
+}
+
+impl Default for AuthIdentity {
+    fn default() -> Self {
+        Self {
+            authenticated: false,
+            grant: AuthGrant::Device,
+            device_id: None,
+        }
+    }
+}
+
+/// Resolve a bearer token against the static admin credential and the
+/// per-device token registry, retaining the device id when a device token was
+/// used. Revoked/unknown tokens are unauthorized; valid non-admin device tokens
+/// are forbidden from admin-only endpoints.
+pub async fn authenticate_bearer(
+    device_tokens: &DeviceTokenStore,
+    admin_token: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> Result<AuthIdentity, AuthRejection> {
+    let Some(token) = bearer.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err(AuthRejection::Unauthorized);
+    };
+    if constant_time_eq(token, admin_token) {
+        return Ok(AuthIdentity {
+            authenticated: true,
+            grant: AuthGrant::Admin,
+            device_id: None,
+        });
+    }
+    let Some(record) = device_tokens.verify(token).await else {
+        return Err(AuthRejection::Unauthorized);
+    };
+    let admin_scope = record.scope.eq_ignore_ascii_case(ADMIN_SCOPE);
+    if is_admin_path(path) && !admin_scope {
+        return Err(AuthRejection::Forbidden);
+    }
+    Ok(AuthIdentity {
+        authenticated: true,
+        grant: if admin_scope {
+            AuthGrant::Admin
+        } else {
+            AuthGrant::Device
+        },
+        device_id: Some(record.device_id),
+    })
+}
+
+/// Resolve a bearer token to its authorization grant (without identity details).
+#[allow(dead_code)]
+pub async fn authorize_bearer(
+    device_tokens: &DeviceTokenStore,
+    admin_token: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> Result<AuthGrant, AuthRejection> {
+    authenticate_bearer(device_tokens, admin_token, path, bearer)
+        .await
+        .map(|identity| identity.grant)
+}
+
+/// Legacy rollout escape hatch: when set to `1`, `/api/pairing/claim` keeps
+/// returning the global `apiToken`/`clusterSecret` fields for old clients.
+pub fn pairing_legacy_secrets_enabled() -> bool {
+    std::env::var("SILICA_PAIRING_LEGACY_SECRETS")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    let mut identity = AuthIdentity::default();
     // DNS-rebinding defense for unauthenticated loopback binds: reject browser/HTTP
     // requests whose Host header is not loopback when the master binds loopback only.
     if state.api_token.is_none() && is_allowed_loopback_host(&state.bind_host) {
@@ -63,28 +173,68 @@ pub async fn auth_middleware(
             }
         }
     }
-    if let Some(expected) = state.api_token {
+    if let Some(expected) = state.api_token.as_deref() {
         let path = request.uri().path().to_string();
-        let public = path == "/health"
-            || path == "/api/cluster/beacon"
-            || path == "/api/pairing/claim"
-            || (!path.starts_with("/api") && !path.starts_with("/v1"));
-        let authorized = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(extract_bearer_token)
-            .map(|token| constant_time_eq(token, &expected))
-            .unwrap_or(false);
-        if !public && !authorized {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "ok": false, "error": "Bearer token required" })),
-            )
-                .into_response();
+        if !is_public_path(&path) {
+            let bearer = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_bearer_token);
+            match authenticate_bearer(&state.device_tokens, expected, &path, bearer).await {
+                Ok(auth) => identity = auth,
+                Err(AuthRejection::Unauthorized) => {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "ok": false, "error": "Bearer token required" })),
+                    )
+                        .into_response();
+                }
+                Err(AuthRejection::Forbidden) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "Admin bearer token required for device management"
+                        })),
+                    )
+                        .into_response();
+                }
+            }
         }
     }
+    request.extensions_mut().insert(identity);
     next.run(request).await
+}
+
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=()";
+
+/// Attach baseline browser hardening headers to every response (embedded UI
+/// assets and API JSON alike). HSTS is intentionally absent until TLS lands.
+pub fn apply_security_headers(headers: &mut HeaderMap) {
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(HeaderName::from_static("referrer-policy"))
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    headers
+        .entry(HeaderName::from_static("content-security-policy"))
+        .or_insert(HeaderValue::from_static(CONTENT_SECURITY_POLICY));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(PERMISSIONS_POLICY));
+}
+
+pub async fn security_headers_middleware(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    apply_security_headers(response.headers_mut());
+    response
 }
 
 /// Generates a 128-bit hex pairing code. Fails closed if the OS CSPRNG is
@@ -169,6 +319,7 @@ pub fn crc8(data: &[u8]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_tokens::{DeviceTokenStore, ADMIN_SCOPE, DEVICE_SCOPE};
 
     #[test]
     fn host_allowlist_and_bearer_parser_handle_edge_cases() {
@@ -181,5 +332,162 @@ mod tests {
         assert_eq!(extract_bearer_token("bearer abc123 "), Some("abc123"));
         assert_eq!(extract_bearer_token("Bearer xyz"), Some("xyz"));
         assert_eq!(extract_bearer_token("Basic abc"), None);
+    }
+
+    #[test]
+    fn public_and_admin_path_classification() {
+        assert!(is_public_path("/health"));
+        assert!(is_public_path("/api/cluster/beacon"));
+        assert!(is_public_path("/api/pairing/claim"));
+        assert!(is_public_path("/"));
+        assert!(is_public_path("/assets/index.js"));
+        assert!(!is_public_path("/api/cluster/state"));
+        assert!(!is_public_path("/v1/models"));
+        assert!(is_admin_path("/api/pairing/devices"));
+        assert!(is_admin_path("/api/pairing/devices/dev_1/revoke"));
+        assert!(!is_admin_path("/api/pairing/claim"));
+        assert!(!is_admin_path("/api/pairing/devicesX"));
+    }
+
+    #[tokio::test]
+    async fn device_tokens_authorize_and_admin_endpoints_require_admin_scope() {
+        let store = DeviceTokenStore::in_memory();
+        let issued_device = store
+            .issue("phone", DEVICE_SCOPE, Some("node-1"))
+            .await
+            .expect("issue");
+        let device = issued_device.record;
+        let device_token = issued_device.device_token;
+        let issued_admin = store
+            .issue("laptop", ADMIN_SCOPE, None)
+            .await
+            .expect("issue");
+        let admin = issued_admin.record;
+        let admin_device_token = issued_admin.device_token;
+
+        // Static admin token grants admin everywhere.
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/cluster/state",
+                Some("master-token")
+            )
+            .await,
+            Ok(AuthGrant::Admin)
+        );
+        // Paired device token reaches data-plane endpoints.
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/cluster/state",
+                Some(&device_token)
+            )
+            .await,
+            Ok(AuthGrant::Device)
+        );
+        assert_eq!(
+            authorize_bearer(&store, "master-token", "/v1/models", Some(&device_token)).await,
+            Ok(AuthGrant::Device)
+        );
+        // ...but not device management.
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/pairing/devices",
+                Some(&device_token)
+            )
+            .await,
+            Err(AuthRejection::Forbidden)
+        );
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/pairing/devices/abc/revoke",
+                Some(&device_token)
+            )
+            .await,
+            Err(AuthRejection::Forbidden)
+        );
+        // An admin-scoped device token can manage devices.
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/pairing/devices",
+                Some(&admin_device_token)
+            )
+            .await,
+            Ok(AuthGrant::Admin)
+        );
+        // Missing/unknown tokens are unauthorized.
+        assert_eq!(
+            authorize_bearer(&store, "master-token", "/api/cluster/state", None).await,
+            Err(AuthRejection::Unauthorized)
+        );
+        assert_eq!(
+            authorize_bearer(&store, "master-token", "/api/cluster/state", Some("bogus")).await,
+            Err(AuthRejection::Unauthorized)
+        );
+        // Revocation takes effect immediately.
+        assert!(store.revoke(&device.device_id).await.expect("revoke"));
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/cluster/state",
+                Some(&device_token)
+            )
+            .await,
+            Err(AuthRejection::Unauthorized)
+        );
+        // Rotation invalidates the previous token and keeps the admin scope intact.
+        let rotated = store
+            .rotate(&admin.device_id)
+            .await
+            .expect("rotate")
+            .expect("record");
+        let new_token = rotated.device_token;
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/pairing/devices",
+                Some(&new_token)
+            )
+            .await,
+            Ok(AuthGrant::Admin)
+        );
+        assert_eq!(
+            authorize_bearer(
+                &store,
+                "master-token",
+                "/api/pairing/devices",
+                Some(&admin_device_token)
+            )
+            .await,
+            Err(AuthRejection::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn security_headers_are_applied_without_overwriting_existing_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(self)"),
+        );
+        apply_security_headers(&mut headers);
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(
+            headers.get("content-security-policy").unwrap(),
+            CONTENT_SECURITY_POLICY
+        );
+        assert_eq!(headers.get("permissions-policy").unwrap(), "camera=(self)");
     }
 }

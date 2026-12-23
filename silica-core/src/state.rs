@@ -525,6 +525,8 @@ pub struct AppState {
     pub caches: CacheStore,
     pub reload: ReloadState,
     pub pairing_codes: Arc<RwLock<std::collections::HashMap<String, PairingTicket>>>,
+    /// Per-device bearer tokens issued by `/api/pairing/claim`; hashed at rest.
+    pub device_tokens: crate::device_tokens::DeviceTokenStore,
     pub cluster_secret: String,
     pub boot_id: String,
     pub bind_host: String,

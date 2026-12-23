@@ -98,6 +98,38 @@ try {
     $pkg = "com.aistudio.clusterlab.kxmpzq"
     $activity = "$pkg/com.example.service.RpcControlActivity"
     $clusterSecret = if ($env:CLUSTER_SECRET) { $env:CLUSTER_SECRET } else { "clusterd-default-hmac-key" }
+    $masterBaseUrl = "http://127.0.0.1:$MasterPort"
+
+    function Invoke-SilicaPairingClaim([string]$Label) {
+        $headers = @{ Accept = "application/json" }
+        if ($env:CLUSTER_API_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:CLUSTER_API_TOKEN)"
+        }
+        $qr = Invoke-RestMethod -Uri "$masterBaseUrl/api/network/wifi-direct/qr" -Headers $headers -Method Get -TimeoutSec 8
+        $code = $qr.qr.pairingCode
+        if (-not $code) { throw "Master QR response did not include a pairing code" }
+        $body = @{ code = $code; label = $Label } | ConvertTo-Json
+        # Claim is public but rate-limited to 10 claims/min per source IP
+        # (wall-clock minute bucket), so back off past the window on 429.
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $claim = Invoke-RestMethod -Uri "$masterBaseUrl/api/pairing/claim" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 8
+                if ($claim.ok -and $claim.deviceToken -and $claim.workerControlToken) {
+                    return $claim
+                }
+                throw "Pairing claim missing per-device tokens"
+            } catch {
+                $status = 0
+                try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+                if ($status -eq 429 -and $attempt -lt 3) {
+                    Write-Host "  [WARN] Pairing claim rate-limited; waiting for the per-minute window..." -ForegroundColor DarkYellow
+                    Start-Sleep -Seconds 30
+                    continue
+                }
+                throw
+            }
+        }
+    }
 
     function Get-FreeAdbPortTriple([string]$Serial, [int]$BasePort, [System.Collections.Generic.HashSet[int]]$UsedPorts) {
         $pkgInfo = ((& $adbCmd -s $Serial shell dumpsys package $pkg 2>$null) | Out-String)
@@ -146,12 +178,15 @@ try {
         & $adbCmd -s $serial forward "tcp:$ggmlRpcPort" "tcp:$ggmlRpcPort" | Out-Null
         & $adbCmd -s $serial forward "tcp:$httpControlPort" "tcp:$httpControlPort" | Out-Null
 
-        # Launch RpcControlActivity
+        # Launch RpcControlActivity with per-device data-plane and worker-control
+        # tokens issued via pairing (never forward the master admin token).
         & $adbCmd -s $serial shell am force-stop $pkg | Out-Null
-        $secretArgs = @("--es", "extra_cluster_secret", $clusterSecret)
-        if ($env:CLUSTER_API_TOKEN) {
-            $secretArgs += @("--es", "extra_api_token", $env:CLUSTER_API_TOKEN)
-        }
+        $claim = Invoke-SilicaPairingClaim "android:$serial"
+        $secretArgs = @(
+            "--es", "extra_cluster_secret", $clusterSecret,
+            "--es", "extra_api_token", $claim.deviceToken,
+            "--es", "extra_worker_control_token", $claim.workerControlToken
+        )
         if ($HandshakeOnly) {
             & $adbCmd -s $serial shell am start -n $activity `
                 --ei extra_rpc_port $controlPort `
@@ -169,7 +204,11 @@ try {
     Write-Host "`n[4/4] Verifying Worker Registration with Master (http://127.0.0.1:$MasterPort)..." -ForegroundColor Yellow
     Start-Sleep -Seconds 3
     try {
-        $hw = Invoke-RestMethod -Uri "http://127.0.0.1:$MasterPort/api/cluster/hardware" -TimeoutSec 5
+        $hwHeaders = @{ Accept = "application/json" }
+        if ($env:CLUSTER_API_TOKEN) {
+            $hwHeaders["Authorization"] = "Bearer $($env:CLUSTER_API_TOKEN)"
+        }
+        $hw = Invoke-RestMethod -Uri "$masterBaseUrl/api/cluster/hardware" -Headers $hwHeaders -TimeoutSec 5
         $count = $hw.verifiedWorkers.Count
         Write-Host "  [OK] Master verified $count active worker(s)." -ForegroundColor Green
         foreach ($w in $hw.verifiedWorkers) {

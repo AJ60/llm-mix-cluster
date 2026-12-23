@@ -325,10 +325,13 @@ pub struct LinkQuality {
     pub pkt_loss_pct: f64,
 }
 
-pub fn random_nonce() -> [u8; 8] {
+/// Generates an 8-byte handshake nonce. Fails closed if the OS CSPRNG is
+/// unavailable instead of panicking inside request/worker paths.
+pub fn random_nonce() -> Result<[u8; 8], String> {
     let mut nonce = [0u8; 8];
-    getrandom::getrandom(&mut nonce).expect("OS CSPRNG unavailable for protocol nonce");
-    nonce
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| format!("OS CSPRNG unavailable for protocol nonce: {e}"))?;
+    Ok(nonce)
 }
 
 fn v10_challenge(prefix: &[u8], nonce: &[u8; 8]) -> Vec<u8> {
@@ -741,7 +744,7 @@ fn probe_worker_handshake_version(
     version: u32,
 ) -> Result<(GgufHandshakeFrame, f64), String> {
     let start = Instant::now();
-    let nonce = random_nonce();
+    let nonce = random_nonce()?;
     let request = if version == HANDSHAKE_VERSION_V11 {
         encode_v11_request(secret, &nonce)
     } else {
@@ -818,7 +821,7 @@ fn open_authenticated_bandwidth_stream(
     timeout: Duration,
     version: u32,
 ) -> Result<TcpStream, String> {
-    let nonce = random_nonce();
+    let nonce = random_nonce()?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TCP connect failed to {}: {}", addr, e))?;
     let _ = stream.set_nodelay(true);

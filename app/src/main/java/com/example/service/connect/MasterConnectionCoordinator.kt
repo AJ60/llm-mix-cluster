@@ -411,6 +411,8 @@ class MasterConnectionCoordinator(
         var masterAddr = details.masterAddr
         var token = details.apiToken?.trim()?.takeIf { it.isNotEmpty() }
         var secretOverride = details.secret?.takeIf { MasterSessionStore.isUsableClusterSecret(it) }
+        var workerControlToken: String? = null
+        var claimed = false
 
         val pairingCode = details.pairingCode
         if (!pairingCode.isNullOrBlank()) {
@@ -431,12 +433,21 @@ class MasterConnectionCoordinator(
             token = claim.apiToken?.trim()?.takeIf { it.isNotEmpty() } ?: token
             secretOverride = claim.clusterSecret?.takeIf { MasterSessionStore.isUsableClusterSecret(it) }
                 ?: secretOverride
+            workerControlToken = claim.workerControlToken?.trim()?.takeIf { it.isNotEmpty() }
+            claimed = true
         }
 
         if (masterAddr.isBlank()) {
             return publishIfCurrent(ticket, MasterConnectionState.Failed(ConnectFailure.InvalidQr))
         }
         val normalizedMaster = AndroidMasterDiscovery.normalizeHostPort(masterAddr)
+        if (!claimed) {
+            workerControlToken = storedSession
+                ?.takeIf { sameMaster(it.masterHostPort, normalizedMaster) }
+                ?.workerControlToken
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
         val candidate = MasterCandidate(
             hostPort = normalizedMaster,
             linkKind = MasterSessionStore.inferLegacyLinkKind(normalizedMaster),
@@ -468,6 +479,7 @@ class MasterConnectionCoordinator(
             masterHostPort = normalizedMaster,
             linkKind = candidate.linkKind,
             apiToken = token,
+            workerControlToken = workerControlToken,
         )
         return finishConnected(candidate, api, shareRequested, readClusterSecret(), ticket, storedForToken)
     }
@@ -484,10 +496,20 @@ class MasterConnectionCoordinator(
         val fallbackToken = storedForToken
             ?.takeIf { sameMaster(it.masterHostPort, candidate.hostPort) }
             ?.apiToken
+        val sameMasterExisting = store.loadSession()
+            ?.takeIf { sameMaster(it.masterHostPort, candidate.hostPort) }
+        val workerControlToken = if (
+            storedForToken != null && sameMaster(storedForToken.masterHostPort, candidate.hostPort)
+        ) {
+            storedForToken.workerControlToken
+        } else {
+            sameMasterExisting?.workerControlToken
+        }
         val session = MasterSession(
             masterHostPort = candidate.hostPort,
             linkKind = candidate.linkKind,
             apiToken = api.bearerToken ?: fallbackToken,
+            workerControlToken = workerControlToken,
         )
         val loopback = candidate.isUsbLoopback ||
             MasterSessionStore.isLoopbackHostPort(candidate.hostPort)
@@ -534,13 +556,13 @@ class MasterConnectionCoordinator(
         ticket: Long,
     ): MasterConnectionState {
         if (isStale(ticket)) return _state.value
-        val loopbackToken = storedSession
+        val loopbackSession = storedSession
             ?.takeIf { MasterSessionStore.isLoopbackHostPort(it.masterHostPort) }
-            ?.apiToken
         val session = MasterSession(
             masterHostPort = AndroidMasterDiscovery.LOOPBACK_HOST_PORT,
             linkKind = MasterLinkKind.USB_LOOPBACK,
-            apiToken = loopbackToken,
+            apiToken = loopbackSession?.apiToken,
+            workerControlToken = loopbackSession?.workerControlToken,
         )
         store.saveSession(session)
         val persisted = store.loadSession() ?: session
@@ -760,6 +782,7 @@ class MasterConnectionCoordinator(
                             clusterSecret = result.clusterSecret,
                             httpStatus = result.httpStatus,
                             error = result.error,
+                            workerControlToken = result.workerControlToken,
                         )
                     }
                 },

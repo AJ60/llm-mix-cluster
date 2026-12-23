@@ -9,7 +9,7 @@ use crate::tools;
 use crate::tuning_advisor;
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -339,6 +339,7 @@ fn registration_changed_plan_inputs(prev: &LiveNodeInput, next: &LiveNodeInput) 
 
 pub async fn register_worker_handler(
     State(state): State<AppState>,
+    Extension(identity): Extension<crate::auth::AuthIdentity>,
     Json(req): Json<WorkerRegisterRequest>,
 ) -> Response {
     let browser_worker =
@@ -360,6 +361,23 @@ pub async fn register_worker_handler(
     let previous = state.registry.get_worker(requested_id.trim()).await;
     match state.registry.register_and_verify(req).await {
         Ok(node) => {
+            // Associate the authenticated paired device token with this node id
+            // so outbound worker-control calls can present the device's
+            // worker-control token instead of the master admin token.
+            if let Some(device_id) = identity.device_id.as_deref() {
+                if let Err(err) = state
+                    .device_tokens
+                    .bind_node(device_id, &node.node_id)
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to bind paired device {} to node {}: {}",
+                        device_id,
+                        node.node_id,
+                        err
+                    );
+                }
+            }
             let plan_inputs_changed = previous
                 .as_ref()
                 .map(|prev| registration_changed_plan_inputs(prev, &node))
@@ -398,11 +416,15 @@ pub async fn query_worker_control_status(
 ) -> Option<planner::WorkerLoadState> {
     let ctrl_port = worker.control_port.filter(|p| *p > 0)?;
     let url = format!("http://{}:{}/worker/status", worker.ip, ctrl_port);
+    let worker_token = state
+        .device_tokens
+        .worker_control_token_for_node(&worker.node_id)
+        .await;
     let mut req = state
         .http_client
         .get(&url)
         .timeout(Duration::from_millis(1200));
-    if let Some(ref token) = state.api_token {
+    if let Some(token) = worker_token {
         req = req.bearer_auth(token);
     }
     let resp = req.send().await.ok()?;

@@ -169,7 +169,11 @@ struct WorkerControlState {
     replica_child: Arc<tokio::sync::Mutex<Option<WorkerReplicaProcess>>>,
     job_guard: ChildJobGuard,
     http_client: reqwest::Client,
+    /// Master admin token used for outbound master calls (blob downloads, etc.).
     api_token: Option<String>,
+    /// Per-device token expected from the master on the `+2000` control listener.
+    /// `None` makes the listener fail closed.
+    control_token: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -605,21 +609,29 @@ async fn worker_control_auth(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(ref expected) = state.api_token {
-        let authorized = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|token| constant_time_str_eq(token.trim(), expected))
-            .unwrap_or(false);
-        if !authorized {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "ok": false, "error": "Bearer token required" })),
-            )
-                .into_response();
-        }
+    let Some(expected) = state.control_token.as_deref() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Worker control token not configured"
+            })),
+        )
+            .into_response();
+    };
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|token| constant_time_str_eq(token.trim(), expected))
+        .unwrap_or(false);
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "Bearer token required" })),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -1507,11 +1519,33 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         .parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or_else(|_| opts.bind_host.eq_ignore_ascii_case("localhost"));
+    let control_token = std::env::var("SILICA_WORKER_CONTROL_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            if std::env::var("SILICA_ALLOW_LEGACY_WORKER_CONTROL_AUTH").as_deref() == Ok("1") {
+                api_token.clone()
+            } else {
+                None
+            }
+        });
     if !bind_is_loopback && api_token.is_none() {
         return Err(format!(
             "Refusing to bind non-loopback worker control/RPC on {} without CLUSTER_API_TOKEN.",
             opts.bind_host
         ));
+    }
+    if !bind_is_loopback && control_token.is_none() {
+        return Err(format!(
+            "Refusing to bind non-loopback worker control on {} without SILICA_WORKER_CONTROL_TOKEN.",
+            opts.bind_host
+        ));
+    }
+    if control_token.is_none() {
+        tracing::warn!(
+            "Worker control listener has no SILICA_WORKER_CONTROL_TOKEN; all +2000 control requests will be rejected"
+        );
     }
 
     let raw_cap = safe_ram_cap_mb_for_os(
@@ -1605,6 +1639,7 @@ pub async fn run_worker_mode(opts: WorkerCliOptions) -> Result<(), String> {
         job_guard: job_guard.clone(),
         http_client: replica_client,
         api_token: api_token.clone(),
+        control_token,
     };
     let control_router = build_worker_control_router(control_state);
     let bind_control_host = opts.bind_host.clone();
@@ -2048,6 +2083,7 @@ mod tests {
             job_guard: ChildJobGuard::default(),
             http_client: reqwest::Client::new(),
             api_token: None,
+            control_token: None,
         };
         let req = WorkerReplicaLoadRequest {
             model_fingerprint: uniq.clone(),

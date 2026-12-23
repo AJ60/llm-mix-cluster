@@ -24,7 +24,8 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
 
 ## 2. State at handover
 
-- **Branch:** `main` at **`2428823`** (**4 commits ahead of `origin/main`**, working tree clean). All Phase 0–3 audit fixes, P0/P1 hardening, `RpcService.kt` 3-module extraction, and the 4-node hardware E2E verification are committed.
+- **Branch:** `main` at **`01c2eb7`** (**8 commits ahead of `origin/main`**, working tree clean, **not pushed**). Includes the Phase 0 security pass (per-device pairing tokens + worker-control auth; see below and `docs/TLS_AND_SCOPED_TOKENS.md` §0). All Phase 0–3 audit fixes, P0/P1 hardening, `RpcService.kt` 3-module extraction, and the 4-node hardware E2E verification are committed.
+- **Phase 0 security pass (committed `01c2eb7`, 2026-12-23):** `device_tokens.rs` registry (`devices.json`, SHA-256 hashes, `sil_dev_`/`sil_wctl_` tokens, revoke/rotate under admin-gated `/api/pairing/devices*`); claim issues per-device tokens only (global secrets behind `SILICA_PAIRING_LEGACY_SECRETS=1`); registration binds `device_id`→`node_id` and `post_worker_control`/replica calls send only the per-node worker-control token (never the admin bearer); Android keeps `pairedApiToken` + `pairedWorkerControlToken` as separate Keystore-encrypted prefs and its `+2000` listener **fails closed** (escape hatch `-PsilicaRequireWorkerControlAuth=false`); standalone `clusterd worker` reads `SILICA_WORKER_CONTROL_TOKEN` (legacy loopback behind `SILICA_ALLOW_LEGACY_WORKER_CONTROL_AUTH=1`); browser security headers + CSP with `public/theme-init.js`; legacy `?apiToken=` links removed; headless scripts (`deploy_android_fleet.ps1`, `setup_android_node.ps1/.sh`, `verify_two_android_nodes.py`, `benchmark_local_models.py`) provision per-device tokens via `cluster_test_lib.provision_worker_tokens` with 429 backoff. Gates re-run green: Rust `cargo fmt`/`clippy -D warnings`/`test --locked` **161/161** + release/debug builds; `npm run lint` + `npm test` **159/159** + `npm run build`; Python `check_request_dto_parity.py`, `check_planner_parity.py`, `check_android_register_parity.py` OK + CI-safe unittest subset OK; Android `:app:compileDebugKotlin` + `:app:testDebugUnitTest` green. **Fleet hardware validation of the token flow still pending.**
 - **Local gates verified (pinned Rust 1.100.0 + Node 24.19.0, 2026-12-22/23):**
   - Rust (`silica-core`): `cargo fmt --check` clean, `cargo clippy --locked --all-targets -- -D warnings` clean, `cargo test --locked` **152/152** (parallel), release & debug builds green.
   - Tauri (`src-tauri`): `cargo fmt` clean, `cargo clippy --locked --all-targets -- -D warnings` clean, `cargo test --locked` **2/2**.
@@ -51,8 +52,12 @@ shards model layers across heterogeneous hardware under hard zero-OOM / safe-RAM
   supervisor level but not yet fleet-soaked. The supervisor `[supervisor]` logging, crash handoff,
   and 10-min LMK auto-clear **were** hardware-validated (2026-12-20/21 follow-ups). See §5.
 
-### Recent commits (newest first — 4 ahead of `origin/main`, tree clean)
+### Recent commits (newest first — 8 ahead of `origin/main`, tree clean, not pushed)
 ```
+01c2eb7 feat(security): per-device pairing tokens + fail-closed worker-control auth
+7c65aac Merge branch 'main' of https://github.com/AJ60/llm-mix-cluster
+d94e07c chore: redact device serials from tracked docs and remove AI Studio boilerplate
+397caa3 docs: refresh HANDOVER, AGENTS, and CHANGELOG for Phase 0-3 and 4-node E2E
 2428823 fix(e2e): detect dynamic ggml-cuda backend, skip WinNAT-reserved ADB ports, fix safeCapMb log
 feffad6 refactor(android,web,docs): extract 3 modules from RpcService.kt, drop dead qrEncoder, add TLS design doc
 929957c refactor(core,android): single-flight hw cache, quant-aware MoE, reload dedup, 0 warnings
@@ -236,14 +241,14 @@ python -m unittest tests.test_protocol_vectors tests.test_loopback_proxy_bypass 
    passed on hardware and the follow-ups (`clearLmkBackoff` auto-clear, `[supervisor]` logging) are
    hardware-validated; the build default is now `true` (rollback `-PsilicaSupervisorReconnect=false`).
     Android suite 348/348 with the flag on.
-4. **Push commits / trigger CI** — Pending commit/push of current P0/P1 + Phase 0 working tree changes.
+4. **Push commits / trigger CI** — P0/P1 + Phase 0 changes are committed locally (`01c2eb7`); push is pending user approval.
 
 ### Remaining / deferred (P2/P3)
 - **Further `RpcService.kt` decomposition** — reduced from `5,592 → 4,269` lines (`WorkerLoadController.kt`, `ThermalScalingPolicy.kt`, `HardwareProbe.kt` extracted); remaining candidates are `WorkerControlServer` and `MasterRegistrationClient`.
-- **TLS + per-device scoped tokens** — design doc ready at `docs/TLS_AND_SCOPED_TOKENS.md`.
+- **TLS + per-device scoped tokens** — Milestone A (per-device tokens, `devices.json` registry, revoke/rotate, fail-closed `+2000` worker-control auth, per-node control-token forwarding, script provisioning) is **implemented (`01c2eb7`)**; see `docs/TLS_AND_SCOPED_TOKENS.md` §0 for the shipped surface and rollout flags. Milestones B–D (TLS/SPKI pinning, v12 per-device HMAC, strict cleartext) remain proposed. **Hardware validation of the token flow on the fleet is pending** (pair → register → reload with `sil_wctl_` auth, plus one revocation round-trip).
 - **True per-phone NEON baseline & value-prop benchmarks** — re-capture NEON with `allocated_layers > 0` (now enforced by `capture_neon_baseline.py`), and benchmark a model exceeding master RAM + `ReplicaPool` multi-client throughput.
 - **Legacy Android UI retirement** — keep behind `-PsilicaNewUi=false` until diagnostics/role/calibration are ported into `newui/`.
-- **Push commits / trigger CI** — 4 commits ahead of `origin/main` (ready to push when desired).
+- **Push commits / trigger CI** — 8 commits ahead of `origin/main` (ready to push when desired).
 
 ### Known flake (fixed, watch for regression)
 - `SilicaViewModelAutoConnectTest > telemetry endpoint sync…` used to time out under full-suite

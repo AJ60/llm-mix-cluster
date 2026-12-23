@@ -4,6 +4,7 @@
 
 mod auth;
 mod chat_sessions;
+mod device_tokens;
 mod discovery;
 mod dto;
 mod engine;
@@ -21,7 +22,7 @@ mod tools;
 mod tuning_advisor;
 mod worker;
 
-use auth::auth_middleware;
+use auth::{auth_middleware, security_headers_middleware};
 use axum::{
     extract::Request,
     http::{header, StatusCode},
@@ -246,6 +247,9 @@ async fn main() {
         caches: CacheStore::new(),
         reload: ReloadState::new(),
         pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        device_tokens: crate::device_tokens::DeviceTokenStore::load_or_default(
+            crate::device_tokens::devices_path(),
+        ),
         cluster_secret,
         boot_id: generate_boot_id(),
         bind_host: bind_host.clone(),
@@ -302,6 +306,15 @@ async fn main() {
         .route("/api/network/wifi-direct/status", get(wifi_status_handler))
         .route("/api/network/wifi-direct/qr", get(wifi_qr_handler))
         .route("/api/pairing/claim", post(pairing_claim_handler))
+        .route("/api/pairing/devices", get(list_pairing_devices_handler))
+        .route(
+            "/api/pairing/devices/:id/revoke",
+            post(revoke_pairing_device_handler),
+        )
+        .route(
+            "/api/pairing/devices/:id/rotate",
+            post(rotate_pairing_device_handler),
+        )
         .route(
             "/api/network/wifi-direct/connect",
             post(wifi_connect_handler),
@@ -396,7 +409,8 @@ async fn main() {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
-        ));
+        ))
+        .layer(axum::middleware::from_fn(security_headers_middleware));
 
     if std::env::var("SILICA_DISABLE_ADB_AUTO_CONNECT").as_deref() != Ok("1") {
         let adb_state = state.clone();
@@ -607,6 +621,7 @@ mod tests {
             caches: CacheStore::new(),
             reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            device_tokens: crate::device_tokens::DeviceTokenStore::in_memory(),
             cluster_secret: test_secret.clone(),
             boot_id: generate_boot_id(),
             bind_host: "127.0.0.1".to_string(),
@@ -634,9 +649,57 @@ mod tests {
         assert_eq!(first.status(), StatusCode::OK);
         let first_bytes = first.into_body().collect().await.unwrap().to_bytes();
         let first_json: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
-        assert_eq!(first_json["apiToken"], "lan-bearer-token-99");
-        assert_eq!(first_json["clusterSecret"], test_secret);
         assert_eq!(first_json["singleUseConsumed"], true);
+        assert!(first_json.get("apiToken").is_none());
+        assert!(first_json.get("clusterSecret").is_none());
+        let device_token = first_json["deviceToken"]
+            .as_str()
+            .expect("deviceToken issued")
+            .to_string();
+        assert!(device_token.starts_with(crate::device_tokens::DEVICE_TOKEN_PREFIX));
+        let worker_control_token = first_json["workerControlToken"]
+            .as_str()
+            .expect("workerControlToken issued")
+            .to_string();
+        assert!(worker_control_token.starts_with(crate::device_tokens::WORKER_CONTROL_TOKEN_PREFIX));
+        assert_ne!(worker_control_token, device_token);
+        assert_eq!(first_json["scope"], "device");
+        let device_id = first_json["deviceId"]
+            .as_str()
+            .expect("deviceId issued")
+            .to_string();
+        let verified = state
+            .device_tokens
+            .verify(&device_token)
+            .await
+            .expect("issued device token verifies");
+        assert_eq!(verified.device_id, device_id);
+        assert_eq!(
+            verified.worker_control_token.as_deref(),
+            Some(worker_control_token.as_str())
+        );
+
+        // The issued device token authorizes data-plane calls but not admin device management.
+        assert_eq!(
+            crate::auth::authorize_bearer(
+                &state.device_tokens,
+                "lan-bearer-token-99",
+                "/api/cluster/state",
+                Some(&device_token),
+            )
+            .await,
+            Ok(crate::auth::AuthGrant::Device)
+        );
+        assert_eq!(
+            crate::auth::authorize_bearer(
+                &state.device_tokens,
+                "lan-bearer-token-99",
+                "/api/pairing/devices",
+                Some(&device_token),
+            )
+            .await,
+            Err(crate::auth::AuthRejection::Forbidden)
+        );
 
         let replay = pairing_claim_handler(
             State(state),
@@ -981,6 +1044,7 @@ mod tests {
             caches: CacheStore::new(),
             reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            device_tokens: crate::device_tokens::DeviceTokenStore::in_memory(),
             cluster_secret: "test-secret".to_string(),
             boot_id: generate_boot_id(),
             bind_host: "127.0.0.1".to_string(),
@@ -1174,6 +1238,7 @@ mod tests {
             caches: CacheStore::new(),
             reload: ReloadState::new(),
             pairing_codes: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            device_tokens: crate::device_tokens::DeviceTokenStore::in_memory(),
             cluster_secret: secret.to_string(),
             boot_id: generate_boot_id(),
             bind_host: "127.0.0.1".to_string(),

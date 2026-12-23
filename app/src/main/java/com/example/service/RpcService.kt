@@ -429,6 +429,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         const val EXTRA_USB_ONLY = "extra_usb_only"
         const val EXTRA_CLUSTER_SECRET = "extra_cluster_secret"
         const val EXTRA_API_TOKEN = "extra_api_token"
+        const val EXTRA_WORKER_CONTROL_TOKEN = "extra_worker_control_token"
         const val EXTRA_FORCE_EMBEDDED_RPC = "extra_force_embedded_rpc"
         const val EXTRA_NATIVE_RPC = "extra_native_rpc"
         const val EXTRA_RPC_PORT = "extra_rpc_port"
@@ -586,11 +587,13 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         internal fun isWorkerControlAuthorized(
             isLoopbackPeer: Boolean,
             authorizationHeader: String?,
-            expectedToken: String?
+            expectedToken: String?,
+            requireAuth: Boolean = BuildConfig.SILICA_REQUIRE_WORKER_CONTROL_AUTH
         ): Boolean = WorkerControlHttpServer.isWorkerControlAuthorized(
             isLoopbackPeer = isLoopbackPeer,
             authorizationHeader = authorizationHeader,
-            expectedToken = expectedToken
+            expectedToken = expectedToken,
+            requireAuth = requireAuth
         )
 
         internal fun isDefaultOrBlankSecret(secret: String?): Boolean =
@@ -712,6 +715,8 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
 
         fun currentPairedApiToken(): String? = activeService?.pairedApiToken
 
+        fun currentPairedWorkerControlToken(): String? = activeService?.pairedWorkerControlToken
+
         /** Reads the paired token from disk so master calls work before [RpcService] starts. */
         fun loadPairedApiToken(context: Context): String {
             val raw = context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
@@ -735,6 +740,33 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                 .apply()
             activeService?.pairedApiToken = token.ifBlank { null }
             appendLog(if (token.isNotEmpty()) "Paired master API token updated" else "Paired master API token cleared")
+        }
+
+        fun loadPairedWorkerControlToken(context: Context): String {
+            val raw = context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
+                .getString("paired_worker_control_token", null)
+                ?: return ""
+            return runCatching { pairedTokenProtector.unprotect(raw) }
+                .getOrDefault("")
+                .trim()
+        }
+
+        fun savePairedWorkerControlToken(context: Context, workerControlToken: String) {
+            val token = workerControlToken.trim()
+            val stored = if (token.isEmpty()) "" else {
+                runCatching { pairedTokenProtector.protect(token) }.getOrNull() ?: run {
+                    appendLog("Failed to encrypt paired worker control token; keeping previous token")
+                    return
+                }
+            }
+            context.getSharedPreferences("silica_worker_prefs", MODE_PRIVATE).edit()
+                .putString("paired_worker_control_token", stored)
+                .apply()
+            activeService?.pairedWorkerControlToken = token.ifBlank { null }
+            appendLog(
+                if (token.isNotEmpty()) "Paired worker control token updated"
+                else "Paired worker control token cleared"
+            )
         }
 
         private val pairedTokenProtector = AndroidKeystoreSecretProtector()
@@ -1243,25 +1275,50 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
     private var pairedApiToken: String? = null
 
     @Volatile
+    private var pairedWorkerControlToken: String? = null
+
+    @Volatile
     private var hasExplicitSessionApiToken: Boolean = false
 
-    private fun savePairingPrefs(masterHostPort: String?, apiToken: String?, usbOnly: Boolean) {
+    @Volatile
+    private var legacyUnauthControlWarningLogged: Boolean = false
+
+    private fun savePairingPrefs(
+        masterHostPort: String?,
+        apiToken: String?,
+        usbOnly: Boolean,
+        workerControlToken: String? = pairedWorkerControlToken
+    ) {
         val prefs = getSharedPreferences("silica_worker_prefs", MODE_PRIVATE)
-        val trimmedToken = apiToken?.trim().orEmpty()
         val edit = prefs.edit()
             .putString("paired_master", masterHostPort ?: "")
             .putBoolean("usb_loopback_only", usbOnly)
-        if (trimmedToken.isEmpty()) {
-            edit.putString("paired_api_token", "")
-        } else {
-            val encrypted = runCatching { pairedTokenProtector.protect(trimmedToken) }.getOrNull()
-            if (encrypted != null) {
-                edit.putString("paired_api_token", encrypted)
-            } else {
-                appendLog("Failed to encrypt paired API token in savePairingPrefs; keeping previous stored token")
-            }
-        }
+        writeEncryptedPairingToken(edit, "paired_api_token", apiToken?.trim().orEmpty(), "paired API token")
+        writeEncryptedPairingToken(
+            edit,
+            "paired_worker_control_token",
+            workerControlToken?.trim().orEmpty(),
+            "paired worker control token"
+        )
         edit.apply()
+    }
+
+    private fun writeEncryptedPairingToken(
+        edit: android.content.SharedPreferences.Editor,
+        key: String,
+        token: String,
+        label: String
+    ) {
+        if (token.isEmpty()) {
+            edit.putString(key, "")
+            return
+        }
+        val encrypted = runCatching { pairedTokenProtector.protect(token) }.getOrNull()
+        if (encrypted != null) {
+            edit.putString(key, encrypted)
+        } else {
+            appendLog("Failed to encrypt $label in savePairingPrefs; keeping previous stored token")
+        }
     }
 
     private fun loadPairingPrefs() {
@@ -1271,11 +1328,19 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         val savedToken = savedRawToken?.let { raw ->
             runCatching { pairedTokenProtector.unprotect(raw) }.getOrDefault("").trim().takeIf { it.isNotEmpty() }
         }
+        val savedRawControlToken = prefs.getString("paired_worker_control_token", null)
+            ?.takeIf { it.isNotBlank() }
+        val savedControlToken = savedRawControlToken?.let { raw ->
+            runCatching { pairedTokenProtector.unprotect(raw) }.getOrDefault("").trim().takeIf { it.isNotEmpty() }
+        }
         if (savedMaster != null && lastPairedMasterHostPort == null) {
             lastPairedMasterHostPort = savedMaster
         }
         if (savedToken != null && pairedApiToken == null) {
             pairedApiToken = savedToken
+        }
+        if (savedControlToken != null && pairedWorkerControlToken == null) {
+            pairedWorkerControlToken = savedControlToken
         }
         val ramBoostEnabled = prefs.getBoolean("ram_boost_enabled", true)
         val dualGpuCpuEnabled = prefs.getBoolean("dual_gpu_cpu_enabled", true)
@@ -1396,6 +1461,16 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         ) {
             hasExplicitSessionApiToken = false
             pairedApiToken = null
+        }
+        if (intent?.hasExtra(EXTRA_WORKER_CONTROL_TOKEN) == true) {
+            pairedWorkerControlToken = intent.getStringExtra(EXTRA_WORKER_CONTROL_TOKEN)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } else if (
+            intent?.getBooleanExtra(EXTRA_HEADLESS, false) == true &&
+            intent.getStringExtra(EXTRA_QR_URI).isNullOrBlank()
+        ) {
+            pairedWorkerControlToken = null
         }
         when (intent?.action) {
             ACTION_CONNECT -> {
@@ -1548,7 +1623,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                     }
                 )
                 serviceScope.launch { persistClusterSecret(secret) }
-                savePairingPrefs(lastPairedMasterHostPort, pairedApiToken, usbOnly)
+                savePairingPrefs(lastPairedMasterHostPort, pairedApiToken, usbOnly, pairedWorkerControlToken)
                 val targetMaster = lastPairedMasterHostPort
                 if (!usbOnly && (targetMaster == null || targetMaster.startsWith("127.0.0.1"))) {
                     startForegroundSafely()
@@ -1601,8 +1676,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                                 ?: _telemetry.value.clusterSecret
                             persistClusterSecret(resolvedSecret)
                             pairedApiToken = claim.apiToken ?: parseQrApiToken(rawQr) ?: pairedApiToken
+                            pairedWorkerControlToken = claim.workerControlToken
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
                             lastPairedMasterHostPort = resolvedMaster
-                            savePairingPrefs(resolvedMaster, pairedApiToken, resolvedUsb)
+                            savePairingPrefs(resolvedMaster, pairedApiToken, resolvedUsb, pairedWorkerControlToken)
                             _telemetry.update {
                                 it.copy(
                                     pairedMasterAddress = resolvedMaster,
@@ -1619,9 +1697,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                             startMasterHeartbeatLoop(resolvedMaster, resolvedUsb)
                         }
                     } else {
+                        val sameMaster = lastPairedMasterHostPort == initialMasterAddr
                         pairedApiToken = parseQrApiToken(rawQr) ?: pairedApiToken
+                        if (!sameMaster) pairedWorkerControlToken = null
                         lastPairedMasterHostPort = initialMasterAddr
-                        savePairingPrefs(initialMasterAddr, pairedApiToken, initialIsUsb)
+                        savePairingPrefs(initialMasterAddr, pairedApiToken, initialIsUsb, pairedWorkerControlToken)
                         _telemetry.update {
                             it.copy(
                                 pairedMasterAddress = initialMasterAddr,
@@ -1746,6 +1826,9 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                     MasterSessionStore.isLoopbackHostPort(session.masterHostPort)
                 val token = session.apiToken?.trim()?.takeIf { it.isNotEmpty() }
                 pairedApiToken = token
+                pairedWorkerControlToken = session.workerControlToken
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
                 hasExplicitSessionApiToken = token != null
                 lastPairedMasterHostPort = session.masterHostPort
                 _telemetry.update {
@@ -1829,6 +1912,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
 
             MasterConnectionState.Idle -> {
                 pairedApiToken = null
+                pairedWorkerControlToken = null
                 hasExplicitSessionApiToken = false
                 lastPairedMasterHostPort = null
                 _telemetry.update {
@@ -1977,10 +2061,11 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
         controlServerSocket = null
         val port = effectiveControlPort()
         val bindHost = resolveWorkerBindHost(usbOnly)
-        if (bindHost != "127.0.0.1" && pairedApiToken.isNullOrBlank()) {
-            appendLog("[worker-ctrl] Refusing non-loopback control bind on $bindHost:$port without paired API token; binding 127.0.0.1.")
+        val hasControlToken = !pairedWorkerControlToken.isNullOrBlank()
+        if (bindHost != "127.0.0.1" && !hasControlToken) {
+            appendLog("[worker-ctrl] Refusing non-loopback control bind on $bindHost:$port without a paired worker control token; binding 127.0.0.1.")
         }
-        val effectiveBindHost = if (bindHost != "127.0.0.1" && pairedApiToken.isNullOrBlank()) "127.0.0.1" else bindHost
+        val effectiveBindHost = if (bindHost != "127.0.0.1" && !hasControlToken) "127.0.0.1" else bindHost
         controlServerJob = serviceScope.launch(Dispatchers.IO) {
             // A silent bind failure here makes every `/worker/prepare` unreachable and
             // forces the master into master-only fallback. Log and retry instead.
@@ -2022,9 +2107,10 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                 val headers = parsedReq.headers
                 val bodyText = parsedReq.bodyText
 
-                val expectedToken = pairedApiToken?.takeIf { it.isNotBlank() }
+                val expectedToken = pairedWorkerControlToken?.takeIf { it.isNotBlank() }
                 val isLoopbackPeer = sock.inetAddress?.isLoopbackAddress == true
-                if (!isWorkerControlAuthorized(isLoopbackPeer, headers["authorization"], expectedToken)) {
+                val requireAuth = BuildConfig.SILICA_REQUIRE_WORKER_CONTROL_AUTH
+                if (!isWorkerControlAuthorized(isLoopbackPeer, headers["authorization"], expectedToken, requireAuth)) {
                     writeHttpJsonResponse(
                         sock.getOutputStream(),
                         401,
@@ -2034,6 +2120,13 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                         }.toString()
                     )
                     return
+                }
+                if (!requireAuth && expectedToken == null && isLoopbackPeer && !legacyUnauthControlWarningLogged) {
+                    legacyUnauthControlWarningLogged = true
+                    appendLog(
+                        "[worker-ctrl] WARNING: legacy unauthenticated loopback control request accepted " +
+                            "(SILICA_REQUIRE_WORKER_CONTROL_AUTH=false rollout flag)"
+                    )
                 }
 
                 val curTel = _telemetry.value
@@ -3410,7 +3503,7 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                     pairedApiToken = null
                 }
                 persistClusterSecret(discoveredSecret)
-                savePairingPrefs(master, pairedApiToken, useUsb)
+                savePairingPrefs(master, pairedApiToken, useUsb, pairedWorkerControlToken)
                 _telemetry.update {
                     it.copy(
                         isScanningMaster = false,
@@ -3927,9 +4020,12 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
             withContext(Dispatchers.Main.immediate) {
                 val token = session.apiToken?.trim()?.takeIf { it.isNotEmpty() }
                 pairedApiToken = token
+                pairedWorkerControlToken = session.workerControlToken
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
                 hasExplicitSessionApiToken = token != null
                 lastPairedMasterHostPort = session.masterHostPort
-                savePairingPrefs(session.masterHostPort, token, usbOnly)
+                savePairingPrefs(session.masterHostPort, token, usbOnly, pairedWorkerControlToken)
                 _telemetry.update {
                     it.copy(
                         pairedMasterAddress = session.masterHostPort,

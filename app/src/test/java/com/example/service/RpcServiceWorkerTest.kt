@@ -31,12 +31,18 @@ class RpcServiceWorkerTest {
     }
 
     @Test
-    fun `worker control auth fails closed on non-loopback blank token and checks bearer constant-time`() {
-        assertTrue(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = null, expectedToken = null))
+    fun `worker control auth fails closed on blank token and checks bearer constant-time`() {
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = null, expectedToken = null))
         assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = null, expectedToken = null))
         assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = "Bearer anything", expectedToken = ""))
         assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = "Bearer wrong", expectedToken = "secret-tok"))
         assertTrue(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = "Bearer secret-tok", expectedToken = "secret-tok"))
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = null, expectedToken = "sil_wctl_tok"))
+        assertTrue(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = "Bearer sil_wctl_tok", expectedToken = "sil_wctl_tok"))
+        // Explicit rollout rollback restores legacy unpaired loopback behavior only.
+        assertTrue(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = null, expectedToken = null, requireAuth = false))
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = false, authorizationHeader = null, expectedToken = null, requireAuth = false))
+        assertFalse(RpcService.isWorkerControlAuthorized(isLoopbackPeer = true, authorizationHeader = null, expectedToken = "sil_wctl_tok", requireAuth = false))
         assertTrue(RpcService.isDefaultOrBlankSecret(null))
         assertTrue(RpcService.isDefaultOrBlankSecret("clusterd-default-hmac-key"))
         assertFalse(RpcService.isDefaultOrBlankSecret("strong-random-key-123"))

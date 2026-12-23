@@ -189,6 +189,7 @@ Set `BIND_HOST=0.0.0.0` only when connecting over trusted LAN networks; default 
 ## 7. Security & LAN Checklist
 
 - Never expose `--bind 0.0.0.0` without setting **both** `CLUSTER_API_TOKEN` and `CLUSTER_SECRET`.
-- Android embedded HTTP control (`+2000`) refuses unauthenticated non-loopback requests (`401 Unauthorized`).
+- Android embedded HTTP control (`+2000`) **fails closed**: it rejects every request lacking the paired per-device worker-control token (issued by `/api/pairing/claim` as `workerControlToken`, passed headlessly via `--es extra_worker_control_token <token>`), even from loopback. One-release rollout escape hatch: build the APK with `-PsilicaRequireWorkerControlAuth=false` (allows blank-token loopback only). Standalone `clusterd worker` reads `SILICA_WORKER_CONTROL_TOKEN` (legacy fallback behind `SILICA_ALLOW_LEGACY_WORKER_CONTROL_AUTH=1`).
+- Paired devices authenticate with per-device tokens (`sil_dev_…` data plane, `sil_wctl_…` worker control) instead of the shared `CLUSTER_API_TOKEN`; manage them via `/api/pairing/devices` (revoke/rotate, admin token required). `/api/pairing/claim` returns only the new per-device tokens unless `SILICA_PAIRING_LEGACY_SECRETS=1` is set on the master.
 - Native `librpc_server_exec.so` supports peer IP allowlisting (`-A <MASTER_IP>`) and defaults to `127.0.0.1` unless explicitly configured.
-- All UI requests carry `Authorization: Bearer <token>` stored via `#apiToken=<token>` (preferred; never sent in the HTTP request line) into `sessionStorage`; legacy `?apiToken=<token>` links are still accepted and stripped immediately.
+- All UI requests carry `Authorization: Bearer <token>` stored via `#apiToken=<token>` (never sent in the HTTP request line) into `sessionStorage`; legacy `?apiToken=<token>` query links are no longer accepted.

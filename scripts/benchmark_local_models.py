@@ -15,7 +15,7 @@ from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from cluster_test_lib import pick_free_adb_port  # noqa: E402
+from cluster_test_lib import pick_free_adb_port, provision_worker_tokens  # noqa: E402
 MASTER_PORT = 3000
 BASE_URL = f"http://127.0.0.1:{MASTER_PORT}"
 API_TOKEN = os.environ.get("CLUSTER_API_TOKEN", "").strip()
@@ -215,8 +215,22 @@ def start_workers(handshake_only=False, serials=None):
         cluster_secret = os.environ.get("CLUSTER_SECRET", "").strip()
         if cluster_secret and cluster_secret != "clusterd-default-hmac-key":
             extra_auth += ["--es", "extra_cluster_secret", cluster_secret]
-        if API_TOKEN:
-            extra_auth += ["--es", "extra_api_token", API_TOKEN]
+        # Headless workers authenticate data-plane calls with a per-device token
+        # and guard +2000 worker-control with its paired control token; never
+        # forward the master admin token to the device.
+        device_token, worker_control_token = provision_worker_tokens(
+            BASE_URL,
+            admin_token=API_TOKEN or None,
+            label=f"android:{serial}",
+        )
+        extra_auth += [
+            "--es",
+            "extra_api_token",
+            device_token,
+            "--es",
+            "extra_worker_control_token",
+            worker_control_token,
+        ]
         if handshake_only:
             adb(
                 serial,

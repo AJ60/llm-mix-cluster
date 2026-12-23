@@ -97,6 +97,7 @@ data class PairingClaim(
     val clusterSecret: String? = null,
     val httpStatus: Int = 0,
     val error: String? = null,
+    val workerControlToken: String? = null,
 )
 
 fun interface PairingClaimer {

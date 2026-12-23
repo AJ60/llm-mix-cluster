@@ -34,11 +34,22 @@ android {
     // -PsilicaSupervisorReconnect=false restores the legacy watchdog direct-restart path.
     val silicaSupervisorReconnect =
         (project.findProperty("silicaSupervisorReconnect") as String?)?.toBoolean() ?: true
+    // Phase 0.2: Android worker requires Authorization: Bearer <workerControlToken>
+    // on the +2000 control listener, including loopback. Rollout escape hatch:
+    // -PsilicaRequireWorkerControlAuth=false restores the legacy loopback/unpaired
+    // behavior for one release (logs a warning when unauthenticated requests pass).
+    val silicaRequireWorkerControlAuth =
+        (project.findProperty("silicaRequireWorkerControlAuth") as String?)?.toBoolean() ?: true
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
     buildConfigField("boolean", "SILICA_OPENCL_RPC", silicaWithOpenCL.toString())
     buildConfigField("boolean", "SILICA_NEW_UI", silicaNewUi.toString())
     buildConfigField("boolean", "SILICA_SUPERVISOR_RECONNECT", silicaSupervisorReconnect.toString())
+    buildConfigField(
+      "boolean",
+      "SILICA_REQUIRE_WORKER_CONTROL_AUTH",
+      silicaRequireWorkerControlAuth.toString(),
+    )
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

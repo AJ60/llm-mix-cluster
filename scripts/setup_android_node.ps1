@@ -10,9 +10,40 @@ Write-Host "==========================================================" -Foregro
 $pkg = "com.aistudio.clusterlab.kxmpzq"
 $activity = "$pkg/com.example.service.RpcControlActivity"
 $secret = if ($env:CLUSTER_SECRET) { $env:CLUSTER_SECRET } else { "clusterd-default-hmac-key" }
-$apiToken = if ($env:CLUSTER_API_TOKEN) { $env:CLUSTER_API_TOKEN } else { "" }
 $masterPort = if ($env:MASTER_PORT) { [int]$env:MASTER_PORT } else { 3000 }
 $basePort = if ($env:BASE_RPC_PORT) { [int]$env:BASE_RPC_PORT } else { 50055 }
+$masterBaseUrl = "http://127.0.0.1:$masterPort"
+
+function Invoke-SilicaPairingClaim([string]$Label) {
+    $headers = @{ Accept = "application/json" }
+    if ($env:CLUSTER_API_TOKEN) {
+        $headers["Authorization"] = "Bearer $($env:CLUSTER_API_TOKEN)"
+    }
+    $qr = Invoke-RestMethod -Uri "$masterBaseUrl/api/network/wifi-direct/qr" -Headers $headers -Method Get -TimeoutSec 8
+    $code = $qr.qr.pairingCode
+    if (-not $code) { throw "Master QR response did not include a pairing code" }
+    $body = @{ code = $code; label = $Label } | ConvertTo-Json
+    # Claim is public but rate-limited to 10 claims/min per source IP
+    # (wall-clock minute bucket), so back off past the window on 429.
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $claim = Invoke-RestMethod -Uri "$masterBaseUrl/api/pairing/claim" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 8
+            if ($claim.ok -and $claim.deviceToken -and $claim.workerControlToken) {
+                return $claim
+            }
+            throw "Pairing claim missing per-device tokens"
+        } catch {
+            $status = 0
+            try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+            if ($status -eq 429 -and $attempt -lt 3) {
+                Write-Host "[WARN] Pairing claim rate-limited; waiting for the per-minute window..." -ForegroundColor DarkYellow
+                Start-Sleep -Seconds 30
+                continue
+            }
+            throw
+        }
+    }
+}
 
 $rawTargets = @()
 foreach ($line in ((adb devices) -split "`r?`n" | Select-Object -Skip 1)) {
@@ -82,16 +113,16 @@ for ($i = 0; $i -lt $targets.Count; $i++) {
     adb -s $target forward "tcp:$httpPort" "tcp:$httpPort" 2>$null | Out-Null
 
     adb -s $target shell am force-stop $pkg 2>$null | Out-Null
+    $claim = Invoke-SilicaPairingClaim "android:$target"
     $argsList = @(
         "-s", $target, "shell", "am", "start", "-n", $activity,
         "--ei", "extra_rpc_port", "$controlPort",
         "--ez", "extra_native_rpc", "true",
         "--ez", "extra_force_embedded_rpc", "false",
-        "--es", "extra_cluster_secret", $secret
+        "--es", "extra_cluster_secret", $secret,
+        "--es", "extra_api_token", $claim.deviceToken,
+        "--es", "extra_worker_control_token", $claim.workerControlToken
     )
-    if ($apiToken) {
-        $argsList += @("--es", "extra_api_token", $apiToken)
-    }
     & adb @argsList | Out-Null
 }
 

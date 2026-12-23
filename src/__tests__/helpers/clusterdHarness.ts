@@ -138,6 +138,8 @@ export async function startClusterd(
       SILICA_RUNTIME_LABEL: 'rust-clusterd',
       CLUSTER_SECRET: 'clusterd-default-hmac-key',
       SILICA_TENSOR_CACHE_DIR: path.join(cwd, 'cache'),
+      SILICA_SETTINGS_PATH: path.join(cwd, 'settings.json'),
+      SILICA_DEVICES_PATH: path.join(cwd, 'devices.json'),
       SILICA_DISABLE_ADB_AUTO_CONNECT: '1',
       ...extraEnv,
     },
