@@ -84,8 +84,12 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 - `python -m unittest tests.test_provision_worker_tokens -v` — all stub cases pass, no network, no master.
 - Stub server returns deterministic pairing codes; `429` retry counted.
 
-**Status.** NOT STARTED.
-**Order.** Third P0 item.
+**Status.** DONE (7/7 tests pass).
+- tests/test_provision_worker_tokens.py: stub-server unit tests for
+  provision_worker_tokens covering success, label forwarding, admin-token
+  header, missing pairing code, non-ok claim, 429 retry (with mocked sleep),
+  and QR 401.
+**Order.** Third P0 item (complete).
 
 ---
 
