@@ -12,6 +12,7 @@ mod gguf;
 mod hardware;
 mod history;
 mod memory_policy;
+mod metrics;
 mod planner;
 mod protocol;
 mod routes;
@@ -84,7 +85,16 @@ async fn static_asset_handler(request: Request) -> Response {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    // Structured JSON logging so logs are machine-parseable in production.
+    tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    // Prometheus metrics registry (exposed via /metrics).
+    metrics::init().expect("metrics init");
 
     let args: Vec<String> = std::env::args().collect();
     let mut mode = "master".to_string();
@@ -295,6 +305,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/metrics", get(|| async { metrics::get().gather() }))
         .route("/api/version", get(version_handler))
         .route("/api/cache/stats", get(cache_stats_handler))
         .route("/api/cache/verify", post(cache_verify_handler))

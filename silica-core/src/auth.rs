@@ -1,4 +1,5 @@
 use crate::device_tokens::{DeviceTokenStore, ADMIN_SCOPE};
+use crate::metrics::auth_failures_total_inc;
 use crate::state::*;
 use axum::{
     extract::{Request, State},
@@ -202,6 +203,7 @@ pub async fn auth_middleware(
             match authenticate_bearer(&state.device_tokens, expected, &path, bearer).await {
                 Ok(auth) => identity = auth,
                 Err(AuthRejection::Unauthorized) => {
+                    auth_failures_total_inc();
                     return (
                         StatusCode::UNAUTHORIZED,
                         Json(serde_json::json!({ "ok": false, "error": "Bearer token required" })),
@@ -209,6 +211,7 @@ pub async fn auth_middleware(
                         .into_response();
                 }
                 Err(AuthRejection::Forbidden) => {
+                    auth_failures_total_inc();
                     return (
                         StatusCode::FORBIDDEN,
                         Json(serde_json::json!({

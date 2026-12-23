@@ -1,6 +1,7 @@
 use crate::discovery::{ensure_adb_connect_on_port, WorkerRegisterRequest};
 use crate::dto::*;
 use crate::memory_policy;
+use crate::metrics::{worker_registrations_total_inc, workers_total_set};
 use crate::planner::{self, LiveNodeInput, NodeOs};
 use crate::routes::engine::execute_transactional_reload;
 use crate::routes::ops::{default_simulation_config, iso8601_now};
@@ -388,6 +389,8 @@ pub async fn register_worker_handler(
             let entry = build_snapshot_reusing_stale(&state, REGISTER_SNAPSHOT_MAX_AGE).await;
             let epoch = state.reload.assignment_epoch.load(Ordering::Relaxed);
             let payload = build_register_worker_payload(&node, &entry.value, epoch);
+            worker_registrations_total_inc();
+            workers_total_set(state.registry.active_verified_workers().await.len() as i64);
             (StatusCode::OK, Json(payload)).into_response()
         }
         Err(e) => {

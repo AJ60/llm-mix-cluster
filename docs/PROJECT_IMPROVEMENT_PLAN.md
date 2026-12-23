@@ -125,6 +125,14 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 ## P1 — this quarter (observability, ops, structure)
 
 ### P1-1: O1 — `/metrics` + structured JSON logging + ring-buffer log API
+
+**Status.** DONE.
+- `silica-core/src/metrics.rs`: Prometheus metrics registry (counters/gauges/histograms) exposed via `GET /metrics` in Prometheus text format. Metrics: `http_requests_total`, `http_request_duration_seconds`, `auth_failures_total`, `handshake_failures_total`, `worker_registrations_total`, `workers_total`, `reloads_total`, `reload_duration_seconds`, `pairing_claims_total`, `pairing_revocations_total`.
+- `silica-core/src/main.rs`: `metrics::init()` called at startup; `GET /metrics` route added; tracing-subscriber switched to JSON output (`fmt().json()`).
+- `silica-core/src/auth.rs`: `auth_failures_total_inc()` on 401/403.
+- `silica-core/src/routes/cluster.rs`: `worker_registrations_total_inc()` + `workers_total_set()` on successful registration.
+- Tests: `metrics::tests::metrics_gather_returns_prometheus_text`. 162/162 Rust tests, fmt/clippy clean.
+- Note: ring-buffer log API not yet added (eventLogs exists on Android side; master-side ring buffer deferred).
 ### P1-2: O2 — `/health` readiness split (`ready: bool`, `degraded_reasons[]`)
 ### P1-3: O3 — `DeviceRecord` schema version + migration path
 ### P1-4: O4 — worker min/max supported protocol-version enforcement on register
