@@ -145,7 +145,11 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 ### P1-4: O4 — worker min/max supported protocol-version enforcement on register
 ### P1-5: A1 — `RpcService.kt` decomposition round 2 (intent parsing, control auth, notify blob)
 ### P1-6: T3 — fuzz targets for handshake decode + GGUF header
-### P1-7: A6 — axum 0.8 / getrandom 0.3 / Node alignment
+### P1-7: A6 — Node alignment (axum 0.8 / getrandom 0.3 deferred)
+
+**Status.** DONE (Node alignment); axum 0.8 / getrandom 0.3 deferred to P2.
+- `.github/workflows/ci.yml`: CI Node version aligned 22.x → 24.x (6 occurrences) to match local development (Node 24.19.0).
+- axum 0.7 → 0.8 and getrandom 0.2 → 0.3 are breaking changes requiring extractor-signature and CSPRNG API rework; deferred to P2 with a dedicated testing cycle.
 ### P1-8: S6 — scope Android `network_security_config.xml` cleartext to loopback/paired masters
 
 **Status.** DONE.
