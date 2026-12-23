@@ -130,19 +130,22 @@ export async function startClusterd(
   const keepCwd = opts.keepCwd ?? Boolean(opts.cwd);
   const spawnCmd = binary;
   const spawnArgs = ['--port', String(port), '--bind', '127.0.0.1'];
+  // Inherit the process environment but deliberately strip any ambient
+  // CLUSTER_API_TOKEN so auth enforcement is opt-in per test via extraEnv;
+  // a developer's shell token must not silently disable auth in the harness.
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.CLUSTER_API_TOKEN;
+  env.NODE_ENV = 'production';
+  env.SILICA_RUNTIME_LABEL = 'rust-clusterd';
+  env.CLUSTER_SECRET = 'clusterd-default-hmac-key';
+  env.SILICA_TENSOR_CACHE_DIR = path.join(cwd, 'cache');
+  env.SILICA_SETTINGS_PATH = path.join(cwd, 'settings.json');
+  env.SILICA_DEVICES_PATH = path.join(cwd, 'devices.json');
+  env.SILICA_DISABLE_ADB_AUTO_CONNECT = '1';
+  Object.assign(env, extraEnv);
   const child: ChildProcess = spawn(spawnCmd, spawnArgs, {
     cwd,
-    env: {
-      ...process.env,
-      NODE_ENV: 'production',
-      SILICA_RUNTIME_LABEL: 'rust-clusterd',
-      CLUSTER_SECRET: 'clusterd-default-hmac-key',
-      SILICA_TENSOR_CACHE_DIR: path.join(cwd, 'cache'),
-      SILICA_SETTINGS_PATH: path.join(cwd, 'settings.json'),
-      SILICA_DEVICES_PATH: path.join(cwd, 'devices.json'),
-      SILICA_DISABLE_ADB_AUTO_CONNECT: '1',
-      ...extraEnv,
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';

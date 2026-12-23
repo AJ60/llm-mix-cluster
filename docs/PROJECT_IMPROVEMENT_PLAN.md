@@ -54,8 +54,12 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 - `python -m unittest tests.test_auth_e2e -v` — 4/4 pass against live clusterd.
 - TS `npm test` still passes with unset/ambient `CLUSTER_API_TOKEN`.
 
-**Status.** DONE (test written, 4/4 pass). Remaining: TS harness normalization + CI confirmation.
-**Order.** Second P0 item.
+**Status.** DONE. 
+- tests/test_auth_e2e.py: 4/4 pass against live clusterd.
+- clusterdApi.test.ts: updated scoped-auth test for least-privilege (device token → /api/cluster/hardware 200, /api/cluster/state 403).
+- clusterdHarness.ts: strips ambient CLUSTER_API_TOKEN so auth is opt-in via extraEnv.
+- npm test: 159/159 pass.
+**Order.** Second P0 item (complete).
 
 ---
 

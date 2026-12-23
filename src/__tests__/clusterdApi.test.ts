@@ -603,9 +603,15 @@ describe('clusterd pairing tokens and scoped auth', () => {
     assert.equal(claim.clusterSecret, undefined);
 
     const deviceToken = String(claim.deviceToken);
+    // Device token reaches the narrow worker data-plane surface...
+    assert.equal(
+      (await fetch(`${harness.baseUrl}/api/cluster/hardware`, { headers: auth(deviceToken) })).status,
+      200,
+    );
+    // ...but not cluster-wide admin/read surface, and not device management.
     assert.equal(
       (await fetch(`${harness.baseUrl}/api/cluster/state`, { headers: auth(deviceToken) })).status,
-      200,
+      403,
     );
     assert.equal(
       (await fetch(`${harness.baseUrl}/api/pairing/devices`, { headers: auth(deviceToken) })).status,
@@ -636,7 +642,7 @@ describe('clusterd pairing tokens and scoped auth', () => {
     const newToken = String(rotated.deviceToken);
     assert.equal(
       (await fetch(`${harness.baseUrl}/api/cluster/state`, { headers: auth(newToken) })).status,
-      200,
+      403,
     );
 
     const revoked = await (
