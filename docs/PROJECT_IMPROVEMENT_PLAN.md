@@ -133,6 +133,11 @@ Each item has: flaw, evidence (file:line), verification, status, and owner-agnos
 ### P1-7: A6 — axum 0.8 / getrandom 0.3 / Node alignment
 ### P1-8: S6 — scope Android `network_security_config.xml` cleartext to loopback/paired masters
 
+**Status.** DONE.
+- `network_security_config.xml`: `cleartextTrafficPermitted="false"` by default; cleartext allowed only for `127.0.0.1`/`localhost` (loopback dev). LAN workers require TLS (Milestone C).
+- `docs/TLS_AND_SCOPED_TOKENS.md`: updated §0 (cleartext config no longer "not yet done") and §1 (reflects restricted cleartext).
+- Note: LAN Android workers cannot reach the master via cleartext until TLS Milestone C is implemented; loopback/dev work is unaffected.
+
 ---
 
 ## P2 — strategic (TLS milestones, HA, docs, UX)

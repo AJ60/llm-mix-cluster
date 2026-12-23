@@ -41,7 +41,9 @@ from the proposals in §2-§3 where noted):
   `cluster_test_lib.provision_worker_tokens`) instead of forwarding
   `CLUSTER_API_TOKEN` to devices.
 - **Not yet done (Milestones B-D):** TLS + SPKI pinning, per-device v12 HMAC
-  keys, fine-grained scopes beyond `device`/`admin`, strict cleartext config.
+  keys, fine-grained scopes beyond `device`/`admin`. Android cleartext is now
+  restricted to loopback only (`network_security_config.xml`); LAN workers
+  require TLS (Milestone C).
 
 ## 1. Why This Change Is Needed
 
@@ -49,7 +51,7 @@ Today, LAN mode relies on:
 - Plaintext HTTP between master, workers (`+2000` control API, `/api/models/:fp/blob`), and Web UI.
 - A single shared `CLUSTER_API_TOKEN` (full master privileges) and a single shared `CLUSTER_SECRET` (HMAC key for all workers).
 - Single-use pairing (`/api/pairing/claim`) returning both raw secrets over cleartext HTTP.
-- Global `cleartextTrafficPermitted="true"` in `app/src/main/res/xml/network_security_config.xml`.
+- `cleartextTrafficPermitted="false"` by default in `app/src/main/res/xml/network_security_config.xml`; cleartext is allowed only for `127.0.0.1`/`localhost` (loopback dev). LAN workers require TLS (Milestone C).
 
 Consequences:
 1. Anyone on the same Wi-Fi LAN can sniff `CLUSTER_API_TOKEN` / `CLUSTER_SECRET` in transit.
