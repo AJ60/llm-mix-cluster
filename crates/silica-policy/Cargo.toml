@@ -1,0 +1,6 @@
+[package]
+name = "silica-policy"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-dependency Silica Cluster shared Android physical-RAM safety cap policy"
+license = "MIT"

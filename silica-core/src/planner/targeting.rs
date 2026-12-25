@@ -161,6 +161,16 @@ pub(super) fn compute_worker_targets(
         && worker_indices
             .iter()
             .all(|&idx| evaluated[idx].0.vram_total_mb <= 0.0);
+    let worker_score_sum: f64 = worker_indices
+        .iter()
+        .filter_map(|&idx| {
+            raw_weights
+                .iter()
+                .find(|(weight_idx, _)| *weight_idx == idx)
+                .map(|(_, score)| *score)
+        })
+        .sum::<f64>()
+        .max(1e-6);
     let dynamic_worker_fraction = if matches!(
         cfg.execution_topology,
         ExecutionTopology::SoloMaster | ExecutionTopology::ReplicaPool
@@ -177,22 +187,20 @@ pub(super) fn compute_worker_targets(
         // the entire model locally, keep CPU-only USB/LAN workers on standby (0 RPC layers) so
         // generation isn't bottlenecked 5-7x by ~138 Mb/s RPC tensor transfers and ARM CPU compute.
         0.0
+    } else if cfg.execution_topology == ExecutionTopology::ShardedRpcLayer
+        && has_discrete_gpu
+        && total_model_need_mb <= master_cap_mb
+        && !worker_indices.is_empty()
+    {
+        // Weight Master vs. workers by capability (`node_score`) in forced ShardedRpcLayer mode
+        // when the model fits on Master, instead of sending a flat 60% to slower RPC workers.
+        (worker_score_sum / weight_sum).clamp(0.18, 0.60)
     } else if master_local_gpus.len() >= 2 && worker_tier_count > 0 {
         let master_tiers = master_local_gpus.len() + 1;
         (worker_tier_count as f64 / (master_tiers + worker_tier_count) as f64).clamp(0.35, 0.60)
     } else {
         0.60
     };
-    let worker_score_sum: f64 = worker_indices
-        .iter()
-        .filter_map(|&idx| {
-            raw_weights
-                .iter()
-                .find(|(weight_idx, _)| *weight_idx == idx)
-                .map(|(_, score)| *score)
-        })
-        .sum::<f64>()
-        .max(1e-6);
     let mut targets = vec![0u32; ordered_indices.len()];
     let manual_override = cfg.manual_tensor_split.as_ref().filter(|manual| {
         manual.len() == ordered_indices.len()

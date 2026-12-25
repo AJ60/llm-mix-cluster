@@ -123,7 +123,10 @@ pub(super) fn estimate_and_auto_prune(
                     .disk_read_rnd_mbps
                     .or(node.disk_read_seq_mbps)
                     .expect("disk availability checked for every evaluated node");
-                (card.lazy_engram_mb * f_i / disk_mbps.max(0.01)) * 1000.0
+                // Lazy engram tables are sparsely indexed per token — reading a few MB of
+                // active embedding rows, not streaming the entire multi-GB table every token.
+                let active_engram_mb_per_tok = (card.lazy_engram_mb * 0.002).clamp(1.0, 16.0);
+                (active_engram_mb_per_tok * f_i / disk_mbps.max(0.01)) * 1000.0
             } else {
                 0.0
             };
@@ -131,8 +134,19 @@ pub(super) fn estimate_and_auto_prune(
             total_ms += node_ms;
             stage_tps[idx] = ((1000.0 / node_ms) * 100.0).round() / 100.0;
         }
+        let has_active_worker = worker_indices
+            .iter()
+            .any(|&i| !allocs[i].pruned && allocs[i].layer_count > 0);
+        let mtp_speedup = if cfg.speculative_mode == crate::speculative::SpeculativeMode::NativeMtp
+            && card.has_native_mtp
+            && !has_active_worker
+        {
+            1.45
+        } else {
+            1.0
+        };
         let cluster_tps = if total_ms > 0.0 {
-            (1000.0 / total_ms).clamp(0.1, 120.0)
+            ((1000.0 / total_ms) * mtp_speedup).clamp(0.1, 120.0)
         } else {
             0.1
         };

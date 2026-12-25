@@ -591,11 +591,52 @@ fn measure_disk_read_estimate(directory: &Path) -> DiskReadEstimate {
     result.unwrap_or_default()
 }
 
-/// Runs a deterministic FP32 multiply-add kernel scaled across active performance cores
-/// to calibrate sustained host CPU compute throughput (TFLOPS + 1..100 score).
+/// Runs a deterministic 8-way unrolled FP32 multiply-add kernel across active
+/// performance cores to calibrate sustained host CPU compute throughput (TFLOPS + 1..100 score).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn run_fp32_kernel_avx2_fma(a: &[f32], b: &[f32], iters: usize) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let len = a.len().min(b.len());
+    for _ in 0..iters {
+        let mut i = 0usize;
+        while i + 31 < len {
+            let va0 = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb0 = _mm256_loadu_ps(b.as_ptr().add(i));
+            acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+
+            let va1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+            let vb1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
+            acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+
+            let va2 = _mm256_loadu_ps(a.as_ptr().add(i + 16));
+            let vb2 = _mm256_loadu_ps(b.as_ptr().add(i + 16));
+            acc2 = _mm256_fmadd_ps(va2, vb2, acc2);
+
+            let va3 = _mm256_loadu_ps(a.as_ptr().add(i + 24));
+            let vb3 = _mm256_loadu_ps(b.as_ptr().add(i + 24));
+            acc3 = _mm256_fmadd_ps(va3, vb3, acc3);
+
+            i += 32;
+        }
+    }
+    let sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), sum);
+    out.iter().sum()
+}
+
 pub fn calibrate_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
-    const ELEMENTS: usize = 16_384;
-    const ITERS: usize = 256;
+    // 4096 f32s = 16 KB per vector (both fit inside L1D cache on Zen 3 / Cortex / Apple).
+    const ELEMENTS: usize = 4_096;
+    const ITERS: usize = 16_384;
+    let threads = big_cores.clamp(1, 32) as usize;
     let a: Vec<f32> = (0..ELEMENTS)
         .map(|i| ((i % 97) as f32) * 0.01 + 0.5)
         .collect();
@@ -603,26 +644,67 @@ pub fn calibrate_cpu_compute_tflops(big_cores: u32) -> (f64, u32) {
         .map(|i| ((i % 89) as f32) * 0.01 + 0.25)
         .collect();
 
-    let started = Instant::now();
-    let mut acc0 = 0.0f32;
-    let mut acc1 = 0.0f32;
-    let mut acc2 = 0.0f32;
-    let mut acc3 = 0.0f32;
-    for _ in 0..ITERS {
-        let mut i = 0usize;
-        while i + 3 < ELEMENTS {
-            acc0 = a[i].mul_add(b[i], acc0);
-            acc1 = a[i + 1].mul_add(b[i + 1], acc1);
-            acc2 = a[i + 2].mul_add(b[i + 2], acc2);
-            acc3 = a[i + 3].mul_add(b[i + 3], acc3);
-            i += 4;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_fma =
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2_fma = false;
+
+    let run_kernel = |a: &[f32], b: &[f32], iters: usize| -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_fma {
+            // SAFETY: guarded by runtime `is_x86_feature_detected!("avx2" && "fma")`.
+            return unsafe { run_fp32_kernel_avx2_fma(a, b, iters) };
         }
-    }
-    std::hint::black_box(acc0 + acc1 + acc2 + acc3);
-    let elapsed_s = started.elapsed().as_secs_f64().max(1e-6);
-    let single_core_gflops = (ELEMENTS as f64 * ITERS as f64 * 2.0) / elapsed_s / 1e9;
-    let effective_cores = (big_cores.max(1) as f64).min(32.0) * 0.85;
-    let total_tflops = ((single_core_gflops * effective_cores) / 1000.0).clamp(0.05, 128.0);
+        let mut acc = [0.0f32; 8];
+        for _ in 0..iters {
+            let mut i = 0usize;
+            while i + 7 < a.len() {
+                acc[0] += a[i] * b[i];
+                acc[1] += a[i + 1] * b[i + 1];
+                acc[2] += a[i + 2] * b[i + 2];
+                acc[3] += a[i + 3] * b[i + 3];
+                acc[4] += a[i + 4] * b[i + 4];
+                acc[5] += a[i + 5] * b[i + 5];
+                acc[6] += a[i + 6] * b[i + 6];
+                acc[7] += a[i + 7] * b[i + 7];
+                i += 8;
+            }
+        }
+        acc.iter().sum()
+    };
+    let _ = use_avx2_fma;
+    std::hint::black_box(run_kernel(&a, &b, 32));
+
+    // Synchronize workers before timing so OS thread-spawn overhead never skews TFLOPS.
+    let barrier = std::sync::Barrier::new(threads);
+    let started_cell = OnceLock::<Instant>::new();
+    let elapsed_s = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let a_ref = a.as_slice();
+            let b_ref = b.as_slice();
+            let barrier_ref = &barrier;
+            let started_ref = &started_cell;
+            handles.push(scope.spawn(move || {
+                barrier_ref.wait();
+                if tid == 0 {
+                    let _ = started_ref.set(Instant::now());
+                }
+                barrier_ref.wait();
+                std::hint::black_box(run_kernel(a_ref, b_ref, ITERS));
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        started_cell
+            .get()
+            .map(|t| t.elapsed().as_secs_f64().max(1e-6))
+            .unwrap_or(1e-6)
+    });
+    let total_flops = threads as f64 * ELEMENTS as f64 * ITERS as f64 * 2.0;
+    let total_tflops = (total_flops / elapsed_s / 1e12).clamp(0.05, 128.0);
     let rounded_tflops = (total_tflops * 100.0).round() / 100.0;
     let score = ((rounded_tflops / 10.0) * 100.0).clamp(1.0, 100.0).round() as u32;
     (rounded_tflops, score)

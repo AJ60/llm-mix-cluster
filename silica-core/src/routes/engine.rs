@@ -537,11 +537,70 @@ pub async fn reload_model_handler(
     Json(serde_json::json!({ "ok": true, "jobId": id, "status": "running" })).into_response()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GgufCacheKey {
+    path: String,
+    file_len: u64,
+    modified_ns: u128,
+    context_length: u32,
+    kv_cache_quant: String,
+}
+
+fn gguf_cache() -> &'static std::sync::Mutex<std::collections::HashMap<GgufCacheKey, GgufModelCard>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<GgufCacheKey, GgufModelCard>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn gguf_cache_key(
+    path: &std::path::Path,
+    context_length: u32,
+    kv_cache_quant: &str,
+) -> Option<GgufCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(GgufCacheKey {
+        path: path.to_string_lossy().into_owned(),
+        file_len: meta.len(),
+        modified_ns,
+        context_length,
+        kv_cache_quant: kv_cache_quant.to_ascii_lowercase(),
+    })
+}
+
 pub async fn inspect_gguf_async(
     path: PathBuf,
     context_length: u32,
     kv_cache_quant: String,
 ) -> Result<GgufModelCard, String> {
+    if let Some(key) = gguf_cache_key(&path, context_length, &kv_cache_quant) {
+        if let Some(cached) = gguf_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let card = tokio::task::spawn_blocking(move || {
+            inspect_gguf_file(&path, context_length, &kv_cache_quant)
+        })
+        .await
+        .map_err(|e| format!("GGUF inspect task failed: {}", e))??;
+        let mut map = gguf_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, card.clone());
+        return Ok(card);
+    }
     tokio::task::spawn_blocking(move || inspect_gguf_file(&path, context_length, &kv_cache_quant))
         .await
         .map_err(|e| format!("GGUF inspect task failed: {}", e))?
@@ -597,34 +656,41 @@ async fn perform_reload_for_job(
         }
     };
     let current_cfg = state.models.load_config.read().await.clone();
-    let cfg: ModelLoadConfig = match req.config {
-        Some(patch) => merge_load_config(&current_cfg, &patch),
-        None => {
-            let (ctx, kvq) = inspect_context(&state).await;
-            match inspect_gguf_async(PathBuf::from(&model_path), ctx, kvq).await {
-                Ok(card) => ModelLoadConfig::for_card(&card),
+    let (cfg, card): (ModelLoadConfig, GgufModelCard) = match req.config {
+        Some(patch) => {
+            let merged = merge_load_config(&current_cfg, &patch);
+            let card = match inspect_gguf_async(
+                PathBuf::from(&model_path),
+                merged.context_length,
+                merged.kv_cache_quant.clone(),
+            )
+            .await
+            {
+                Ok(c) => c,
                 Err(e) => {
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(serde_json::json!({ "ok": false, "error": e })),
                     );
                 }
-            }
+            };
+            (merged, card)
         }
-    };
-    let card = match inspect_gguf_async(
-        PathBuf::from(&model_path),
-        cfg.context_length,
-        cfg.kv_cache_quant.clone(),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": e })),
-            );
+        None => {
+            // Inspect GGUF once; `compute_cluster_plan` rescales KV cache footprints
+            // from `card.profiled_context` / `card.profiled_kv_quant` automatically.
+            let (ctx, kvq) = inspect_context(&state).await;
+            let card = match inspect_gguf_async(PathBuf::from(&model_path), ctx, kvq).await {
+                Ok(c) => c,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": e })),
+                    );
+                }
+            };
+            let derived = ModelLoadConfig::for_card(&card);
+            (derived, card)
         }
     };
     report_reload_progress(&state, job_id, "inspecting", 15, "GGUF header inspected").await;
@@ -800,7 +866,15 @@ async fn execute_transactional_reload_for_job(
 
     let mut prepared_workers: Vec<(LiveNodeInput, planner::PlannedNodeAllocation)> = Vec::new();
     let mut worker_failure: Option<(String, String)> = None;
-    if !assigned_control_workers.is_empty() {
+    let control_targets: Vec<(LiveNodeInput, planner::PlannedNodeAllocation, u16)> =
+        assigned_control_workers
+            .iter()
+            .filter_map(|(node, alloc)| {
+                let ctrl_port = node.control_port.filter(|p| *p > 0)?;
+                Some((node.clone(), alloc.clone(), ctrl_port))
+            })
+            .collect();
+    if !control_targets.is_empty() {
         report_reload_progress(
             &state,
             None,
@@ -809,177 +883,218 @@ async fn execute_transactional_reload_for_job(
             "Preparing and loading distributed worker shards",
         )
         .await;
-    }
-    for (node, alloc) in &assigned_control_workers {
-        let Some(ctrl_port) = node.control_port.filter(|p| *p > 0) else {
-            continue;
-        };
-        let layer_start = alloc.layer_start.map(|v| v as i32).unwrap_or(-1);
-        let layer_end = alloc.layer_end.map(|v| v as i32).unwrap_or(-1);
-        let control_req = serde_json::json!({
-            "assignmentEpoch": epoch,
-            "modelFingerprint": plan.model_fingerprint,
-            "engineFingerprint": plan.engine_fingerprint,
-            "modelId": card.basename,
-            "layerStart": layer_start,
-            "layerEnd": layer_end,
-            "assignedLayers": alloc.layer_count,
-            "expectedMb": alloc.alloc_mb,
-            "safeCapMb": alloc.safe_cap_mb + alloc.vram_safe_mb,
-            "useNoMmap": plan.use_no_mmap,
-        });
-        prepared_workers.push((node.clone(), alloc.clone()));
-
-        let prep_res = post_worker_control(
-            &state,
-            &node.node_id,
-            &node.ip,
-            ctrl_port,
-            "/worker/prepare",
-            &control_req,
-            Duration::from_secs(5),
-        )
-        .await;
-        match prep_res {
-            Ok(ls) => {
-                state
-                    .registry
-                    .set_worker_load_state(&node.node_id, ls)
-                    .await;
-            }
-            Err(err) => {
-                worker_failure = Some(
-                    record_worker_control_failure(
-                        &state,
-                        node,
-                        epoch,
-                        &plan,
-                        &card,
-                        layer_start,
-                        layer_end,
-                        alloc.layer_count,
-                        "prepare",
-                        err,
-                        false,
-                    )
-                    .await,
-                );
-                break;
-            }
+        // Track every worker entering staging so rollback covers all in-flight allocations.
+        for (node, alloc, _) in &control_targets {
+            prepared_workers.push((node.clone(), alloc.clone()));
         }
+        // Stage all workers concurrently (`prepare -> load -> verify -> status`) so a
+        // multi-worker reload completes in max(t_i) instead of sum(t_i), abort remaining
+        // stages promptly when any peer fails or the job is cancelled, and invalidate
+        // the snapshot cache once when the batch finishes instead of 3x per worker.
+        let stage_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stage_futs = control_targets.into_iter().map(|(node, alloc, ctrl_port)| {
+            let state = state.clone();
+            let plan = plan.clone();
+            let card = card.clone();
+            let stage_aborted = stage_aborted.clone();
+            async move {
+                let layer_start = alloc.layer_start.map(|v| v as i32).unwrap_or(-1);
+                let layer_end = alloc.layer_end.map(|v| v as i32).unwrap_or(-1);
+                let control_req = serde_json::json!({
+                    "assignmentEpoch": epoch,
+                    "modelFingerprint": plan.model_fingerprint,
+                    "engineFingerprint": plan.engine_fingerprint,
+                    "modelId": card.basename,
+                    "layerStart": layer_start,
+                    "layerEnd": layer_end,
+                    "assignedLayers": alloc.layer_count,
+                    "expectedMb": alloc.alloc_mb,
+                    "safeCapMb": alloc.safe_cap_mb + alloc.vram_safe_mb,
+                    "useNoMmap": plan.use_no_mmap,
+                });
 
-        let load_res = post_worker_control(
-            &state,
-            &node.node_id,
-            &node.ip,
-            ctrl_port,
-            "/worker/load",
-            &control_req,
-            Duration::from_secs(20),
-        )
-        .await;
-        match load_res {
-            Ok(ls) => {
-                state
-                    .registry
-                    .set_worker_load_state(&node.node_id, ls)
-                    .await;
-                invalidate_snapshot_cache(&state).await;
-            }
-            Err(err) => {
-                worker_failure = Some(
-                    record_worker_control_failure(
-                        &state,
-                        node,
-                        epoch,
-                        &plan,
-                        &card,
-                        layer_start,
-                        layer_end,
-                        alloc.layer_count,
-                        "load",
-                        err,
-                        true,
-                    )
-                    .await,
-                );
-                break;
-            }
-        }
-
-        report_reload_progress(
-            &state,
-            None,
-            "verifying",
-            60,
-            &format!(
-                "Verifying compute residency & RPC reachability on {}",
-                node.node_id
-            ),
-        )
-        .await;
-
-        let verify_res = post_worker_control(
-            &state,
-            &node.node_id,
-            &node.ip,
-            ctrl_port,
-            "/worker/verify",
-            &control_req,
-            Duration::from_secs(10),
-        )
-        .await;
-        match verify_res {
-            Ok(ls) => {
-                state
-                    .registry
-                    .set_worker_load_state(&node.node_id, ls)
-                    .await;
-                invalidate_snapshot_cache(&state).await;
-            }
-            Err(err) => {
-                worker_failure = Some(
-                    record_worker_control_failure(
-                        &state,
-                        node,
-                        epoch,
-                        &plan,
-                        &card,
-                        layer_start,
-                        layer_end,
-                        alloc.layer_count,
-                        "compute verify",
-                        err,
-                        true,
-                    )
-                    .await,
-                );
-                break;
-            }
-        }
-
-        let verified_ls = query_worker_control_status(&state, node).await;
-        let valid = verified_ls.as_ref().is_some_and(|ls| {
-            is_worker_load_ready(ls)
-                && ls.assignment_epoch == epoch
-                && ls.model_fingerprint == plan.model_fingerprint
-        });
-        if let Some(ls) = verified_ls {
-            state
-                .registry
-                .set_worker_load_state(&node.node_id, ls)
+                let prep_res = post_worker_control(
+                    &state,
+                    &node.node_id,
+                    &node.ip,
+                    ctrl_port,
+                    "/worker/prepare",
+                    &control_req,
+                    Duration::from_secs(5),
+                )
                 .await;
-            invalidate_snapshot_cache(&state).await;
-        }
-        if !valid {
-            worker_failure = Some((
-                node.node_id.clone(),
-                format!(
-                    "Worker {} failed readiness verification for epoch {} / {}",
-                    node.node_id, epoch, plan.model_fingerprint
-                ),
-            ));
-            break;
+                match prep_res {
+                    Ok(ls) => {
+                        state
+                            .registry
+                            .set_worker_load_state(&node.node_id, ls)
+                            .await;
+                    }
+                    Err(err) => {
+                        stage_aborted.store(true, Ordering::Release);
+                        return Err(record_worker_control_failure(
+                            &state,
+                            &node,
+                            epoch,
+                            &plan,
+                            &card,
+                            layer_start,
+                            layer_end,
+                            alloc.layer_count,
+                            "prepare",
+                            err,
+                            false,
+                        )
+                        .await);
+                    }
+                }
+
+                if stage_aborted.load(Ordering::Acquire)
+                    || is_reload_cancelled(&state, job_id).await
+                {
+                    return Err((
+                        node.node_id.clone(),
+                        format!(
+                            "Aborted staging {} before load due to peer failure or cancellation",
+                            node.node_id
+                        ),
+                    ));
+                }
+
+                let load_res = post_worker_control(
+                    &state,
+                    &node.node_id,
+                    &node.ip,
+                    ctrl_port,
+                    "/worker/load",
+                    &control_req,
+                    Duration::from_secs(20),
+                )
+                .await;
+                match load_res {
+                    Ok(ls) => {
+                        state
+                            .registry
+                            .set_worker_load_state(&node.node_id, ls)
+                            .await;
+                    }
+                    Err(err) => {
+                        stage_aborted.store(true, Ordering::Release);
+                        return Err(record_worker_control_failure(
+                            &state,
+                            &node,
+                            epoch,
+                            &plan,
+                            &card,
+                            layer_start,
+                            layer_end,
+                            alloc.layer_count,
+                            "load",
+                            err,
+                            false,
+                        )
+                        .await);
+                    }
+                }
+
+                if stage_aborted.load(Ordering::Acquire)
+                    || is_reload_cancelled(&state, job_id).await
+                {
+                    return Err((
+                        node.node_id.clone(),
+                        format!(
+                            "Aborted staging {} before verify due to peer failure or cancellation",
+                            node.node_id
+                        ),
+                    ));
+                }
+
+                report_reload_progress(
+                    &state,
+                    None,
+                    "verifying",
+                    60,
+                    &format!(
+                        "Verifying compute residency & RPC reachability on {}",
+                        node.node_id
+                    ),
+                )
+                .await;
+
+                let verify_res = post_worker_control(
+                    &state,
+                    &node.node_id,
+                    &node.ip,
+                    ctrl_port,
+                    "/worker/verify",
+                    &control_req,
+                    Duration::from_secs(10),
+                )
+                .await;
+                match verify_res {
+                    Ok(ls) => {
+                        state
+                            .registry
+                            .set_worker_load_state(&node.node_id, ls)
+                            .await;
+                    }
+                    Err(err) => {
+                        stage_aborted.store(true, Ordering::Release);
+                        return Err(record_worker_control_failure(
+                            &state,
+                            &node,
+                            epoch,
+                            &plan,
+                            &card,
+                            layer_start,
+                            layer_end,
+                            alloc.layer_count,
+                            "compute verify",
+                            err,
+                            false,
+                        )
+                        .await);
+                    }
+                }
+
+                let verified_ls = query_worker_control_status(&state, &node).await;
+                let valid = verified_ls.as_ref().is_some_and(|ls| {
+                    is_worker_load_ready(ls)
+                        && ls.assignment_epoch == epoch
+                        && ls.model_fingerprint == plan.model_fingerprint
+                });
+                if let Some(ls) = verified_ls {
+                    state
+                        .registry
+                        .set_worker_load_state(&node.node_id, ls)
+                        .await;
+                }
+                if !valid {
+                    stage_aborted.store(true, Ordering::Release);
+                    return Err((
+                        node.node_id.clone(),
+                        format!(
+                            "Worker {} failed readiness verification for epoch {} / {}",
+                            node.node_id, epoch, plan.model_fingerprint
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+        });
+        let stage_results = futures_util::future::join_all(stage_futs).await;
+        invalidate_snapshot_cache(&state).await;
+        let mut errors: Vec<(String, String)> =
+            stage_results.into_iter().filter_map(Result::err).collect();
+        if !errors.is_empty() {
+            if errors.len() > 1 {
+                tracing::warn!(
+                    count = errors.len(),
+                    workers = ?errors.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+                    "Multiple workers failed during parallel reload staging"
+                );
+            }
+            worker_failure = Some(errors.remove(0));
         }
     }
 

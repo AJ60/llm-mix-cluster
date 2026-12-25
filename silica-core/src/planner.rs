@@ -167,6 +167,25 @@ pub struct LiveNodeInput {
     /// plan a shard above it: `/worker/prepare` rejects `expectedMb > min(requested, local)`.
     #[serde(default)]
     pub reported_safe_cap_mb: f64,
+    /// Worker-served backend label (`backendType` from registration, e.g. "Vulkan0 (...)"),
+    /// or a master-side label. Optional; old clients omit it.
+    #[serde(default)]
+    pub backend_type: Option<String>,
+    /// Raw protocol handshake flags (`FLAG_VULKAN_FP16`, `FLAG_ARM_DOTPROD`,
+    /// `FLAG_ELF_16KB_ALIGNED`, ...) captured from the verified v11 handshake frame.
+    #[serde(default)]
+    pub handshake_flags: u32,
+    /// Worker-reported calibration score (0..=100) used as a hardware prior.
+    #[serde(default)]
+    pub calibration_score: Option<u32>,
+    /// True when GPU VRAM is carved from system RAM (Android/WebGPU/iGPU UMA hosts)
+    /// so VRAM and host-RAM bandwidth/capacity are shared, not additive.
+    #[serde(default)]
+    pub vram_shared_ram: bool,
+    /// CPU-only compute ceiling kept separate from the synthetic `compute_tflops`
+    /// aggregate (master: cached CPU TFLOPS; worker: reported `computeTflops` if known).
+    #[serde(default)]
+    pub cpu_compute_tflops: Option<f64>,
 }
 
 mod caps;
@@ -175,6 +194,7 @@ mod config;
 mod estimate;
 mod finalize;
 mod flags;
+mod hardware;
 mod partition;
 mod pool;
 mod targeting;
@@ -477,7 +497,10 @@ pub fn compute_cluster_plan(
         // Quantized KV on a 4 GB Vulkan/non-CUDA GPU can stall llama-server at load time;
         // CUDA handles quantized KV cleanly in VRAM and `-nkvo` halves CUDA MoE decode speed.
         let low_vram_quantized_kv = low_vram_gpu && quantized_kv && !has_cuda_dgpu;
-        let learned_flag = learned.map(|l| l.learned_kv_offload).unwrap_or(false);
+        let learned_flag = learned
+            .filter(|l| !has_cuda_dgpu || l.oom_events > 0)
+            .map(|l| l.learned_kv_offload)
+            .unwrap_or(false);
         low_vram_long_ctx || low_vram_quantized_kv || learned_flag
     });
 
@@ -695,7 +718,8 @@ pub fn compute_cluster_plan(
             .to_string(),
         "-ub".to_string(),
         learned
-            .map(|l| l.recommended_ubatch)
+            .filter(|_| !cfg.ubatch_size_auto_vulkan)
+            .map(|l| l.recommended_ubatch.max(cfg.ubatch_size.min(512)))
             .unwrap_or(cfg.ubatch_size)
             .to_string(),
     ];
@@ -797,6 +821,19 @@ pub fn compute_cluster_plan(
         .unwrap_or(auto_ngl)
         .min(card.block_count);
     let worker_allocated_layers: u32 = allocations.iter().skip(1).map(|a| a.layer_count).sum();
+    let disk_streaming_available = lazy_engram_streamed
+        && card.lazy_engram_mb > 0.0
+        && evaluated.iter().all(|(node, _, _, _)| {
+            node.disk_read_rnd_mbps
+                .or(node.disk_read_seq_mbps)
+                .is_some_and(|mbps| mbps.is_finite() && mbps > 0.0)
+        });
+    let disk_mbps = disk_streaming_available.then(|| {
+        evaluated
+            .iter()
+            .filter_map(|(node, _, _, _)| node.disk_read_rnd_mbps.or(node.disk_read_seq_mbps))
+            .fold(f64::INFINITY, f64::min)
+    });
 
     // Device-tier CLI emission lives in `planner::tiers` (multi-tier GPU path +
     // legacy RPC-endpoint path). The context is pure read-only plan state; the
@@ -806,6 +843,10 @@ pub fn compute_cluster_plan(
             card,
             cfg,
             evaluated: &evaluated,
+            profiles: &profiles,
+            learned,
+            lazy_stream: disk_streaming_available,
+            disk_mbps,
             allocations: &allocations,
             ordered_indices: &ordered_indices,
             worker_indices: &worker_indices,

@@ -274,6 +274,12 @@ impl ModelLoadConfig {
             // requires -ub 16 on Vulkan; pure CUDA promotes this back to 512 during planning.
             cfg.ubatch_size = 16;
             cfg.ubatch_size_auto_vulkan = true;
+        } else if card.arch_mode == crate::gguf::ModelArchMode::Dense
+            && card.file_size_mb <= 8000.0
+            && !native_ternary
+        {
+            // Measured +21% decode / +6% prompt on RTX 3050 CUDA0 with Nanbeige4.3-3B (f16 KV, -fa on).
+            cfg.ubatch_size = 512;
         }
         cfg.mmproj_path = card.mmproj_path.clone();
         cfg

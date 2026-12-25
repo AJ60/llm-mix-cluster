@@ -2,7 +2,7 @@
 //! ordering, and the exact 1D dynamic-programming contiguous partition solver
 //! (Halda/EdgeShard-style) with capability-share regularization.
 
-use super::{LiveNodeInput, NodeOs, ThermalState};
+use super::{LiveNodeInput, ThermalState};
 use crate::gguf::GgufModelCard;
 
 pub(super) fn activation_transfer_mb(card: &GgufModelCard) -> f64 {
@@ -110,23 +110,6 @@ pub(super) fn quant_cost_class(quant_label: &str) -> QuantCostClass {
     }
 }
 
-pub(super) fn base_node_eta(node: &LiveNodeInput, quant_label: &str) -> f64 {
-    if node.is_master && (node.vram_total_mb > 0.0 || node.local_gpus.iter().any(|g| g.is_discrete))
-    {
-        0.65
-    } else if node.os == NodeOs::Android {
-        if node.compute_tflops >= 1.0
-            && quant_cost_class(quant_label) == QuantCostClass::KleidiAiAccelerated
-        {
-            0.30
-        } else {
-            0.12
-        }
-    } else {
-        0.35
-    }
-}
-
 /// Effective bandwidth (GB/s) and fixed remote handoff RTT/transfer latency (ms) for a node stage.
 pub(super) fn node_stage_params(
     node: &LiveNodeInput,
@@ -135,27 +118,13 @@ pub(super) fn node_stage_params(
     hidden_dim: f64,
     learned: Option<&crate::history::LearnedProfile>,
 ) -> (f64, f64) {
-    let eta_base = base_node_eta(node, quant_label);
-    let ema_mult = learned
-        .and_then(|l| l.node_efficiency.get(&node.node_id).copied())
-        .unwrap_or(1.0)
-        .clamp(0.25, 2.0);
-    let eta_i = (eta_base * ema_mult).clamp(0.05, 1.8);
-    let tau_i = match thermal_state {
-        ThermalState::Cool => 1.0,
-        ThermalState::Warn => 0.85,
-        ThermalState::Shed25 => 0.50,
-        ThermalState::EmergencyOffload => 0.05,
-    };
-    let eff_bw_gbps = (node.mem_bw_gbps.max(10.0) * eta_i * tau_i).max(0.5);
-    let remote_fixed_ms = if node.is_master {
-        0.0
-    } else {
-        3.0 * node.rtt_p95_ms.max(0.1)
-            + (2.0 * hidden_dim * 4.0 * 8.0) / (node.bandwidth_mbps.max(1.0) * 1000.0)
-            + node.pkt_loss_pct.max(0.0) * 20.0
-    };
-    (eff_bw_gbps, remote_fixed_ms)
+    super::hardware::node_effective_stage_params(
+        node,
+        thermal_state,
+        quant_label,
+        hidden_dim,
+        learned,
+    )
 }
 
 pub(super) struct PartitionNodeSpec {

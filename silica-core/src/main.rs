@@ -4,6 +4,7 @@
 
 mod auth;
 mod chat_sessions;
+mod cli;
 mod device_tokens;
 mod discovery;
 mod dto;
@@ -96,6 +97,11 @@ async fn metrics_middleware(request: Request, next: axum::middleware::Next) -> R
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = cli::maybe_run_subcommand(&args).await {
+        std::process::exit(code);
+    }
+
     // Structured JSON logging so logs are machine-parseable in production.
     tracing_subscriber::fmt()
         .json()
@@ -109,7 +115,6 @@ async fn main() {
         tracing::warn!("Metrics initialization skipped: {}", err);
     }
 
-    let args: Vec<String> = std::env::args().collect();
     let mut mode = "master".to_string();
     let mut master_override: Option<String> = None;
     let mut bind_host = "127.0.0.1".to_string();

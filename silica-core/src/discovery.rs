@@ -473,6 +473,15 @@ impl WorkerRegistry {
                             {
                                 rec.node.reported_safe_cap_mb = safe_cap.clamp(0.0, 16_777_216.0);
                             }
+                            if let Some(backend) =
+                                req.backend_type.clone().filter(|s| !s.trim().is_empty())
+                            {
+                                rec.node.backend_type = Some(backend.clone());
+                                rec.backend_type = Some(backend);
+                            }
+                            if let Some(score) = req.calibration_score {
+                                rec.node.calibration_score = Some(score);
+                            }
                             return Ok(rec.node.clone());
                         }
                     }
@@ -646,6 +655,11 @@ impl WorkerRegistry {
             worker_vm_swap_mb: req.worker_vm_swap_mb.unwrap_or(0.0).max(0.0),
             recent_lmk_kill: req.recent_lmk_kill.unwrap_or(false),
             reported_safe_cap_mb: safe_reported_cap_mb.unwrap_or(0.0),
+            backend_type: req.backend_type.clone().filter(|s| !s.trim().is_empty()),
+            handshake_flags: if browser_worker { 0 } else { frame.flags },
+            calibration_score: req.calibration_score,
+            vram_shared_ram: os == NodeOs::Android && req.vram_total_mb.unwrap_or(0.0) > 0.0,
+            cpu_compute_tflops: None,
         };
 
         let mut map = self.inner.write().await;
@@ -845,6 +859,7 @@ impl WorkerRegistry {
                         }
                         rec.node.pkt_loss_pct = link.pkt_loss_pct;
                         rec.node.big_cores = rec.node.big_cores.max(frame.big_cores);
+                        rec.node.handshake_flags = frame.flags;
                     }
                     results.push(serde_json::json!({
                         "nodeId": node_id,
@@ -1677,6 +1692,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v11_handshake_flags_backend_and_calibration_are_captured() {
+        use crate::protocol::{
+            decode_v11_request, encode_v11_reply, WorkerHandshakeStatus, FLAG_ARM_DOTPROD,
+            FLAG_ELF_16KB_ALIGNED, FLAG_VULKAN_FP16,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let secret = "test-secret-v11-flags";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server_secret = secret.to_string();
+        let flags = (FLAG_VULKAN_FP16 | FLAG_ARM_DOTPROD | FLAG_ELF_16KB_ALIGNED) as u16;
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 32];
+                if stream.read_exact(&mut buf).is_err() {
+                    continue;
+                }
+                if let Some(req) = decode_v11_request(&server_secret, &buf) {
+                    let reply = encode_v11_reply(
+                        &server_secret,
+                        &req.nonce,
+                        6144,
+                        6,
+                        flags,
+                        WorkerHandshakeStatus::Ready,
+                    );
+                    let _ = stream.write_all(&reply);
+                }
+            }
+        });
+
+        let registry = WorkerRegistry::new(secret.to_string());
+        let req = WorkerRegisterRequest {
+            id: "android-flags".to_string(),
+            label: "Flags Phone".to_string(),
+            os_type: "android".to_string(),
+            ip: "127.0.0.1".to_string(),
+            rpc_port: Some(port),
+            link_type: "USB-C ADB".to_string(),
+            total_ram_mb: 8192.0,
+            available_ram_mb: 5000.0,
+            vram_total_mb: Some(6144.0),
+            vram_free_mb: Some(4096.0),
+            mem_bw_gbps: Some(28.0),
+            backend_type: Some("Vulkan0 (CPU)".to_string()),
+            calibration_score: Some(77),
+            native_rpc_ready: Some(true),
+            ggml_rpc_opcode_ready: Some(true),
+            ggml_rpc_port: Some(51055),
+            ..Default::default()
+        };
+        let node = registry
+            .register_and_verify(req, None)
+            .await
+            .expect("verified registration");
+        assert_eq!(node.handshake_flags, flags as u32);
+        assert_eq!(node.backend_type.as_deref(), Some("Vulkan0 (CPU)"));
+        assert_eq!(node.calibration_score, Some(77));
+        assert!(node.vram_shared_ram);
+        let meta = registry.active_verified_workers_with_meta().await;
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].1.as_deref(), Some("Vulkan0 (CPU)"));
+        let fetched = registry.get_worker("android-flags").await.unwrap();
+        assert_eq!(fetched.handshake_flags, flags as u32);
+        drop(server);
+    }
+
+    #[tokio::test]
     async fn busy_probe_heartbeat_fallback_refreshes_clamps_and_rejects_mismatch() {
         use crate::protocol::{decode_v11_request, encode_v11_reply};
         use std::io::{Read, Write};
@@ -1762,6 +1851,8 @@ mod tests {
         updated_req.gpu_usage_pct = Some(35.0);
         updated_req.pkt_loss_pct = Some(1.8);
         updated_req.rtt_ms = Some(19.5);
+        updated_req.backend_type = Some("CPU (KleidiAI)".to_string());
+        updated_req.calibration_score = Some(88);
         let refreshed = registry
             .register_and_verify(updated_req, None)
             .await
@@ -1773,6 +1864,14 @@ mod tests {
         assert_eq!(refreshed.gpu_usage_pct, 35.0);
         assert_eq!(refreshed.pkt_loss_pct, 1.8);
         assert_eq!(refreshed.rtt_p95_ms, 19.5);
+        assert_eq!(refreshed.backend_type.as_deref(), Some("CPU (KleidiAI)"));
+        assert_eq!(refreshed.calibration_score, Some(88));
+        let meta = registry.active_verified_workers_with_meta().await;
+        assert_eq!(
+            meta[0].1.as_deref(),
+            Some("CPU (KleidiAI)"),
+            "backend metadata must survive heartbeat fallback"
+        );
         assert_eq!(refreshed.bandwidth_mbps, initial.bandwidth_mbps);
         assert_eq!(refreshed.heartbeat_age_s, 0);
 

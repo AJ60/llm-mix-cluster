@@ -2373,7 +2373,8 @@ class RpcService : Service(), ComponentCallbacks2, WorkerController, WorkerRunti
                 sock.bind(InetSocketAddress(hostIp, port))
                 true
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            appendLog("[port-check] isPortFree($hostIp:$port) failed: ${e.javaClass.simpleName}: ${e.message}")
             false
         }
     }

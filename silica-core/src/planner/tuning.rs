@@ -82,10 +82,26 @@ pub(super) fn emit_tuning_cli(
         // Explicit user `ubatch_size == 16` overrides leave `ubatch_size_auto_vulkan == false`.
         if let Some(pos) = cli_args.iter().position(|a| a == "-ub") {
             if let Some(val) = cli_args.get_mut(pos + 1) {
-                if val.as_str() == "16" {
+                if val.parse::<u32>().ok().is_some_and(|u| u < 256) {
                     *val = "512".to_string();
                 }
             }
+        }
+    } else if pure_cuda_dgpu
+        && rpc_endpoints_csv.is_none()
+        && card.arch_mode == ModelArchMode::MoE
+        && card.file_size_mb >= 9000.0
+    {
+        if let Some(val) = cli_args
+            .windows(2)
+            .find(|w| w[0] == "-ub")
+            .and_then(|w| w[1].parse::<u32>().ok())
+            .filter(|&u| u <= 16)
+        {
+            tracing::debug!(
+                ubatch = val,
+                "Preserving explicit small -ub override on pure CUDA large MoE"
+            );
         }
     }
     let effective_batch = cli_args
@@ -201,8 +217,16 @@ pub(super) fn emit_tuning_cli(
     } else {
         0.0
     };
+    // On low-VRAM (<=4 GB) GPUs running CPU-offloaded MoE experts (`-ot .ffn_.*_exps.=CPU`),
+    // verifying drafted MTP tokens multiplies RAM expert reads 3-5x per step: measured
+    // 21.93 tok/s (MTP off) vs 17.87 tok/s (MTP n=3) vs 13.51 tok/s (MTP n=5) on Qwen4-35B.
+    let low_vram_cpu_moe = pure_cuda_dgpu
+        && master_vram_total <= 4300.0
+        && card.arch_mode == ModelArchMode::MoE
+        && cfg.moe_cpu_offload;
     let effective_mtp_active = cfg.speculative_mode == SpeculativeMode::NativeMtp
         && rpc_endpoints_csv.is_none()
+        && !low_vram_cpu_moe
         && !(pure_cuda_dgpu
             && master_vram_total <= 4300.0
             && best_dgpu_free_budget_mb > 0.0

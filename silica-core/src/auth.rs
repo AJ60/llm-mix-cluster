@@ -236,6 +236,27 @@ pub async fn auth_middleware(
                 }
             }
         }
+    } else if let Some(bearer) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer_token)
+    {
+        // Loopback dev mode (no CLUSTER_API_TOKEN): still resolve a presented
+        // paired device token so handlers (e.g. worker registration) can look up
+        // the device's per-device HMAC key.
+        if let Some(record) = state.device_tokens.verify(bearer).await {
+            let admin_scope = record.scope.eq_ignore_ascii_case(ADMIN_SCOPE);
+            identity = AuthIdentity {
+                authenticated: true,
+                grant: if admin_scope {
+                    AuthGrant::Admin
+                } else {
+                    AuthGrant::Device
+                },
+                device_id: Some(record.device_id),
+            };
+        }
     }
     request.extensions_mut().insert(identity);
     next.run(request).await

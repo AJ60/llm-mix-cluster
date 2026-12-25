@@ -134,23 +134,27 @@ fn filetime_ticks(value: &FILETIME) -> u64 {
 }
 
 fn query_windows_cpu_usage_pct() -> f64 {
+    static PREV_SAMPLE: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
+    let sample = PREV_SAMPLE.get_or_init(|| Mutex::new(None));
     unsafe {
-        let mut idle_a: FILETIME = zeroed();
-        let mut kernel_a: FILETIME = zeroed();
-        let mut user_a: FILETIME = zeroed();
-        if GetSystemTimes(&mut idle_a, &mut kernel_a, &mut user_a) == 0 {
+        let mut idle_ft: FILETIME = zeroed();
+        let mut kernel_ft: FILETIME = zeroed();
+        let mut user_ft: FILETIME = zeroed();
+        if GetSystemTimes(&mut idle_ft, &mut kernel_ft, &mut user_ft) == 0 {
             return 0.0;
         }
-        std::thread::sleep(Duration::from_millis(120));
-        let mut idle_b: FILETIME = zeroed();
-        let mut kernel_b: FILETIME = zeroed();
-        let mut user_b: FILETIME = zeroed();
-        if GetSystemTimes(&mut idle_b, &mut kernel_b, &mut user_b) == 0 {
+        let idle_now = filetime_ticks(&idle_ft);
+        let kernel_now = filetime_ticks(&kernel_ft);
+        let user_now = filetime_ticks(&user_ft);
+        let mut guard = sample.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.replace((idle_now, kernel_now, user_now));
+        drop(guard);
+        let Some((idle_prev, kernel_prev, user_prev)) = prev else {
             return 0.0;
-        }
-        let idle = filetime_ticks(&idle_b).saturating_sub(filetime_ticks(&idle_a));
-        let kernel = filetime_ticks(&kernel_b).saturating_sub(filetime_ticks(&kernel_a));
-        let user = filetime_ticks(&user_b).saturating_sub(filetime_ticks(&user_a));
+        };
+        let idle = idle_now.saturating_sub(idle_prev);
+        let kernel = kernel_now.saturating_sub(kernel_prev);
+        let user = user_now.saturating_sub(user_prev);
         let system = kernel.saturating_add(user);
         if system == 0 {
             return 0.0;
@@ -194,44 +198,58 @@ fn query_windows_storage_mb() -> (f64, f64) {
 }
 
 fn query_windows_cpu_temp_c() -> f64 {
+    use std::sync::atomic::{AtomicBool, Ordering};
     static CACHE: OnceLock<Mutex<(Instant, f64)>> = OnceLock::new();
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
     let cache = CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), 0.0)));
-    if let Ok(guard) = cache.lock() {
-        if guard.0.elapsed() < Duration::from_secs(10) {
-            return guard.1;
+    let (stale, cached_temp) = match cache.lock() {
+        Ok(guard) => (guard.0.elapsed() >= Duration::from_secs(10), guard.1),
+        Err(poison) => {
+            let guard = poison.into_inner();
+            (guard.0.elapsed() >= Duration::from_secs(10), guard.1)
         }
-    }
-    let mut cmd = Command::new("powershell");
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-CimInstance -Namespace root/cimv2 -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Select-Object -First 1).HighPrecisionTemperature",
-        ]);
-    super::apply_no_window(&mut cmd);
-    let output = cmd
-        .spawn()
-        .ok()
-        .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)));
-    let temp_c = match output {
-        Some(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.trim()
-                .parse::<f64>()
-                .ok()
-                .map(|tenths_k| (tenths_k / 10.0) - 273.15)
-                .filter(|c| *c > 0.0 && *c < 130.0)
-                .unwrap_or(0.0)
-        }
-        _ => 0.0,
     };
-    if let Ok(mut guard) = cache.lock() {
-        *guard = (Instant::now(), temp_c);
+    if stale
+        && REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        // Refresh thermal zone via PowerShell off the request path so /api/cluster/state
+        // and /api/cluster/calibrate never stall 400-800ms on PowerShell startup.
+        std::thread::spawn(move || {
+            let mut cmd = Command::new("powershell");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-CimInstance -Namespace root/cimv2 -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Select-Object -First 1).HighPrecisionTemperature",
+                ]);
+            super::apply_no_window(&mut cmd);
+            let output = cmd
+                .spawn()
+                .ok()
+                .and_then(|child| super::wait_with_timeout(child, Duration::from_secs(3)));
+            let temp_c = match output {
+                Some(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    text.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .map(|tenths_k| (tenths_k / 10.0) - 273.15)
+                        .filter(|c| *c > 0.0 && *c < 130.0)
+                        .unwrap_or(0.0)
+                }
+                _ => 0.0,
+            };
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (Instant::now(), temp_c);
+            REFRESHING.store(false, Ordering::Release);
+        });
     }
-    temp_c
+    cached_temp
 }
 
 pub fn probe_windows_hardware() -> HostHardwareSnapshot {
@@ -243,8 +261,14 @@ pub fn probe_windows_hardware() -> HostHardwareSnapshot {
     let (storage_total_mb, storage_free_mb) = query_windows_storage_mb();
     let cpu_usage_pct = query_windows_cpu_usage_pct();
     let cpu_temp_c = query_windows_cpu_temp_c();
-    let mut local_gpus = super::probe_llama_local_devices(None, total_ram_mb);
-    let nvidia_gpus = probe_nvidia_gpus();
+    let (mut local_gpus, nvidia_gpus) = std::thread::scope(|scope| {
+        let dev_handle = scope.spawn(|| super::probe_llama_local_devices(None, total_ram_mb));
+        let nv_handle = scope.spawn(probe_nvidia_gpus);
+        (
+            dev_handle.join().unwrap_or_default(),
+            nv_handle.join().unwrap_or_default(),
+        )
+    });
     if local_gpus.is_empty() && !nvidia_gpus.is_empty() {
         local_gpus = nvidia_gpus
             .iter()

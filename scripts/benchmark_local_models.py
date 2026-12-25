@@ -15,7 +15,12 @@ from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from cluster_test_lib import pick_free_adb_port, provision_worker_tokens  # noqa: E402
+from cluster_test_lib import (  # noqa: E402
+    pick_free_adb_port,
+    provision_worker_tokens,
+    resolve_adb_hw_serial,
+    revoke_devices_by_label,
+)
 MASTER_PORT = 3000
 BASE_URL = f"http://127.0.0.1:{MASTER_PORT}"
 API_TOKEN = os.environ.get("CLUSTER_API_TOKEN", "").strip()
@@ -64,7 +69,6 @@ def build_configs_for_model(info, context_length=4096):
             "contextLength": context_length,
             "kvCacheQuant": "q8_0",
             "gpuOffloadLayers": None,
-            "ubatchSize": ubatch,
         },
         {
             "name": "auto-thinking-off-q8",
@@ -73,7 +77,6 @@ def build_configs_for_model(info, context_length=4096):
             "gpuOffloadLayers": None,
             "threads": 8,
             "batchSize": 512,
-            "ubatchSize": ubatch,
             "enableFlashAttn": True,
             "reasoningMode": off_or_auto,
         },
@@ -84,7 +87,6 @@ def build_configs_for_model(info, context_length=4096):
             "gpuOffloadLayers": None,
             "threads": 8,
             "batchSize": 512,
-            "ubatchSize": ubatch,
             "enableFlashAttn": True,
             "reasoningMode": off_or_auto,
         },
@@ -198,6 +200,29 @@ def adb(serial, *args, check=True):
     return result.stdout.strip()
 
 
+def _forward_reassigned_port_if_needed(serial, expected_port, used_ports, timeout=6.0):
+    """Detect if RpcService hopped off expected_port (e.g. EADDRINUSE) and forward the new triple."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        out = adb(serial, "logcat", "-d", "-t", "120", check=False)
+        for line in reversed(out.splitlines()):
+            if "switching RPC listener to free port " in line:
+                tail = line.split("switching RPC listener to free port ", 1)[1].rstrip(". ")
+                if tail.isdigit():
+                    new_port = int(tail)
+                    if new_port != expected_port and 1 <= new_port <= 63535:
+                        print(f"[adb] {serial}: forwarding reassigned port triple {new_port}/{new_port + 1000}/{new_port + 2000}", flush=True)
+                        adb(serial, "forward", f"tcp:{new_port}", f"tcp:{new_port}")
+                        adb(serial, "forward", f"tcp:{new_port + 1000}", f"tcp:{new_port + 1000}")
+                        adb(serial, "forward", f"tcp:{new_port + 2000}", f"tcp:{new_port + 2000}")
+                        used_ports.add(new_port)
+                        return new_port
+            if f"Spawned librpc_server_exec.so on " in line and f":{expected_port} " in line:
+                return expected_port
+        time.sleep(0.5)
+    return expected_port
+
+
 def start_workers(handshake_only=False, serials=None):
     serials = (serials if serials is not None else adb_devices())[:10]
     base_port = int(os.environ.get("SILICA_BASE_RPC_PORT", "50055"))
@@ -218,10 +243,15 @@ def start_workers(handshake_only=False, serials=None):
         # Headless workers authenticate data-plane calls with a per-device token
         # and guard +2000 worker-control with its paired control token; never
         # forward the master admin token to the device.
+        hw_serial = resolve_adb_hw_serial("adb", serial)
+        worker_label = f"android:{hw_serial}"
+        revoke_devices_by_label(BASE_URL, worker_label, admin_token=API_TOKEN or None)
+        if hw_serial != serial:
+            revoke_devices_by_label(BASE_URL, f"android:{serial}", admin_token=API_TOKEN or None)
         device_token, worker_control_token, hmac_key = provision_worker_tokens(
             BASE_URL,
             admin_token=API_TOKEN or None,
-            label=f"android:{serial}",
+            label=worker_label,
         )
         extra_auth += [
             "--es",
@@ -268,6 +298,7 @@ def start_workers(handshake_only=False, serials=None):
                 "false",
                 *extra_auth,
             )
+        _forward_reassigned_port_if_needed(serial, control_port, used_ports)
     return serials
 
 

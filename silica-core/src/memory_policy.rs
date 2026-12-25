@@ -10,43 +10,14 @@
 
 use crate::planner::{NodeOs, WorkerLoadPhase, WorkerLoadState};
 
-/// Physical-RAM policy bounds shared by the planner, the Rust worker spawn gate and the
-/// Android worker's `SILICA_SAFE_CAP_MB` spawn gate (`DynamicLoadBalancer.androidSpawnSafeCapMb`).
-pub const SAFE_RAM_PERCENT_MIN: u32 = 25;
-pub const SAFE_RAM_PERCENT_MAX: u32 = 50;
-pub const SAFE_RAM_PERCENT_DEFAULT: u32 = 45;
-
-/// Minimum pre-load physical `MemAvailable` required to allocate at least a 256 MB shard
-/// while still leaving >= 512 MB post-load headroom above Android's 400 MB emergency shed floor.
-pub const ANDROID_MIN_ALLOC_AVAILABLE_MB: f64 = 768.0;
-pub const ANDROID_HARD_OS_RESERVE_MB: f64 = 512.0;
-
-pub fn clamp_safe_ram_percent(percent: u32) -> u32 {
-    percent.clamp(SAFE_RAM_PERCENT_MIN, SAFE_RAM_PERCENT_MAX)
-}
-
-/// Android: (<= pct% of physical MemTotal) AND (<= 80% MemAvailable minus a small OS reserve)
-/// AND (<= MemAvailable - 512 MB), returning 0 when MemAvailable <= 768 MB.
-/// zRAM / OEM RAM-Boost is deliberately excluded: a resident shard must fit in physical DRAM.
-pub fn android_safe_ram_cap_mb(
-    total_ram_mb: f64,
-    available_ram_mb: f64,
-    safe_ram_percent: u32,
-) -> f64 {
-    if !total_ram_mb.is_finite()
-        || !available_ram_mb.is_finite()
-        || total_ram_mb <= 0.0
-        || available_ram_mb <= ANDROID_MIN_ALLOC_AVAILABLE_MB
-    {
-        return 0.0;
-    }
-    let pct = clamp_safe_ram_percent(safe_ram_percent) as f64;
-    let reserve = 256.0_f64.min(available_ram_mb * 0.15);
-    let avail_80 = (available_ram_mb * 0.80 - reserve).max(0.0);
-    let avail_floor = (available_ram_mb - ANDROID_HARD_OS_RESERVE_MB).max(0.0);
-    let total_cap = (total_ram_mb * pct / 100.0).max(0.0);
-    avail_80.min(avail_floor).min(total_cap)
-}
+// Re-export the zero-dependency Android physical-RAM policy from `crates/silica-policy`
+// so `clusterd` and future Android JNI bindings share a single source of truth.
+#[allow(unused_imports)]
+pub use silica_policy::{
+    android_safe_ram_cap_mb, clamp_safe_ram_percent, ANDROID_HARD_OS_RESERVE_MB,
+    ANDROID_MIN_ALLOC_AVAILABLE_MB, SAFE_RAM_PERCENT_DEFAULT, SAFE_RAM_PERCENT_MAX,
+    SAFE_RAM_PERCENT_MIN,
+};
 
 /// Desktop/edge: OS headroom (85% of available or total minus an 18–22% reserve).
 pub fn desktop_safe_ram_cap_mb(os: NodeOs, total_ram_mb: f64, available_ram_mb: f64) -> f64 {

@@ -22,6 +22,8 @@ from cluster_test_lib import (  # noqa: E402
     pick_free_adb_port,
     probe_tcp_rpc_handshake,
     provision_worker_tokens,
+    resolve_adb_hw_serial,
+    revoke_devices_by_label,
 )
 
 def _find_adb() -> str:
@@ -324,10 +326,15 @@ def launch_android_worker(
     if existing_creds is not None:
         device_token, worker_control_token, hmac_key = existing_creds
     else:
+        hw_serial = resolve_adb_hw_serial(ADB_BIN, serial)
+        worker_label = f"android:{hw_serial}"
+        revoke_devices_by_label(base_url, worker_label, admin_token=admin_token)
+        if hw_serial != serial:
+            revoke_devices_by_label(base_url, f"android:{serial}", admin_token=admin_token)
         device_token, worker_control_token, hmac_key = provision_worker_tokens(
             base_url,
             admin_token=admin_token,
-            label=f"android:{serial}",
+            label=worker_label,
         )
     start_cmd += [
         "--es",

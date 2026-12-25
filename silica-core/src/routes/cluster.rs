@@ -1094,6 +1094,11 @@ mod tests {
             worker_vm_swap_mb: 0.0,
             recent_lmk_kill: false,
             reported_safe_cap_mb: 2048.0,
+            backend_type: None,
+            handshake_flags: 0,
+            calibration_score: None,
+            vram_shared_ram: false,
+            cpu_compute_tflops: None,
         }
     }
 

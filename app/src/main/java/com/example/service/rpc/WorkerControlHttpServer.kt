@@ -30,6 +30,12 @@ object WorkerControlHttpServer {
         expectedToken: String?,
         requireAuth: Boolean = true
     ): Boolean {
+        RustWorkerBridge.isBearerAuthorized(
+            authorizationHeader,
+            expectedToken,
+            isLoopbackPeer,
+            requireAuth
+        )?.let { return it }
         val expected = expectedToken?.takeIf { it.isNotBlank() }
         if (expected == null) {
             // Fail closed when auth is required: an unpaired loopback listener must

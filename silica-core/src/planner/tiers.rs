@@ -8,8 +8,10 @@
 //! - Legacy: no local GPU enumeration; RPC endpoints + VRAM-weighted split only.
 
 use super::config::ModelLoadConfig;
-use super::{LiveNodeInput, NodeOs, PlannedNodeAllocation, ThermalState, TierAllocation};
-use crate::gguf::GgufModelCard;
+use super::hardware;
+use super::{LiveNodeInput, PlannedNodeAllocation, ThermalState, TierAllocation};
+use crate::gguf::{GgufModelCard, LayerFootprint};
+use crate::history::LearnedProfile;
 use std::collections::HashSet;
 
 /// Read-only slice of the plan state consumed by [`emit_device_tier_cli`].
@@ -17,6 +19,10 @@ pub(super) struct DeviceTierCliCtx<'a> {
     pub(super) card: &'a GgufModelCard,
     pub(super) cfg: &'a ModelLoadConfig,
     pub(super) evaluated: &'a [(&'a LiveNodeInput, f64, f64, ThermalState)],
+    pub(super) profiles: &'a [LayerFootprint],
+    pub(super) learned: Option<&'a LearnedProfile>,
+    pub(super) lazy_stream: bool,
+    pub(super) disk_mbps: Option<f64>,
     pub(super) allocations: &'a [PlannedNodeAllocation],
     pub(super) ordered_indices: &'a [usize],
     pub(super) worker_indices: &'a [usize],
@@ -57,6 +63,10 @@ pub(super) fn emit_device_tier_cli(
         card,
         cfg,
         evaluated,
+        profiles,
+        learned,
+        lazy_stream,
+        disk_mbps,
         allocations,
         ordered_indices,
         worker_indices,
@@ -92,142 +102,70 @@ pub(super) fn emit_device_tier_cli(
         // Worker GPU(s) -> Worker CPU(s).
         let master_layers = allocations[master_idx].layer_count;
         let master_start = allocations[master_idx].layer_start.unwrap_or(0);
-        let master_ram_after_pinned =
-            (allocations[master_idx].safe_cap_mb - effective_pinned_overhead_mb).max(0.0);
-        let igpu_count = master_local_gpus.iter().filter(|g| !g.is_discrete).count();
-        let igpu_each_ram_cap = if igpu_count > 0 {
-            // Reserve 50% of Master's remaining physical RAM for Master CPU so iGPU and CPU
-            // never double-count system memory.
-            (master_ram_after_pinned * 0.50) / igpu_count as f64
-        } else {
-            0.0
+        let master_tiers = hardware::build_master_tiers(
+            evaluated[master_idx].0,
+            evaluated[master_idx].3,
+            card,
+            cfg,
+            learned,
+            &hardware::MasterTierInputs {
+                safe_cap_mb: allocations[master_idx].safe_cap_mb,
+                effective_pinned_overhead_mb,
+                has_discrete_gpu,
+                low_vram_large_moe,
+                all_master_attn_fits_in_dgpu,
+                dgpu_moe_assist,
+                planned_master_layers,
+                master_vram_safe,
+                master_attn_unit_mb,
+                full_attn_vram_need_mb,
+                avg_attn_weight_mb,
+                avg_layer_cost_mb,
+                avg_kv_mb,
+                auto_nkvo,
+            },
+        );
+        let master_split_req = hardware::TierSplitRequest {
+            block_start: master_start,
+            block_count: master_layers,
+            profiles,
+            card,
+            cfg,
+            lazy_stream,
+            disk_mbps,
         };
-
-        let mut master_gpu_caps: Vec<(&crate::hardware::LocalGpuDevice, u32, f64)> =
-            Vec::with_capacity(master_local_gpus.len());
-        for dev in master_local_gpus {
-            let safe_mb = if dev.is_discrete {
-                if low_vram_large_moe && !dgpu_moe_assist {
-                    0.0
-                } else {
-                    let free = if dev.free_mb > 0.0 {
-                        dev.free_mb
-                    } else {
-                        master_vram_safe
-                    };
-                    let reserve = if evaluated[master_idx].0.os == NodeOs::Windows {
-                        (dev.total_mb * 0.12).max(512.0)
-                    } else {
-                        (dev.total_mb * 0.08).max(256.0)
-                    };
-                    let capped = (free - reserve).max(0.0);
-                    if all_master_attn_fits_in_dgpu {
-                        capped.max(full_attn_vram_need_mb - 600.0)
-                    } else if low_vram_large_moe && dgpu_moe_assist {
-                        capped * 0.65
-                    } else {
-                        capped
-                    }
-                }
-            } else if has_discrete_gpu && !cfg.gpu_assist {
-                // Skip shared-RAM iGPU (e.g. Vulkan0 AMD Radeon) whenever a discrete GPU is
-                // available unless gpu_assist is explicitly enabled, avoiding DDR4 contention and
-                // FlashAttention fallback that halves Q2_0/MoE throughput.
-                0.0
-            } else if low_vram_large_moe {
-                // Skip integrated GPU (e.g. Vulkan0 AMD Radeon) on low-VRAM large MoE models
-                // even with explicit gpu_assist: shared system RAM is needed for CPU-offloaded
-                // MoE experts (-ot .ffn_.*_exps.=CPU), and a dGPU remains the only useful tier.
-                0.0
-            } else {
-                let dev_free = if dev.free_mb > 0.0 {
-                    (dev.free_mb - 512.0).max(0.0)
-                } else {
-                    igpu_each_ram_cap
-                };
-                dev_free.min(igpu_each_ram_cap)
-            };
-            let effective_gpu_layer_cost_mb =
-                if low_vram_large_moe && cfg.moe_cpu_offload && dev.is_discrete {
-                    if all_master_attn_fits_in_dgpu {
-                        master_attn_unit_mb + if auto_nkvo { 0.0 } else { avg_kv_mb }
-                    } else {
-                        let attn_cost = if avg_attn_weight_mb > 0.0 {
-                            avg_attn_weight_mb
-                        } else {
-                            avg_layer_cost_mb * 0.35
-                        };
-                        attn_cost.max(96.0)
-                    }
-                } else {
-                    avg_layer_cost_mb
-                };
-            let max_layers = if all_master_attn_fits_in_dgpu && dev.is_discrete {
-                planned_master_layers
-            } else if low_vram_large_moe && dgpu_moe_assist && dev.is_discrete {
-                if safe_mb > 0.0 {
-                    (safe_mb / effective_gpu_layer_cost_mb)
-                        .floor()
-                        .clamp(1.0, 8.0) as u32
-                } else {
-                    0
-                }
-            } else {
-                (safe_mb / avg_layer_cost_mb).floor().max(0.0) as u32
-            };
-            master_gpu_caps.push((dev, max_layers, safe_mb));
-        }
-
-        let active_master_gpus = master_gpu_caps
-            .iter()
-            .filter(|(_, cap, _)| *cap > 0)
-            .count();
-        let master_tier_count = (active_master_gpus + 1) as u32;
-        let equal_master_share =
-            ((master_layers as f64) / (master_tier_count.max(1) as f64)).ceil() as u32;
-        let mut master_gpu_layers = vec![0u32; master_gpu_caps.len()];
-        let mut rem_master = master_layers;
-
+        let master_split = hardware::split_node_block_to_tiers(&master_tiers, &master_split_req);
+        let mut master_tier_counts = master_split.counts(master_tiers.len());
+        let local_gpu_count = master_local_gpus.len();
+        let cpu_tier_idx = local_gpu_count;
         if let Some(manual_ngl) = cfg.gpu_offload_layers {
             let mut target_offload = manual_ngl.min(master_layers);
-            for (i, (_, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
-                let take = target_offload.min(*cap_layers);
-                master_gpu_layers[i] = take;
+            let mut used_gpu = 0u32;
+            for (i, slot) in master_tier_counts
+                .iter_mut()
+                .enumerate()
+                .take(local_gpu_count)
+            {
+                let cap_layers = master_tiers.get(i).and_then(|t| t.max_layers).unwrap_or(0);
+                let take = target_offload
+                    .min(cap_layers)
+                    .min(master_layers.saturating_sub(used_gpu));
+                *slot = take;
+                used_gpu += take;
                 target_offload -= take;
-                rem_master = rem_master.saturating_sub(take);
             }
-        } else {
-            // Pass 1: give discrete GPUs up to their safe VRAM capacity (or equal share when multiple active GPU tiers).
-            for (i, (dev, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
-                if !dev.is_discrete || rem_master == 0 || *cap_layers == 0 {
-                    continue;
-                }
-                let target_dgpu = if low_vram_large_moe {
-                    *cap_layers
-                } else {
-                    equal_master_share.min(*cap_layers)
-                };
-                let take = target_dgpu.min(*cap_layers).min(rem_master);
-                master_gpu_layers[i] = take;
-                rem_master -= take;
-            }
-            // Pass 2: split remaining Master layers equally between eligible iGPU(s) and Master CPU.
-            let active_igpus = master_gpu_caps
-                .iter()
-                .filter(|(d, cap, _)| !d.is_discrete && *cap > 0)
-                .count() as u32;
-            let rem_tiers = active_igpus + 1;
-            let igpu_equal = ((rem_master as f64) / (rem_tiers.max(1) as f64)).ceil() as u32;
-            for (i, (dev, cap_layers, _)) in master_gpu_caps.iter().enumerate() {
-                if dev.is_discrete || rem_master == 0 || *cap_layers == 0 {
-                    continue;
-                }
-                let take = igpu_equal.min(*cap_layers).min(rem_master);
-                master_gpu_layers[i] = take;
-                rem_master -= take;
+            if cpu_tier_idx < master_tier_counts.len() {
+                master_tier_counts[cpu_tier_idx] = master_layers.saturating_sub(used_gpu);
             }
         }
-        let master_cpu_layers = rem_master;
+        let mut master_gpu_layers = vec![0u32; local_gpu_count];
+        for (i, slot) in master_gpu_layers.iter_mut().enumerate() {
+            *slot = master_tier_counts.get(i).copied().unwrap_or(0);
+        }
+        let master_cpu_layers = master_tier_counts
+            .get(cpu_tier_idx)
+            .copied()
+            .unwrap_or_else(|| master_layers.saturating_sub(master_gpu_layers.iter().sum::<u32>()));
 
         // Collect offload device targets in exact priority order:
         // Master dGPU -> Master iGPU -> Worker GPU(s) -> Worker CPU(s).
@@ -243,16 +181,26 @@ pub(super) fn emit_device_tier_cli(
             rpc_endpoint: Option<String>,
         }
         let mut offload_targets: Vec<OffloadTarget> = Vec::new();
-        for (i, ((dev, _, safe_mb), &layers)) in master_gpu_caps
-            .iter()
-            .zip(master_gpu_layers.iter())
-            .enumerate()
-        {
+        for (i, &layers) in master_gpu_layers.iter().enumerate() {
             if layers == 0 {
                 continue;
             }
+            let dev = &master_local_gpus[i];
+            let tier = master_tiers.get(i);
+            let safe_mb = tier.map(|t| t.budget_mb).unwrap_or(0.0);
+            let split_slice = master_split.slices.iter().find(|s| s.tier_index == i);
+            let alloc_mb = if cfg.gpu_offload_layers.is_some()
+                || split_slice.is_none()
+                || split_slice.map(|s| s.layer_count) != Some(layers)
+            {
+                layers as f64 * avg_layer_cost_mb
+            } else {
+                split_slice.map(|s| s.memory_mb).unwrap_or(0.0)
+            };
             offload_targets.push(OffloadTarget {
-                tier_id: format!("master-gpu-{}", i),
+                tier_id: tier
+                    .map(|t| t.tier_id.clone())
+                    .unwrap_or_else(|| format!("master-gpu-{}", i)),
                 node_id: evaluated[master_idx].0.node_id.clone(),
                 label: format!(
                     "Master {} ({})",
@@ -262,8 +210,8 @@ pub(super) fn emit_device_tier_cli(
                 dev_id: dev.dev_id.clone(),
                 role: if dev.is_discrete { "dgpu" } else { "igpu" }.to_string(),
                 layers,
-                alloc_mb: layers as f64 * avg_layer_cost_mb,
-                safe_cap_mb: *safe_mb,
+                alloc_mb,
+                safe_cap_mb: safe_mb,
                 rpc_endpoint: None,
             });
         }
@@ -303,7 +251,7 @@ pub(super) fn emit_device_tier_cli(
             if !seen_rpc_eps.insert(primary_ep.clone()) {
                 continue;
             }
-            let is_gpu_worker = node.vram_total_mb > 0.0;
+            let is_gpu_worker = hardware::worker_gpu_active(node);
             let is_loopback_worker = node.ip == "127.0.0.1" || node.ip == "::1";
             let can_use_secondary_cpu = !is_loopback_worker
                 && alloc.layer_count >= 2
@@ -311,20 +259,49 @@ pub(super) fn emit_device_tier_cli(
                 && alloc.secondary_cpu_rpc_addr.as_ref().is_some_and(|cpu_ep| {
                     !reserved_primary_eps.contains(cpu_ep) && !seen_rpc_eps.contains(cpu_ep)
                 });
-            let max_cpu_by_cap = if node.secondary_cpu_safe_cap_mb > 0.0 && avg_layer_cost_mb > 0.0
-            {
-                ((node.secondary_cpu_safe_cap_mb / avg_layer_cost_mb).floor() as u32)
-                    .min(alloc.layer_count.saturating_sub(1))
-            } else {
-                alloc.layer_count / 2
+            let worker_tiers = hardware::build_worker_tiers(
+                node,
+                evaluated[idx].3,
+                card,
+                learned,
+                &hardware::WorkerTierInputs {
+                    safe_cap_mb: alloc.safe_cap_mb,
+                    vram_safe_mb: alloc.vram_safe_mb,
+                    include_kv_in_budget: !auto_nkvo,
+                    secondary_cpu_enabled: can_use_secondary_cpu,
+                },
+            );
+            let worker_split_req = hardware::TierSplitRequest {
+                block_start: alloc.layer_start.unwrap_or(0),
+                block_count: alloc.layer_count,
+                profiles,
+                card,
+                cfg,
+                lazy_stream,
+                disk_mbps,
             };
-            let cpu_layers = (alloc.layer_count / 2).min(max_cpu_by_cap);
-            if can_use_secondary_cpu && cpu_layers > 0 {
+            let worker_split =
+                hardware::split_node_block_to_tiers(&worker_tiers, &worker_split_req);
+            let worker_counts = worker_split.counts(worker_tiers.len());
+            let gpu_layers = worker_counts.first().copied().unwrap_or(0);
+            let cpu_layers = if can_use_secondary_cpu {
+                worker_counts.get(1).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let tier_mem = |tier_index: usize, layers: u32| -> f64 {
+                worker_split
+                    .slices
+                    .iter()
+                    .find(|s| s.tier_index == tier_index)
+                    .map(|s| s.memory_mb)
+                    .unwrap_or(layers as f64 * avg_layer_cost_mb)
+            };
+            if can_use_secondary_cpu && gpu_layers > 0 && cpu_layers > 0 {
                 let cpu_ep = alloc.secondary_cpu_rpc_addr.clone().unwrap();
                 seen_rpc_eps.insert(cpu_ep.clone());
-                let gpu_layers = alloc.layer_count - cpu_layers;
-                let gpu_mb = gpu_layers as f64 * avg_layer_cost_mb;
-                let cpu_mb = cpu_layers as f64 * avg_layer_cost_mb;
+                let gpu_mb = tier_mem(0, gpu_layers);
+                let cpu_mb = tier_mem(1, cpu_layers);
 
                 offload_targets.push(OffloadTarget {
                     tier_id: format!("{}-gpu", alloc.node_id),
@@ -353,23 +330,42 @@ pub(super) fn emit_device_tier_cli(
                     rpc_endpoint: Some(cpu_ep),
                 });
                 next_rpc_idx += 1;
-            } else {
+            } else if can_use_secondary_cpu && cpu_layers > 0 && gpu_layers == 0 {
+                // Capability split chose CPU for every layer: emit only the
+                // secondary CPU endpoint (the GPU endpoint is not included).
+                let cpu_ep = alloc.secondary_cpu_rpc_addr.clone().unwrap();
+                seen_rpc_eps.insert(cpu_ep.clone());
+                let cpu_mb = tier_mem(1, cpu_layers);
                 offload_targets.push(OffloadTarget {
-                    tier_id: alloc.node_id.clone(),
+                    tier_id: format!("{}-cpu", alloc.node_id),
                     node_id: alloc.node_id.clone(),
-                    label: format!(
-                        "{} ({})",
-                        alloc.label,
-                        if is_gpu_worker { "GPU" } else { "CPU" }
-                    ),
+                    label: format!("{} (CPU)", alloc.label),
                     dev_id: format!("RPC{}", next_rpc_idx),
-                    role: if is_gpu_worker {
-                        "worker_gpu"
+                    role: "worker_cpu".to_string(),
+                    layers: cpu_layers,
+                    alloc_mb: cpu_mb,
+                    safe_cap_mb: node.secondary_cpu_safe_cap_mb.max(cpu_mb),
+                    rpc_endpoint: Some(cpu_ep),
+                });
+                next_rpc_idx += 1;
+            } else {
+                let emit_gpu = is_gpu_worker && gpu_layers > 0;
+                let layers = if can_use_secondary_cpu && emit_gpu {
+                    gpu_layers
+                } else {
+                    alloc.layer_count
+                };
+                offload_targets.push(OffloadTarget {
+                    tier_id: if can_use_secondary_cpu && emit_gpu {
+                        format!("{}-gpu", alloc.node_id)
                     } else {
-                        "worker_cpu"
-                    }
-                    .to_string(),
-                    layers: alloc.layer_count,
+                        alloc.node_id.clone()
+                    },
+                    node_id: alloc.node_id.clone(),
+                    label: format!("{} ({})", alloc.label, if emit_gpu { "GPU" } else { "CPU" }),
+                    dev_id: format!("RPC{}", next_rpc_idx),
+                    role: if emit_gpu { "worker_gpu" } else { "worker_cpu" }.to_string(),
+                    layers,
                     alloc_mb: alloc.alloc_mb,
                     safe_cap_mb: alloc.safe_cap_mb + alloc.vram_safe_mb,
                     rpc_endpoint: Some(primary_ep),

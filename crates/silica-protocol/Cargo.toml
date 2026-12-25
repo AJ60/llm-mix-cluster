@@ -1,0 +1,12 @@
+[package]
+name = "silica-protocol"
+version = "1.0.0"
+edition = "2021"
+description = "Silica Cluster v9/v10/v11 HMAC-SHA256 handshake and BWPR bandwidth probe protocol"
+license = "MIT"
+
+[dependencies]
+getrandom = "0.2"
+
+[dev-dependencies]
+serde_json = "1"

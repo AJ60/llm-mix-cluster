@@ -40,6 +40,10 @@ android {
     // behavior for one release (logs a warning when unauthenticated requests pass).
     val silicaRequireWorkerControlAuth =
         (project.findProperty("silicaRequireWorkerControlAuth") as String?)?.toBoolean() ?: true
+    // Phase 3 (Rust migration): delegate v11 HMAC framing and constant-time Bearer auth
+    // to libsilica_worker_jni.so (crates/silica-android-jni). Rollback: -PsilicaRustWorkerJni=false.
+    val silicaRustWorkerJni =
+        (project.findProperty("silicaRustWorkerJni") as String?)?.toBoolean() ?: true
     buildConfigField("boolean", "SILICA_GGML_RPC", silicaWithGgml.toString())
     buildConfigField("boolean", "SILICA_VULKAN_RPC", silicaWithVulkan.toString())
     buildConfigField("boolean", "SILICA_OPENCL_RPC", silicaWithOpenCL.toString())
@@ -50,6 +54,7 @@ android {
       "SILICA_REQUIRE_WORKER_CONTROL_AUTH",
       silicaRequireWorkerControlAuth.toString(),
     )
+    buildConfigField("boolean", "SILICA_RUST_WORKER_JNI", silicaRustWorkerJni.toString())
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

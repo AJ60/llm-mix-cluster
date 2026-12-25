@@ -1,4 +1,4 @@
-use super::partition::{base_node_eta, quant_cost_class, QuantCostClass};
+use super::partition::{quant_cost_class, QuantCostClass};
 use super::*;
 use crate::gguf::LayerFootprint;
 
@@ -1520,24 +1520,34 @@ fn disk_estimates_only_affect_fully_measured_lazy_streaming_plans() {
 
 #[test]
 fn quant_cost_model_preserves_measured_defaults_and_unknown_fallbacks() {
+    let eff_eta = |node: &LiveNodeInput, quant: &str| {
+        let (bw, _) = super::hardware::node_effective_stage_params(
+            node,
+            ThermalState::Cool,
+            quant,
+            4096.0,
+            None,
+        );
+        bw / node.mem_bw_gbps
+    };
     let mut android = android_worker("android", 8192.0, LinkTransport::UsbC, 2.0, 32.0);
     for quant in ["Q4_0", "Q8_0", "F16", "F32"] {
         assert_eq!(quant_cost_class(quant), QuantCostClass::KleidiAiAccelerated);
-        assert_eq!(base_node_eta(&android, quant), 0.30);
+        assert!((eff_eta(&android, quant) - 0.30).abs() < 1e-9);
     }
     for quant in ["Q4_K_M", "IQ4_XS", "IQ2_XXS", "Q2_0", "TQ1_0", "UNKNOWN"] {
         assert_eq!(quant_cost_class(quant), QuantCostClass::GenericNeon);
-        assert_eq!(base_node_eta(&android, quant), 0.12);
+        assert!((eff_eta(&android, quant) - 0.12).abs() < 1e-9);
     }
     android.compute_tflops = 0.5;
-    assert_eq!(base_node_eta(&android, "Q4_0"), 0.12);
+    assert!((eff_eta(&android, "Q4_0") - 0.12).abs() < 1e-9);
 
     let mut linux = android.clone();
     linux.os = NodeOs::Linux;
-    assert_eq!(base_node_eta(&linux, "IQ4_XS"), 0.35);
+    assert!((eff_eta(&linux, "IQ4_XS") - 0.35).abs() < 1e-9);
 
     let master = master_node(16384.0, 8192.0);
-    assert_eq!(base_node_eta(&master, "IQ4_XS"), 0.65);
+    assert!((eff_eta(&master, "IQ4_XS") - 0.65).abs() < 1e-9);
 }
 
 #[test]
@@ -1919,14 +1929,12 @@ fn qwen4_nvme_engram_and_strata_mtp_fits_master_with_lazy_mmap_on() {
         .cli_args
         .windows(2)
         .any(|w| w[0] == "-lzm" && w[1] == "on"));
-    assert!(plan
+    // Measured on RTX 3050 4 GB + Qwen4-35B CPU-offloaded MoE: disabling MTP improves decode
+    // from 17.87 tok/s (n=3) to 21.93 tok/s (+22.7%) by avoiding 3-5x RAM expert reads per step.
+    assert!(!plan
         .cli_args
         .windows(2)
         .any(|w| w[0] == "--spec-type" && w[1] == "draft-mtp"));
-    assert!(plan
-        .cli_args
-        .windows(2)
-        .any(|w| w[0] == "--spec-draft-n-max" && w[1] == "3"));
     assert!(plan
         .cli_args
         .windows(2)
@@ -2060,7 +2068,8 @@ fn qwen4_auto_topology_prefers_nvme_streaming_solo_over_slow_usb_when_94pct_fits
         "Auto topology should avoid slow USB slowdown when 94% fits Master mmap+NVMe: workers={:?}",
         auto_plan.worker_endpoints
     );
-    assert!(auto_plan
+    // Low-VRAM CPU-offloaded MoE keeps MTP off by default for faster decode (+22.7% measured).
+    assert!(!auto_plan
         .cli_args
         .windows(2)
         .any(|w| w[0] == "--spec-type" && w[1] == "draft-mtp"));
@@ -2111,4 +2120,220 @@ fn qwen4_auto_prunes_tiny_cpu_rpc_tail_to_preserve_flash_attention() {
         .iter()
         .filter(|n| !n.is_master)
         .all(|n| n.pruned));
+}
+
+#[test]
+fn single_dgpu_saturates_all_layers_instead_of_splitting_50_50_with_cpu() {
+    let mut card = sample_card(22, 90.0, ModelArchMode::Dense, None);
+    card.file_size_mb = 1980.0;
+    card.profiled_context = 8192;
+    card.profiled_kv_quant = Some("f16".to_string());
+    let mut master = master_node(32094.0, 4096.0);
+    master.os = NodeOs::Windows;
+    master.vram_free_mb = 3305.0;
+    master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+        dev_id: "CUDA0".to_string(),
+        name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+        is_discrete: true,
+        total_mb: 4095.0,
+        free_mb: 3305.0,
+    }];
+    let cfg = ModelLoadConfig::for_card(&card);
+    let plan = compute_cluster_plan(&card, &[master], &cfg, None);
+    let ngl: u32 = plan
+        .cli_args
+        .windows(2)
+        .find(|w| w[0] == "-ngl")
+        .expect("-ngl flag")[1]
+        .parse()
+        .expect("numeric ngl");
+    assert_eq!(
+        ngl, card.block_count,
+        "22-layer dense model fitting in 3.3 GB VRAM must offload fully to CUDA0, got -ngl {ngl}"
+    );
+    assert!(
+        plan.tier_allocations.iter().all(|t| t.role != "cpu"),
+        "expected no CPU spill when single dGPU fits all layers: {:?}",
+        plan.tier_allocations
+    );
+}
+
+#[test]
+fn stale_learned_ubatch_and_nkvo_do_not_degrade_pure_cuda_large_moe() {
+    let mut card = sample_card(41, 270.0, ModelArchMode::MoE, None);
+    card.file_size_mb = 11081.0;
+    card.lazy_engram_mb = 10986.6;
+    card.lazy_engram_external = true;
+    card.has_native_mtp = true;
+    card.estimated_params_b = 39.9;
+    card.active_params_b = 5.88;
+    for prof in &mut card.per_layer_profiles {
+        prof.attention_weight_mb = 24.0;
+        prof.ffn_or_expert_weight_mb = 246.0;
+        prof.total_weight_mb = 270.0;
+        prof.kv_cache_mb = 3.6;
+    }
+    let mut master = master_node(32094.0, 4096.0);
+    master.vram_free_mb = 3962.0;
+    master.disk_read_rnd_mbps = Some(400.0);
+    master.disk_read_seq_mbps = Some(2000.0);
+    master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+        dev_id: "CUDA0".to_string(),
+        name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+        is_discrete: true,
+        total_mb: 4095.0,
+        free_mb: 3305.0,
+    }];
+    let cfg = ModelLoadConfig::for_card(&card);
+    let stale = LearnedProfile {
+        runs: 1,
+        ema_tok_per_sec: 14.0,
+        ema_prompt_tok_per_sec: 17.0,
+        ema_decode_tok_per_sec: 14.0,
+        ema_ttft_ms: 2000.0,
+        ema_peak_vram_mb: 3783.0,
+        ema_link_bandwidth_mbps: 0.0,
+        ema_link_rtt_ms: 0.0,
+        measured_samples: 0,
+        recommended_batch: 2048,
+        recommended_ubatch: 64,
+        learned_kv_offload: true,
+        node_efficiency: std::collections::HashMap::new(),
+        throttle_events: 0,
+        oom_events: 0,
+        last_updated_epoch_s: 0,
+    };
+    let plan = compute_cluster_plan(&card, &[master], &cfg, Some(&stale));
+    let ub = plan
+        .cli_args
+        .windows(2)
+        .find(|w| w[0] == "-ub")
+        .expect("-ub flag")[1]
+        .as_str();
+    assert_eq!(ub, "512", "pure CUDA large MoE must stay at -ub 512");
+    assert!(
+        !plan.cli_args.iter().any(|a| a == "-nkvo"),
+        "stale non-OOM learned_kv_offload must not force -nkvo on pure CUDA"
+    );
+    assert!(
+        plan.estimated_cluster_tok_per_sec > 5.0,
+        "sparse lazy engram + MTP estimate must not collapse below 5 tok/s, got {}",
+        plan.estimated_cluster_tok_per_sec
+    );
+}
+
+#[test]
+fn live_node_input_legacy_json_defaults_new_hardware_fields() {
+    let mut value = serde_json::to_value(master_node(16384.0, 4096.0)).unwrap();
+    if let Some(obj) = value.as_object_mut() {
+        for key in [
+            "backend_type",
+            "handshake_flags",
+            "calibration_score",
+            "vram_shared_ram",
+            "cpu_compute_tflops",
+        ] {
+            obj.remove(key);
+        }
+    }
+    let node: LiveNodeInput = serde_json::from_value(value).expect("legacy JSON must deserialize");
+    assert_eq!(node.backend_type, None);
+    assert_eq!(node.handshake_flags, 0);
+    assert_eq!(node.calibration_score, None);
+    assert!(!node.vram_shared_ram);
+    assert_eq!(node.cpu_compute_tflops, None);
+}
+
+#[test]
+fn thermal_scaling_keeps_desktop_estimates_realistic_and_android_safe() {
+    let mut desktop = master_node(32094.0, 4096.0);
+    desktop.os = NodeOs::Windows;
+    let (cool_bw, _) = super::hardware::node_effective_stage_params(
+        &desktop,
+        ThermalState::Cool,
+        "IQ4_XS",
+        4096.0,
+        None,
+    );
+    let (hot_bw, _) = super::hardware::node_effective_stage_params(
+        &desktop,
+        ThermalState::EmergencyOffload,
+        "IQ4_XS",
+        4096.0,
+        None,
+    );
+    let ratio = hot_bw / cool_bw;
+    assert!(
+        (ratio - 0.60).abs() < 1e-6,
+        "desktop EmergencyOffload should scale to 0.60, got {ratio}"
+    );
+
+    let android = android_worker("android-hot", 8192.0, LinkTransport::UsbC, 5.0, 32.0);
+    let (a_cool, _) = super::hardware::node_effective_stage_params(
+        &android,
+        ThermalState::Cool,
+        "Q4_0",
+        4096.0,
+        None,
+    );
+    let (a_hot, _) = super::hardware::node_effective_stage_params(
+        &android,
+        ThermalState::EmergencyOffload,
+        "Q4_0",
+        4096.0,
+        None,
+    );
+    let a_ratio = a_hot / a_cool;
+    assert!(
+        (a_ratio - 0.05).abs() < 1e-6,
+        "android EmergencyOffload must stay at strict 0.05 floor, got {a_ratio}"
+    );
+}
+
+#[test]
+fn dgpu_master_fitting_solo_keeps_cpu_only_usb_workers_on_standby() {
+    let card = sample_card(22, 90.0, ModelArchMode::Dense, None);
+    let mut master = master_node(32094.0, 4096.0);
+    master.local_gpus = vec![crate::hardware::LocalGpuDevice {
+        dev_id: "CUDA0".to_string(),
+        name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+        is_discrete: true,
+        total_mb: 4095.0,
+        free_mb: 3305.0,
+    }];
+    let worker = android_worker("phone-cpu", 8192.0, LinkTransport::UsbC, 8.0, 24.0);
+    let cfg = ModelLoadConfig::for_card(&card);
+    let plan = compute_cluster_plan(&card, &[master, worker], &cfg, None);
+    let master_alloc = plan.nodes.iter().find(|n| n.is_master).expect("master");
+    let worker_alloc = plan.nodes.iter().find(|n| !n.is_master).expect("worker");
+    assert_eq!(master_alloc.layer_count, card.block_count);
+    assert_eq!(
+        worker_alloc.layer_count, 0,
+        "dGPU master fitting solo should keep slow CPU-only USB worker at 0 layers in Auto mode"
+    );
+}
+
+#[test]
+fn merge_load_config_preserves_auto_vulkan_ubatch_marker_when_ubatch_omitted() {
+    let base = ModelLoadConfig {
+        ubatch_size: 16,
+        ubatch_size_auto_vulkan: true,
+        ..Default::default()
+    };
+
+    let patched_omit = crate::state::merge_load_config(
+        &base,
+        &serde_json::json!({ "kvCacheQuant": "q4_0", "reasoningMode": "off" }),
+    );
+    assert!(patched_omit.ubatch_size_auto_vulkan);
+    assert_eq!(patched_omit.ubatch_size, 16);
+
+    let patched_explicit = crate::state::merge_load_config(
+        &base,
+        &serde_json::json!({ "ubatchSize": 16, "kvCacheQuant": "q4_0" }),
+    );
+    assert!(
+        !patched_explicit.ubatch_size_auto_vulkan,
+        "explicit ubatchSize patch must clear auto-Vulkan promotion marker"
+    );
 }

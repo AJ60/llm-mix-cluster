@@ -45,14 +45,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-RUST_SRC = ROOT / "silica-core" / "src" / "memory_policy.rs"
+RUST_SRC = ROOT / "crates" / "silica-policy" / "src" / "lib.rs"
 KOTLIN_SRC = (
     ROOT / "app" / "src" / "main" / "java" / "com" / "example" / "service"
     / "DynamicLoadBalancer.kt"
 )
 TS_SRC = ROOT / "src" / "domain" / "starClusterPlanner.ts"
 
-RUST_TEST = RUST_SRC  # vectors pinned via include_str! in memory_policy.rs tests
+RUST_TEST = ROOT / "silica-core" / "src" / "memory_policy.rs"  # vectors pinned via include_str!
 TS_TEST = ROOT / "src" / "domain" / "__tests__" / "starClusterPlanner.test.ts"
 KOTLIN_TEST = (
     ROOT / "app" / "src" / "test" / "java" / "com" / "example" / "service"

@@ -217,12 +217,17 @@ impl ClusterHistoryStore {
         if obs.throttled {
             entry.throttle_events += 1;
             entry.recommended_ubatch = (entry.recommended_ubatch / 2).max(128);
-        } else if obs.observed_tok_per_sec > entry.ema_tok_per_sec * 1.05 && !obs.oom_or_fail {
+        } else if entry.runs >= 2
+            && obs.observed_tok_per_sec > entry.ema_tok_per_sec * 1.05
+            && !obs.oom_or_fail
+        {
             entry.recommended_batch = obs.batch_size.clamp(128, 2048);
             entry.recommended_ubatch = obs.ubatch_size.clamp(64, 512);
         }
 
-        entry.learned_kv_offload = obs.used_nkvo;
+        if obs.used_nkvo {
+            entry.learned_kv_offload = true;
+        }
 
         if obs.oom_or_fail {
             entry.oom_events += 1;
@@ -310,5 +315,50 @@ mod tests {
         assert_eq!(p2.recommended_batch, 512);
         // 0.3 * 1.2 + 0.7 * 0.8 = 0.92
         assert!((p2.node_efficiency["android-1"] - 0.92).abs() < 1e-6);
+    }
+
+    #[test]
+    fn single_non_oom_run_does_not_overwrite_nkvo_or_batch_recommendations() {
+        let mut store = ClusterHistoryStore::default();
+        let p1 = store.record_run(RunObservation {
+            profile_key: "moe:solo".into(),
+            observed_tok_per_sec: 18.0,
+            observed_prompt_tok_per_sec: Some(45.0),
+            observed_ttft_ms: 800.0,
+            peak_vram_mb: 3400.0,
+            observed_link_bandwidth_mbps: None,
+            observed_link_rtt_ms: None,
+            batch_size: 2048,
+            ubatch_size: 512,
+            used_nkvo: true,
+            throttled: false,
+            oom_or_fail: false,
+            node_observed_efficiency: HashMap::new(),
+            timestamp_epoch_s: 1000,
+        });
+        assert!(p1.learned_kv_offload);
+        assert_eq!(p1.recommended_ubatch, 512);
+
+        // A later single faster run with used_nkvo=false preserves learned_kv_offload
+        // until explicitly cleared, and only updates batch/ubatch after runs >= 2.
+        let p2 = store.record_run(RunObservation {
+            profile_key: "moe:solo".into(),
+            observed_tok_per_sec: 22.0,
+            observed_prompt_tok_per_sec: Some(60.0),
+            observed_ttft_ms: 600.0,
+            peak_vram_mb: 3500.0,
+            observed_link_bandwidth_mbps: None,
+            observed_link_rtt_ms: None,
+            batch_size: 1024,
+            ubatch_size: 256,
+            used_nkvo: false,
+            throttled: false,
+            oom_or_fail: false,
+            node_observed_efficiency: HashMap::new(),
+            timestamp_epoch_s: 1100,
+        });
+        assert!(p2.learned_kv_offload);
+        assert_eq!(p2.recommended_batch, 1024);
+        assert_eq!(p2.recommended_ubatch, 256);
     }
 }

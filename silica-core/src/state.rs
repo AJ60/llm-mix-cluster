@@ -738,6 +738,9 @@ pub fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> M
         let patch_touches_manual_split = patch_object
             .keys()
             .any(|k| matches!(canonical_load_config_key(k), "manualTensorSplit"));
+        let patch_touches_ubatch = patch_object
+            .keys()
+            .any(|k| matches!(canonical_load_config_key(k), "ubatchSize"));
         let patch_sets_auto = patch_object
             .iter()
             .find(|(k, _)| canonical_load_config_key(k) == "executionTopology")
@@ -755,6 +758,16 @@ pub fn merge_load_config(base: &ModelLoadConfig, patch: &serde_json::Value) -> M
         if patch_sets_auto && !patch_touches_manual_split {
             target.insert("manualTensorSplit".to_string(), serde_json::Value::Null);
         }
+        let mut merged: ModelLoadConfig = serde_json::from_value(value).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Failed to deserialize merged ModelLoadConfig; retaining previous config");
+            base.clone()
+        });
+        // Preserve the internal auto-Vulkan `-ub 16` marker across partial patches that do not
+        // explicitly override `ubatchSize`, so pure-CUDA large MoE still promotes to `-ub 512`.
+        if !patch_touches_ubatch {
+            merged.ubatch_size_auto_vulkan = base.ubatch_size_auto_vulkan;
+        }
+        return merged;
     }
     serde_json::from_value(value).unwrap_or_else(|err| {
         tracing::warn!(error = %err, "Failed to deserialize merged ModelLoadConfig; retaining previous config");
@@ -918,6 +931,10 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         .and_then(|card| PathBuf::from(&card.path).parent().map(|p| p.to_path_buf()))
         .map(|directory| hardware::cached_disk_read_estimate(&directory))
         .unwrap_or_default();
+    let master_cpu_tflops = hardware::cached_cpu_compute_tflops(hw.big_cores).0;
+    let master_vram_shared_ram = hw.vram_total_mb > 0.0
+        && !hw.local_gpus.is_empty()
+        && !hw.local_gpus.iter().any(|g| g.is_discrete);
     let mut nodes = vec![LiveNodeInput {
         node_id: "master-host".to_string(),
         label: format!("{} (Master)", hw.hostname),
@@ -944,7 +961,7 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
         disk_read_seq_mbps: disk_read_estimate.sequential_mbps,
         disk_read_rnd_mbps: disk_read_estimate.random_mbps,
         compute_tflops: {
-            let (cpu_tflops, _) = hardware::cached_cpu_compute_tflops(hw.big_cores);
+            let cpu_tflops = master_cpu_tflops;
             if hw.vram_total_mb > 0.0 {
                 let has_discrete = hw.local_gpus.iter().any(|g| g.is_discrete);
                 if has_discrete {
@@ -956,6 +973,8 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
                 cpu_tflops
             }
         },
+        cpu_compute_tflops: Some(master_cpu_tflops),
+        vram_shared_ram: master_vram_shared_ram,
         handshake_verified: true,
         native_rpc_ready: true,
         ggml_rpc_port: None,
@@ -975,11 +994,17 @@ pub async fn collect_nodes(state: &AppState) -> Vec<LiveNodeInput> {
     }];
     let mut seen_nodes = std::collections::HashSet::new();
     let mut seen_endpoints = std::collections::HashSet::new();
-    let mut workers = state.registry.active_verified_workers().await;
-    workers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-    for worker in workers {
+    let mut workers = state.registry.active_verified_workers_with_meta().await;
+    workers.sort_by(|a, b| a.0.node_id.cmp(&b.0.node_id));
+    for (mut worker, backend_meta) in workers {
         if !seen_nodes.insert(worker.node_id.clone()) {
             continue;
+        }
+        if let Some(backend) = backend_meta.filter(|s| !s.trim().is_empty()) {
+            worker.backend_type = Some(backend);
+        }
+        if worker.os == NodeOs::Android && worker.vram_total_mb > 0.0 {
+            worker.vram_shared_ram = true;
         }
         // Distinct node ids may legitimately share 127.0.0.1 when multiple phones
         // are tunnelled over USB; never drop one. Surface the collision instead.

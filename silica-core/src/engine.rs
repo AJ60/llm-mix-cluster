@@ -157,11 +157,17 @@ pub struct EngineSupervisor {
     last_output: Arc<StdMutex<std::time::Instant>>,
     last_binary: Arc<Mutex<Option<String>>>,
     compute_fallback_armed: Arc<std::sync::atomic::AtomicBool>,
+    health_client: reqwest::Client,
 }
 
 impl EngineSupervisor {
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(64);
+        let health_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             child: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "windows")]
@@ -187,6 +193,7 @@ impl EngineSupervisor {
             last_output: Arc::new(StdMutex::new(std::time::Instant::now())),
             last_binary: Arc::new(Mutex::new(None)),
             compute_fallback_armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            health_client,
         }
     }
 
@@ -215,7 +222,9 @@ impl EngineSupervisor {
                     .append(true)
                     .open(path)
                     .ok()
+                    .map(std::io::BufWriter::new)
             });
+            let mut last_flush = std::time::Instant::now();
             loop {
                 line_buf.clear();
                 let mut eof = false;
@@ -261,7 +270,10 @@ impl EngineSupervisor {
                     if !line_buf.ends_with(b"\n") {
                         let _ = file.write_all(b"\n");
                     }
-                    let _ = file.flush();
+                    if last_flush.elapsed() >= Duration::from_millis(250) {
+                        let _ = file.flush();
+                        last_flush = std::time::Instant::now();
+                    }
                 }
                 let text = String::from_utf8_lossy(&line_buf);
                 let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
@@ -279,17 +291,14 @@ impl EngineSupervisor {
                     *guard = remainder;
                 }
             }
+            if let Some(ref mut file) = log_file {
+                let _ = file.flush();
+            }
         });
     }
 
     async fn wait_for_engine_ready(&self, generation: u64, timeout: Duration, port: u16) -> bool {
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-        else {
-            return false;
-        };
+        let client = &self.health_client;
         let health_url = format!("http://127.0.0.1:{}/health", port);
         let deadline = tokio::time::Instant::now() + timeout;
         let stall = Duration::from_secs(
@@ -353,6 +362,10 @@ impl EngineSupervisor {
             }
             tokio::time::sleep(health_poll_interval).await;
         }
+    }
+
+    pub async fn upstream_url(&self) -> Option<String> {
+        self.status.lock().await.upstream_url.clone()
     }
 
     pub async fn status(&self) -> EngineStatus {

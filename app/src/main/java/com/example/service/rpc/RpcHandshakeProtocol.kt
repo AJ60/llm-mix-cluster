@@ -132,6 +132,9 @@ object RpcHandshakeProtocol {
     fun decodeV11Request(secret: String, frame: ByteArray): ByteArray? {
         if (frame.size < 32) return null
         if (!frame.copyOfRange(0, 4).contentEquals(HANDSHAKE_MAGIC_V11)) return null
+        if (RustWorkerBridge.isAvailable) {
+            return RustWorkerBridge.decodeV11Request(secret, frame)
+        }
         val nonce = frame.copyOfRange(4, 12)
         val expected = hmacSha256(secret, HANDSHAKE_CHALLENGE_V11 + nonce).copyOfRange(0, 20)
         return if (MessageDigest.isEqual(expected, frame.copyOfRange(12, 32))) nonce else null
@@ -147,6 +150,7 @@ object RpcHandshakeProtocol {
     }
 
     fun buildV11Reply(secret: String, nonce: ByteArray, cap: Int, cores: Int, flags: Int, status: Int): ByteArray {
+        RustWorkerBridge.buildV11Reply(secret, nonce, cap, cores, flags, status)?.let { return it }
         val out = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
         out.put("GGUF".toByteArray(StandardCharsets.US_ASCII))
         out.putInt(11)

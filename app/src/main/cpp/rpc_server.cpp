@@ -1758,7 +1758,8 @@ inline std::mutex& stdout_mutex() {
 }
 
 inline void relay_socket_one_way(int src_fd, int dst_fd) {
-    std::vector<char> buf(65536);
+    // 256 KB buffer cuts recv/send syscall overhead 4x during weight uploads & activation transfers.
+    std::vector<char> buf(262144);
     while (true) {
         const ssize_t n = ::recv(src_fd, buf.data(), buf.size(), 0);
         if (n < 0) {

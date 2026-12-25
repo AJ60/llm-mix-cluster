@@ -348,7 +348,7 @@ pub async fn chat_completions_handler(
             )
                 .into_response();
         };
-        let supervised_upstream = state.engine.status().await.upstream_url;
+        let supervised_upstream = state.engine.upstream_url().await;
         let mut active_backend = first_backend;
         let mut _active_replica_guard = first_replica_guard;
         let non_stream_started = std::time::Instant::now();
@@ -512,7 +512,7 @@ pub async fn chat_completions_handler(
         let mut excluded: Vec<String> = Vec::new();
         let mut chosen_resp: Option<reqwest::Response> = None;
 
-        let supervised_upstream = feedback_state.engine.status().await.upstream_url;
+        let supervised_upstream = feedback_state.engine.upstream_url().await;
         for attempt in 0..2 {
             let req_builder = build_upstream_request(
                 &feedback_state.stream_http_client,
@@ -653,6 +653,11 @@ pub async fn chat_completions_handler(
             match next_item {
                 Some(Ok(chunk)) => {
                     last_upstream_activity = tokio::time::Instant::now();
+                    // Relay bytes downstream before scanning SSE metrics so per-token
+                    // JSON parsing never sits on the client TTFT / inter-token path.
+                    if tx.send(Ok(chunk.clone())).await.is_err() {
+                        break;
+                    }
                     // Buffer raw bytes until newline so multi-byte UTF-8 characters and
                     // `[DONE]` markers split across TCP chunks are never corrupted/missed.
                     sse_line_buf.extend_from_slice(&chunk);
@@ -663,7 +668,11 @@ pub async fn chat_completions_handler(
                         if let Some(raw_json) = line.strip_prefix("data:").map(str::trim) {
                             if raw_json == "[DONE]" {
                                 saw_done = true;
-                            } else if !raw_json.is_empty() {
+                            } else if !raw_json.is_empty()
+                                && (first_token_ms.is_none()
+                                    || raw_json.contains("\"usage\"")
+                                    || raw_json.contains("\"timings\""))
+                            {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) {
                                     if first_token_ms.is_none()
                                         && v.get("choices")
@@ -719,13 +728,6 @@ pub async fn chat_completions_handler(
                                 }
                             }
                         }
-                    }
-                    // Reset only after complete line handling above.
-                    if let Some(last) = sse_line_buf.last() {
-                        let _ = last;
-                    }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        break;
                     }
                 }
                 Some(Err(e)) => {

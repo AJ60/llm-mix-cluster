@@ -267,6 +267,64 @@ def _request_json(
         return err.code, parsed
 
 
+def revoke_devices_by_label(
+    base_url: str,
+    label: str,
+    admin_token: str | None = None,
+    timeout: float = 8.0,
+) -> int:
+    """Revoke active device records matching ``label`` so re-provisioning (including
+    USB <-> Wi-Fi transport switches) does not hit HTTP 403 node ownership conflicts."""
+    target = label.strip()
+    if not target:
+        return 0
+    base = base_url.rstrip("/")
+    headers: dict[str, str] = {}
+    if admin_token and admin_token.strip():
+        headers["Authorization"] = f"Bearer {admin_token.strip()}"
+    status, listing = _request_json(
+        f"{base}/api/pairing/devices",
+        headers=headers,
+        timeout=timeout,
+    )
+    if status != 200 or not isinstance(listing, dict):
+        return 0
+    revoked = 0
+    for dev in listing.get("devices") or []:
+        if not isinstance(dev, dict):
+            continue
+        dev_id = str(dev.get("deviceId") or "").strip()
+        if not dev.get("revoked") and dev.get("label") == target and dev_id:
+            r_status, _ = _request_json(
+                f"{base}/api/pairing/devices/{dev_id}/revoke",
+                data={},
+                headers=headers,
+                method="POST",
+                timeout=timeout,
+            )
+            if r_status == 200:
+                revoked += 1
+    return revoked
+
+
+def resolve_adb_hw_serial(adb_bin: str, target: str) -> str:
+    """Return the device's stable ``ro.serialno`` (falling back to ``target``) so
+    USB and wireless-debugging sessions share one pairing label."""
+    try:
+        res = subprocess.run(
+            [adb_bin, "-s", target, "shell", "getprop", "ro.serialno"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        hw = res.stdout.strip()
+        if res.returncode == 0 and hw:
+            return hw
+    except Exception:
+        pass
+    return target
+
+
 def provision_worker_tokens(
     base_url: str,
     admin_token: str | None = None,

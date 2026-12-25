@@ -160,6 +160,8 @@ fn probe_rpi_vcgencmd() -> (bool, Option<f64>, Option<String>) {
 }
 
 fn query_linux_cpu_usage_pct() -> f64 {
+    static PREV_SAMPLE: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u64)>>> =
+        std::sync::OnceLock::new();
     fn sample() -> Option<(u64, u64)> {
         let content = fs::read_to_string("/proc/stat").ok()?;
         let line = content.lines().find(|line| line.starts_with("cpu "))?;
@@ -174,14 +176,18 @@ fn query_linux_cpu_usage_pct() -> f64 {
         let idle = values[3] + values[4];
         Some((total, idle))
     }
-    let (Some((total_a, idle_a)), Some((total_b, idle_b))) = (sample(), {
-        std::thread::sleep(Duration::from_millis(120));
-        sample()
-    }) else {
+    let Some((total_now, idle_now)) = sample() else {
         return 0.0;
     };
-    let total = total_b.saturating_sub(total_a);
-    let idle = idle_b.saturating_sub(idle_a);
+    let slot = PREV_SAMPLE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.replace((total_now, idle_now));
+    drop(guard);
+    let Some((total_prev, idle_prev)) = prev else {
+        return 0.0;
+    };
+    let total = total_now.saturating_sub(total_prev);
+    let idle = idle_now.saturating_sub(idle_prev);
     if total == 0 {
         return 0.0;
     }

@@ -1,0 +1,21 @@
+[package]
+name = "silica-android-jni"
+version = "1.0.0"
+edition = "2021"
+description = "Android arm64-v8a JNI bridge exposing shared silica-protocol and silica-policy primitives"
+license = "MIT"
+
+[lib]
+name = "silica_worker_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+silica-policy = { path = "../silica-policy" }
+silica-protocol = { path = "../silica-protocol" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
